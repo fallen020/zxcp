@@ -5,9 +5,10 @@
 use std::process::Command as StdCommand;
 
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
-use zxcp_bridge::{BoxedTransport, BridgeError, SpawnTransport};
-use zxcp_cli::{Cli, Command};
+use zxcp_bridge::{AssetFetcher, BoxedTransport, BridgeError, JreError, SpawnTransport};
+use zxcp_cli::{Cli, Command, JreCommand, run_jre_with};
 
 const FAKE_BRIDGE_VERSION: &str = "0.2.0";
 
@@ -38,6 +39,7 @@ fn missing_jar_factory() -> SpawnTransport {
 #[tokio::test]
 async fn missing_bridge_jar_exits_five() {
     let cli = Cli {
+        data_dir: None,
         command: Command::Handshake,
     };
 
@@ -100,6 +102,7 @@ fn crashing_factory() -> SpawnTransport {
 #[tokio::test]
 async fn handshake_mismatch_exits_five() {
     let cli = Cli {
+        data_dir: None,
         command: Command::Handshake,
     };
 
@@ -112,6 +115,7 @@ async fn handshake_mismatch_exits_five() {
 #[tokio::test]
 async fn unrecoverable_bridge_failure_exits_five() {
     let cli = Cli {
+        data_dir: None,
         command: Command::Handshake,
     };
 
@@ -119,4 +123,175 @@ async fn unrecoverable_bridge_failure_exits_five() {
         zxcp_cli::run_with(cli, crashing_factory()).await,
         zxcp_core::EXIT_BRIDGE_UNAVAILABLE
     );
+}
+
+#[test]
+fn jre_help_lists_install_list_and_remove() {
+    let output = cli()
+        .args(["jre", "--help"])
+        .output()
+        .expect("run jre help");
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success());
+    assert!(text.contains("install") && text.contains("list") && text.contains("remove"));
+}
+
+#[test]
+fn jre_list_reports_no_runtime_without_a_manifest() {
+    let data_dir = TempDir::new().expect("data directory");
+    let output = cli()
+        .args(["--data-dir"])
+        .arg(data_dir.path())
+        .args(["jre", "list"])
+        .output()
+        .expect("run jre list");
+
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("no managed runtime installed"));
+}
+
+#[test]
+fn jre_remove_is_idempotent() {
+    let data_dir = TempDir::new().expect("data directory");
+    let output = cli()
+        .args(["--data-dir"])
+        .arg(data_dir.path())
+        .args(["jre", "remove"])
+        .output()
+        .expect("run jre remove");
+
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("no managed runtime installed"));
+}
+
+fn write_manifest(data_dir: &TempDir) {
+    let jre_dir = data_dir.path().join("jre/jdk-21.0.13_11/bin");
+    std::fs::create_dir_all(&jre_dir).expect("create runtime directory");
+    std::fs::write(jre_dir.join("java"), b"java").expect("write java");
+    let manifest = json!({
+        "version": "jdk-21.0.13+11",
+        "directory": "jdk-21.0.13_11",
+        "os": "linux",
+        "arch": "x64",
+    });
+    std::fs::write(
+        data_dir.path().join("jre/manifest.json"),
+        serde_json::to_vec(&manifest).expect("serialize manifest"),
+    )
+    .expect("write manifest");
+}
+
+#[test]
+fn jre_list_shows_the_recorded_version() {
+    let data_dir = TempDir::new().expect("data directory");
+    write_manifest(&data_dir);
+    let output = cli()
+        .args(["--data-dir"])
+        .arg(data_dir.path())
+        .args(["jre", "list"])
+        .output()
+        .expect("run jre list");
+
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("jdk-21.0.13+11"));
+}
+
+#[test]
+fn jre_remove_deletes_the_recorded_runtime() {
+    let data_dir = TempDir::new().expect("data directory");
+    write_manifest(&data_dir);
+    let output = cli()
+        .args(["--data-dir"])
+        .arg(data_dir.path())
+        .args(["jre", "remove"])
+        .output()
+        .expect("run jre remove");
+
+    assert!(output.status.success());
+    assert!(!data_dir.path().join("jre/manifest.json").exists());
+    assert!(!data_dir.path().join("jre/jdk-21.0.13_11").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_java_below_21_exits_five() {
+    let data_dir = TempDir::new().expect("data directory");
+    let script = data_dir.path().join("old-java");
+    std::fs::write(&script, "#!/bin/sh\necho 'java version \"17.0.9\"' >&2\n")
+        .expect("write fake java");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake java executable");
+
+    let output = cli()
+        .args(["--data-dir"])
+        .arg(data_dir.path())
+        .args(["handshake"])
+        .env("ZXCP_JAVA", &script)
+        .output()
+        .expect("run handshake with old java");
+
+    assert_eq!(
+        output.status.code(),
+        Some(zxcp_core::EXIT_BRIDGE_UNAVAILABLE)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("version 17"), "stderr: {stderr}");
+    assert!(stderr.contains("21 or newer"), "stderr: {stderr}");
+}
+
+struct RejectingFetcher;
+
+impl AssetFetcher for RejectingFetcher {
+    fn fetch(&self, _url: &str) -> Result<Vec<u8>, JreError> {
+        Err(JreError::Fetch("network disabled in test".to_owned()))
+    }
+}
+
+#[test]
+fn install_failure_exits_nonzero_without_a_manifest() {
+    let data_dir = TempDir::new().expect("data directory");
+    let code = run_jre_with(&JreCommand::Install, data_dir.path(), &RejectingFetcher);
+
+    assert_ne!(code, 0);
+    assert!(!data_dir.path().join("jre/manifest.json").exists());
+}
+
+struct BadChecksumFetcher {
+    link: String,
+    response: Vec<u8>,
+}
+
+impl AssetFetcher for BadChecksumFetcher {
+    fn fetch(&self, url: &str) -> Result<Vec<u8>, JreError> {
+        if url == self.link {
+            Ok(b"corrupt archive".to_vec())
+        } else {
+            Ok(self.response.clone())
+        }
+    }
+}
+
+#[test]
+fn checksum_mismatch_exits_nonzero() {
+    let data_dir = TempDir::new().expect("data directory");
+    let link = "https://assets.example/runtime.tar.gz".to_owned();
+    let query = zxcp_bridge::host_asset_query().expect("host query");
+    let response = serde_json::to_vec(&json!([{
+        "release_name": "jdk-21.0.13+11",
+        "binary": {
+            "os": query.os,
+            "architecture": query.arch,
+            "image_type": "jre",
+            "package": { "link": link, "checksum": "0".repeat(64) },
+        },
+    }]))
+    .expect("serialize response");
+    let fetcher = BadChecksumFetcher { link, response };
+
+    let code = run_jre_with(&JreCommand::Install, data_dir.path(), &fetcher);
+
+    assert_ne!(code, 0);
+    assert!(!data_dir.path().join("jre/manifest.json").exists());
 }

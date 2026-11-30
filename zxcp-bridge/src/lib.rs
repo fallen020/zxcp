@@ -12,6 +12,8 @@ mod client;
 mod embed;
 mod error;
 mod frame;
+mod java;
+mod jre;
 mod process;
 mod session;
 
@@ -19,6 +21,15 @@ pub use client::{BridgeClient, Handshake, Notification};
 pub use embed::embedded_jar;
 pub use error::BridgeError;
 pub use frame::MAX_FRAME_BYTES;
+pub use java::{
+    CandidateKind, CommandProbe, JavaCandidate, JavaError, JavaSources, MIN_JAVA_MAJOR,
+    VersionProbe, java_major_version, resolve_java,
+};
+pub use jre::{
+    AssetFetcher, AssetQuery, HttpFetcher, JRE_DIR, JreError, MANIFEST_FILE, ManagedJre,
+    asset_query, host_asset_query, install_jre, list_jre, managed_java_path, read_manifest,
+    remove_jre,
+};
 pub use process::{
     BoxedTransport, BridgeTransport, SpawnTransport, TransportFuture, drain_stderr, spawn_bridge,
 };

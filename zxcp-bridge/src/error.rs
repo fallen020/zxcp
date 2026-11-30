@@ -9,6 +9,10 @@ pub enum BridgeError {
     #[error("bridge JAR is not embedded; build with a bridge JAR or set ZXCP_BRIDGE_JAR")]
     JarNotEmbedded,
 
+    /// No Java executable met the version requirement.
+    #[error("java: {0}")]
+    Java(String),
+
     /// The bridge process could not be started.
     #[error("bridge is unavailable: {0}")]
     Unavailable(String),
