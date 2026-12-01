@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Errors raised while fetching, decoding, storing, or trusting a repository index.
+
+use thiserror::Error;
+
+/// A failure in repository handling.
+#[derive(Debug, Error)]
+pub enum Error {
+    /// The index could not be fetched from its URL.
+    #[error("cannot fetch {url}: {detail}")]
+    Fetch {
+        /// The URL that was requested.
+        url: String,
+        /// The transport error text.
+        detail: String,
+    },
+
+    /// The server answered with a failure status.
+    #[error("cannot fetch {url}: HTTP {status}")]
+    HttpStatus {
+        /// The URL that was requested.
+        url: String,
+        /// The HTTP status code.
+        status: u16,
+    },
+
+    /// The bytes were neither a gzip stream nor a protobuf index.
+    #[error("index is not a valid gzip protobuf stream: {detail}")]
+    InvalidIndex {
+        /// Why decoding failed.
+        detail: String,
+    },
+
+    /// The extension list bytes could not be decoded.
+    #[error("extension list is not a valid gzip protobuf stream: {detail}")]
+    InvalidExtensionList {
+        /// Why decoding failed.
+        detail: String,
+    },
+
+    /// A gzip stream ended before it was complete.
+    #[error("gzip stream is truncated or corrupt: {detail}")]
+    InvalidGzip {
+        /// Why decompression failed.
+        detail: String,
+    },
+
+    /// The decoded index had no name, so it is not a usable repository.
+    #[error("index has no repository name")]
+    MissingName,
+
+    /// The index sets both the inline extension list and its URL; the format allows only one.
+    #[error("index sets both an inline extension list and an extension list URL")]
+    BothExtensionSources,
+
+    /// The index now reports a different fingerprint than the stored one.
+    #[error("fingerprint changed from {pinned} to {actual}; confirmation required")]
+    FingerprintChanged {
+        /// The fingerprint captured on first add.
+        pinned: String,
+        /// The fingerprint reported by the later fetch.
+        actual: String,
+    },
+
+    /// The index has no confirmed fingerprint and needs confirmation before use.
+    #[error("fingerprint confirmation required: {detail}")]
+    TrustConfirmationRequired {
+        /// Why confirmation is required.
+        detail: String,
+    },
+
+    /// A SQLite operation failed.
+    #[error("database error: {0}")]
+    Database(#[from] rusqlite::Error),
+
+    /// An embedded migration failed.
+    #[error("database migration error: {0}")]
+    Migration(#[from] rusqlite_migration::Error),
+}
+
+/// The result type used by this crate.
+pub type Result<T> = std::result::Result<T, Error>;

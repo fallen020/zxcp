@@ -39,6 +39,7 @@ fn missing_jar_factory() -> SpawnTransport {
 #[tokio::test]
 async fn missing_bridge_jar_exits_five() {
     let cli = Cli {
+        json: false,
         data_dir: None,
         command: Command::Handshake,
     };
@@ -102,6 +103,7 @@ fn crashing_factory() -> SpawnTransport {
 #[tokio::test]
 async fn handshake_mismatch_exits_five() {
     let cli = Cli {
+        json: false,
         data_dir: None,
         command: Command::Handshake,
     };
@@ -115,6 +117,7 @@ async fn handshake_mismatch_exits_five() {
 #[tokio::test]
 async fn unrecoverable_bridge_failure_exits_five() {
     let cli = Cli {
+        json: false,
         data_dir: None,
         command: Command::Handshake,
     };
@@ -123,6 +126,37 @@ async fn unrecoverable_bridge_failure_exits_five() {
         zxcp_cli::run_with(cli, crashing_factory()).await,
         zxcp_core::EXIT_BRIDGE_UNAVAILABLE
     );
+}
+
+#[test]
+fn json_handshake_failure_is_one_error_object_and_exits_five() {
+    let output = cli().arg("--json").arg("handshake").output().expect("run");
+
+    assert_eq!(
+        output.status.code(),
+        Some(zxcp_core::EXIT_BRIDGE_UNAVAILABLE)
+    );
+    let error: Value = serde_json::from_slice(&output.stdout).expect("JSON error object");
+    assert_eq!(error["ok"], false);
+    assert_eq!(error["code"], "bridge_unavailable");
+    assert!(error["message"].as_str().is_some_and(|m| !m.is_empty()));
+    assert_eq!(error["details"], json!({}));
+}
+
+#[tokio::test]
+async fn json_handshake_success_is_one_data_object() {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+
+    let code = zxcp_cli::run_handshake_with(fake_factory(1), true, &mut stdout, &mut stderr).await;
+
+    assert_eq!(code, 0);
+    let data: Value = serde_json::from_slice(&stdout).expect("stdout is one JSON object");
+    assert_eq!(data["ok"], true);
+    assert_eq!(data["command"], "handshake");
+    assert_eq!(data["protocolVersion"], 1);
+    assert_eq!(data["bridgeVersion"], FAKE_BRIDGE_VERSION);
+    assert_eq!(data["extensionLibVersions"], json!([6]));
 }
 
 #[test]
@@ -149,6 +183,43 @@ fn jre_list_reports_no_runtime_without_a_manifest() {
 
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("no managed runtime installed"));
+}
+
+#[test]
+fn json_jre_list_emits_one_data_object_without_a_runtime() {
+    let data_dir = TempDir::new().expect("data directory");
+    let output = cli()
+        .arg("--json")
+        .arg("--data-dir")
+        .arg(data_dir.path())
+        .args(["jre", "list"])
+        .output()
+        .expect("run jre list");
+
+    assert!(output.status.success());
+    let data: Value = serde_json::from_slice(&output.stdout).expect("stdout is one JSON object");
+    assert_eq!(data["ok"], true);
+    assert_eq!(data["command"], "jre list");
+    assert!(data["installed"].is_null());
+}
+
+#[test]
+fn json_jre_list_emits_the_recorded_runtime() {
+    let data_dir = TempDir::new().expect("data directory");
+    write_manifest(&data_dir);
+    let output = cli()
+        .arg("--json")
+        .arg("--data-dir")
+        .arg(data_dir.path())
+        .args(["jre", "list"])
+        .output()
+        .expect("run jre list");
+
+    assert!(output.status.success());
+    let data: Value = serde_json::from_slice(&output.stdout).expect("stdout is one JSON object");
+    assert_eq!(data["installed"]["version"], "jdk-21.0.13+11");
+    assert_eq!(data["installed"]["os"], "linux");
+    assert_eq!(data["installed"]["arch"], "x64");
 }
 
 #[test]
@@ -252,7 +323,12 @@ impl AssetFetcher for RejectingFetcher {
 #[test]
 fn install_failure_exits_nonzero_without_a_manifest() {
     let data_dir = TempDir::new().expect("data directory");
-    let code = run_jre_with(&JreCommand::Install, data_dir.path(), &RejectingFetcher);
+    let code = run_jre_with(
+        &JreCommand::Install,
+        data_dir.path(),
+        &RejectingFetcher,
+        false,
+    );
 
     assert_ne!(code, 0);
     assert!(!data_dir.path().join("jre/manifest.json").exists());
@@ -290,7 +366,7 @@ fn checksum_mismatch_exits_nonzero() {
     .expect("serialize response");
     let fetcher = BadChecksumFetcher { link, response };
 
-    let code = run_jre_with(&JreCommand::Install, data_dir.path(), &fetcher);
+    let code = run_jre_with(&JreCommand::Install, data_dir.path(), &fetcher, false);
 
     assert_ne!(code, 0);
     assert!(!data_dir.path().join("jre/manifest.json").exists());

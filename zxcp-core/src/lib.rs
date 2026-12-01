@@ -13,6 +13,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// The Extension Library Versions this build of ZXCP can load.
 pub const SUPPORTED_EXTENSION_LIB_VERSIONS: &[u32] = &[1, 2, 3, 4, 5, 6];
 
+/// Exit code returned when a fingerprint change needs explicit confirmation.
+pub const EXIT_TRUST_CONFIRMATION_REQUIRED: i32 = 4;
+
 /// Exit code returned when the bridge is missing, incompatible, or unrecoverable.
 pub const EXIT_BRIDGE_UNAVAILABLE: i32 = 5;
 
@@ -28,5 +31,10 @@ mod tests {
     #[test]
     fn protocol_version_is_nonzero() {
         assert_ne!(PROTOCOL_VERSION, 0);
+    }
+
+    #[test]
+    fn trust_confirmation_exit_code_is_four() {
+        assert_eq!(EXIT_TRUST_CONFIRMATION_REQUIRED, 4);
     }
 }

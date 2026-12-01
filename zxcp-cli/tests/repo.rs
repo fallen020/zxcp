@@ -1,0 +1,538 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Repository commands observed through the CLI against a local HTTP server.
+
+use std::{
+    fs,
+    io::BufRead as _,
+    path::{Path, PathBuf},
+    process::{Command as StdCommand, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
+};
+
+use prost::Message;
+use serde_json::Value;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    task::JoinHandle,
+};
+use zxcp_ext::index::{Index, MAX_INDEX_BYTES};
+use zxcp_ext::{Repository, Store};
+
+const FINGERPRINT: &str = "9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d671a5a75d4da2";
+const INLINE: &[u8] = include_bytes!("../../zxcp-ext/tests/fixtures/index-inline.pb.gz");
+const EXTENSION_LIST: &[u8] = include_bytes!("../../zxcp-ext/tests/fixtures/extension-list.pb.gz");
+const NOT_GZIP: &[u8] = include_bytes!("../../zxcp-ext/tests/fixtures/index-not-gzip.bin");
+const NO_KEY: &[u8] = include_bytes!("../../zxcp-ext/tests/fixtures/index-no-signing-key.pb.gz");
+
+fn data_dir(name: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("zxcp-cli-{}-{id}-{name}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create test data directory");
+    dir
+}
+
+fn cli(data_dir: &Path) -> StdCommand {
+    let mut command = StdCommand::new(env!("CARGO_BIN_EXE_zxcp"));
+    command.arg("--data-dir").arg(data_dir);
+    command
+}
+
+async fn serve<F>(routes: F) -> (String, JoinHandle<()>)
+where
+    F: FnOnce(&str) -> Vec<(&'static str, Vec<u8>)>,
+{
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test server");
+    let address = listener.local_addr().expect("local address");
+    let base = format!("http://{address}");
+    let routes = routes(&base);
+    let handle = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let routes = routes.clone();
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                let read = socket.read(&mut buffer).await.expect("read request");
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let path = request.split_whitespace().nth(1).unwrap_or("/");
+                let body = routes
+                    .iter()
+                    .find(|(route, _)| *route == path)
+                    .map(|(_, bytes)| bytes.clone());
+                let (status, payload) = match body {
+                    Some(bytes) => ("200 OK", bytes),
+                    None => ("404 Not Found", b"not found".to_vec()),
+                };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&payload).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (base, handle)
+}
+
+fn index_with(fingerprint: &str, list_url: Option<String>) -> Vec<u8> {
+    let mut index = Index {
+        name: "Comic Repository".to_owned(),
+        signing_key: fingerprint.to_owned(),
+        badge_label: "verified".to_owned(),
+        ..Index::default()
+    };
+    index.extension_list_url = list_url;
+    index.encode_to_vec()
+}
+
+fn json_output(arguments: &[&str], data_dir: &Path) -> Value {
+    let output = cli(data_dir)
+        .arg("--json")
+        .args(arguments)
+        .output()
+        .expect("run zxcp");
+    assert!(
+        output.status.success(),
+        "command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("stdout is one JSON object")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_add_by_index_url_stores_repository_and_sources() {
+    let (base, server) = serve(|_| vec![("/repo/index.pb", INLINE.to_vec())]).await;
+    let dir = data_dir("index-url");
+    let output = cli(&dir)
+        .arg("repo")
+        .arg("add")
+        .arg(format!("{base}/repo/index.pb"))
+        .output()
+        .expect("run repo add");
+    server.abort();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listed = json_output(&["repo", "list"], &dir);
+    assert_eq!(listed["repositories"][0]["name"], "Comic Repository");
+    assert_eq!(
+        listed["repositories"][0]["indexUrl"],
+        format!("{base}/repo/index.pb")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_add_by_base_url_resolves_the_published_index_url() {
+    let (base, server) = serve(|_| vec![("/short/index.pb", INLINE.to_vec())]).await;
+    let dir = data_dir("base-url");
+    let output = cli(&dir)
+        .arg("repo")
+        .arg("add")
+        .arg(format!("{base}/short"))
+        .output()
+        .expect("run repo add");
+    server.abort();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listed = json_output(&["repo", "list"], &dir);
+    assert_eq!(
+        listed["repositories"][0]["indexUrl"],
+        format!("{base}/short/index.pb")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_add_fetches_a_second_list_and_stores_nothing_when_it_fails() {
+    let (base, server) = serve(|base| {
+        vec![(
+            "/index.pb",
+            index_with(FINGERPRINT, Some(format!("{base}/missing.pb"))),
+        )]
+    })
+    .await;
+    let dir = data_dir("list-url-failure");
+    let output = cli(&dir)
+        .arg("repo")
+        .arg("add")
+        .arg(format!("{base}/index.pb"))
+        .output()
+        .expect("run repo add");
+    server.abort();
+
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("cannot fetch"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listed = json_output(&["repo", "list"], &dir);
+    assert_eq!(listed["repositories"].as_array().expect("array").len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_add_parses_a_fetched_second_list() {
+    let (base, server) = serve(|base| {
+        vec![
+            (
+                "/index.pb",
+                index_with(FINGERPRINT, Some(format!("{base}/extensionList.pb"))),
+            ),
+            ("/extensionList.pb", EXTENSION_LIST.to_vec()),
+        ]
+    })
+    .await;
+    let dir = data_dir("list-url-success");
+    let output = cli(&dir)
+        .arg("--json")
+        .arg("repo")
+        .arg("add")
+        .arg(format!("{base}/index.pb"))
+        .output()
+        .expect("run repo add");
+    server.abort();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let added: Value = serde_json::from_slice(&output.stdout).expect("JSON result");
+    assert_eq!(added["sourceCount"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_fingerprint_change_is_reported_and_the_pin_is_kept() {
+    let changed = "1111111111111111111111111111111111111111111111111111111111111111";
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test server");
+    let address = listener.local_addr().expect("local address");
+    let server = tokio::spawn(async move {
+        let mut requests = 0usize;
+        while let Ok((mut socket, _)) = listener.accept().await {
+            requests += 1;
+            let payload = if requests == 1 {
+                INLINE.to_vec()
+            } else {
+                index_with(changed, None)
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&payload).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    let dir = data_dir("trust-change");
+    let url = format!("http://{address}/index.pb");
+    let first = cli(&dir)
+        .arg("repo")
+        .arg("add")
+        .arg(&url)
+        .output()
+        .expect("first add");
+    let second = cli(&dir)
+        .arg("repo")
+        .arg("add")
+        .arg(&url)
+        .output()
+        .expect("second add");
+    let third = cli(&dir)
+        .arg("--json")
+        .arg("repo")
+        .arg("add")
+        .arg(&url)
+        .output()
+        .expect("third add");
+    server.abort();
+
+    assert!(first.status.success());
+    assert_eq!(
+        second.status.code(),
+        Some(zxcp_core::EXIT_TRUST_CONFIRMATION_REQUIRED)
+    );
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("fingerprint changed"),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(
+        third.status.code(),
+        Some(zxcp_core::EXIT_TRUST_CONFIRMATION_REQUIRED)
+    );
+    let failure: Value = serde_json::from_slice(&third.stdout).expect("JSON failure object");
+    assert_eq!(failure["code"], "trust_confirmation_required");
+    assert_eq!(failure["ok"], false);
+    assert_eq!(failure["details"], serde_json::json!({}));
+    let listed = json_output(&["repo", "list"], &dir);
+    assert_eq!(listed["repositories"][0]["fingerprint"], FINGERPRINT);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_fingerprint_wins_over_a_failing_second_fetch() {
+    let changed = "1111111111111111111111111111111111111111111111111111111111111111";
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test server");
+    let address = listener.local_addr().expect("local address");
+    let server = tokio::spawn(async move {
+        let mut requests = 0usize;
+        while let Ok((mut socket, _)) = listener.accept().await {
+            requests += 1;
+            let target = socket.local_addr().expect("local address");
+            let path = format!("http://{target}/missing.pb");
+            let payload = if requests == 1 {
+                INLINE.to_vec()
+            } else {
+                index_with(changed, Some(path))
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&payload).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    let dir = data_dir("trust-before-second-fetch");
+    let url = format!("http://{address}/index.pb");
+    let first = cli(&dir)
+        .arg("repo")
+        .arg("add")
+        .arg(&url)
+        .output()
+        .expect("first add");
+    let second = cli(&dir)
+        .arg("--json")
+        .arg("repo")
+        .arg("add")
+        .arg(&url)
+        .output()
+        .expect("second add");
+    server.abort();
+
+    assert!(first.status.success());
+    assert_eq!(
+        second.status.code(),
+        Some(zxcp_core::EXIT_TRUST_CONFIRMATION_REQUIRED)
+    );
+    let failure: Value = serde_json::from_slice(&second.stdout).expect("JSON failure object");
+    assert_eq!(failure["code"], "trust_confirmation_required");
+    let listed = json_output(&["repo", "list"], &dir);
+    assert_eq!(listed["repositories"][0]["fingerprint"], FINGERPRINT);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unconfirmed_fingerprint_exits_four_and_stores_nothing() {
+    let (base, server) = serve(|_| vec![("/index.pb", NO_KEY.to_vec())]).await;
+    let dir = data_dir("no-key");
+    let output = cli(&dir)
+        .arg("--json")
+        .arg("repo")
+        .arg("add")
+        .arg(format!("{base}/index.pb"))
+        .output()
+        .expect("run repo add");
+    server.abort();
+
+    assert_eq!(
+        output.status.code(),
+        Some(zxcp_core::EXIT_TRUST_CONFIRMATION_REQUIRED)
+    );
+    let failure: Value = serde_json::from_slice(&output.stdout).expect("JSON failure object");
+    assert_eq!(failure["code"], "trust_confirmation_required");
+    let listed = json_output(&["repo", "list"], &dir);
+    assert_eq!(listed["repositories"].as_array().expect("array").len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_list_prints_a_table_with_name_url_and_fingerprint() {
+    let (base, server) = serve(|_| vec![("/index.pb", INLINE.to_vec())]).await;
+    let dir = data_dir("table");
+    let added = cli(&dir)
+        .arg("repo")
+        .arg("add")
+        .arg(format!("{base}/index.pb"))
+        .output()
+        .expect("run repo add");
+    let listed = cli(&dir)
+        .arg("repo")
+        .arg("list")
+        .output()
+        .expect("repo list");
+    server.abort();
+
+    assert!(added.status.success());
+    let table = String::from_utf8_lossy(&listed.stdout);
+    assert!(table.contains("NAME"), "{table}");
+    assert!(table.contains("Comic Repository"), "{table}");
+    assert!(table.contains(&format!("{base}/index.pb")), "{table}");
+    assert!(table.contains(FINGERPRINT), "{table}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_bearing_base_url_keeps_the_query_on_the_index_url() {
+    let (base, server) = serve(|_| vec![("/short/index.pb?ref=main", INLINE.to_vec())]).await;
+    let dir = data_dir("query-url");
+    let output = cli(&dir)
+        .arg("repo")
+        .arg("add")
+        .arg(format!("{base}/short?ref=main"))
+        .output()
+        .expect("run repo add");
+    server.abort();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listed = json_output(&["repo", "list"], &dir);
+    assert_eq!(
+        listed["repositories"][0]["indexUrl"],
+        format!("{base}/short/index.pb?ref=main")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_index_server_fails_instead_of_hanging() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stalled server");
+    let address = listener.local_addr().expect("local address");
+    let (drip_tx, mut drip_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let server = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let header = "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(header.as_bytes()).await;
+            while drip_rx.recv().await.is_some() {
+                let _ = socket.write_all(b"x").await;
+            }
+        }
+    });
+    let dripper = tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(Duration::from_secs(1));
+        ticks.tick().await;
+        for _ in 0..40 {
+            if drip_tx.send(()).is_err() {
+                break;
+            }
+            ticks.tick().await;
+        }
+    });
+    let dir = data_dir("stalled");
+    let started = Instant::now();
+    let output = cli(&dir)
+        .arg("repo")
+        .arg("add")
+        .arg(format!("http://{address}/index.pb"))
+        .output()
+        .expect("run repo add");
+    server.abort();
+    dripper.abort();
+
+    assert!(!output.status.success());
+    assert!(
+        started.elapsed() < Duration::from_secs(45),
+        "a slow drip must still be bounded by the global timeout"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("cannot fetch"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_oversized_index_response_is_rejected() {
+    let oversized = vec![0u8; MAX_INDEX_BYTES as usize + 1];
+    let (base, server) = serve(|_| vec![("/index.pb", oversized)]).await;
+    let dir = data_dir("oversized");
+    let output = cli(&dir)
+        .arg("repo")
+        .arg("add")
+        .arg(format!("{base}/index.pb"))
+        .output()
+        .expect("run repo add");
+    server.abort();
+
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("exceeds maximum size"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_protobuf_index_is_rejected_with_a_clear_error() {
+    let (base, server) = serve(|_| vec![("/index.pb", NOT_GZIP.to_vec())]).await;
+    let dir = data_dir("garbage");
+    let output = cli(&dir)
+        .arg("repo")
+        .arg("add")
+        .arg(format!("{base}/index.pb"))
+        .output()
+        .expect("run repo add");
+    server.abort();
+
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("not a valid gzip protobuf"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn repo_list_with_a_closed_stdout_exits_one_without_panicking() {
+    let dir = data_dir("closed-stdout");
+    {
+        let mut store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        for index in 0..2000 {
+            let repository = Repository {
+                name: "Comic Repository".to_owned(),
+                index_url: format!("https://example.test/{index}/index.pb"),
+                badge: "community".to_owned(),
+                website: "https://example.test".to_owned(),
+                signing_key: FINGERPRINT.to_owned(),
+            };
+            store
+                .add_repository(&repository, &[])
+                .expect("insert repository");
+        }
+    }
+    let mut child = cli(&dir)
+        .arg("repo")
+        .arg("list")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn repo list");
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut first_line = String::new();
+    reader.read_line(&mut first_line).expect("read first line");
+    drop(reader);
+
+    let status = child.wait().expect("wait for repo list");
+
+    assert_ne!(status.code(), Some(101));
+    assert_ne!(status.code(), Some(0));
+}
