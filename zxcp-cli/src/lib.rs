@@ -20,7 +20,7 @@ use zxcp_bridge::{
     SpawnTransport, install_jre, list_jre, remove_jre, resolve_java, spawn_bridge,
 };
 use zxcp_core::{EXIT_BRIDGE_UNAVAILABLE, EXIT_TRUST_CONFIRMATION_REQUIRED};
-use zxcp_ext::{Store, load_repository, resolve_index_url};
+use zxcp_ext::{BrowseExtension, ExtensionRecord, Store, load_repository, resolve_index_url};
 
 const DATABASE_FILE: &str = "zxcp.sqlite3";
 
@@ -54,6 +54,13 @@ pub enum Command {
         action: RepoCommand,
     },
 
+    /// Browse the extensions published by stored repositories.
+    Ext {
+        /// The browse operation to run.
+        #[command(subcommand)]
+        action: ExtCommand,
+    },
+
     /// Manage a runtime installed by the CLI.
     Jre {
         /// The management action to perform.
@@ -73,6 +80,18 @@ pub enum RepoCommand {
 
     /// List configured repositories.
     List,
+}
+
+/// Extension browse operations available in this build.
+#[derive(Debug, Clone, Subcommand)]
+pub enum ExtCommand {
+    /// List every extension from the stored indexes.
+    List,
+    /// Find extensions by name or source name.
+    Search {
+        /// Text to match, ignoring case.
+        query: String,
+    },
 }
 
 /// Actions available under `jre`.
@@ -114,6 +133,13 @@ pub async fn run_with(cli: Cli, factory: SpawnTransport) -> i32 {
             let outcome =
                 tokio::task::spawn_blocking(move || run_repo(action, json, &data_dir)).await;
             match outcome {
+                Ok(code) => code,
+                Err(error) => report(&error.to_string(), json, 1, "error"),
+            }
+        }
+        Command::Ext { action } => {
+            let action = action.clone();
+            match tokio::task::spawn_blocking(move || run_ext(&action, json, &data_dir)).await {
                 Ok(code) => code,
                 Err(error) => report(&error.to_string(), json, 1, "error"),
             }
@@ -333,6 +359,120 @@ fn run_repo(action: RepoCommand, json: bool, data_dir: &Path) -> i32 {
     }
 }
 
+fn run_ext(action: &ExtCommand, json: bool, data_dir: &Path) -> i32 {
+    if let Err(error) = fs::create_dir_all(data_dir) {
+        return report(&error.to_string(), json, 1, "error");
+    }
+    let database = data_dir.join(DATABASE_FILE);
+    let outcome = Store::open(&database).and_then(|store| match action {
+        ExtCommand::List => store.list_browse_extensions(None),
+        ExtCommand::Search { query } => store.list_browse_extensions(Some(query)),
+    });
+    match outcome {
+        Ok(rows) => {
+            let (command, query) = match action {
+                ExtCommand::List => ("ext list", None),
+                ExtCommand::Search { query } => ("ext search", Some(query.as_str())),
+            };
+            let data = browse_json(command, query, &rows);
+            let human = browse_human(&rows);
+            emit_browse(&data, &human, json)
+        }
+        Err(error) => report(&error.to_string(), json, 1, "error"),
+    }
+}
+
+fn browse_json(command: &str, query: Option<&str>, rows: &[BrowseExtension]) -> Value {
+    let extensions: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let sources: Vec<_> = row
+                .sources
+                .iter()
+                .map(|source| {
+                    json!({
+                        "id": source.source_id.to_string(),
+                        "name": source.name,
+                        "language": source.language,
+                    })
+                })
+                .collect();
+            json!({
+                "repository": row.repository,
+                "package": row.package,
+                "name": row.name,
+                "versionCode": row.version_code,
+                "versionName": row.version_name,
+                "language": row.language,
+                "badge": row.badge,
+                "sources": sources,
+                "installed": row.installed,
+                "supported": row.supported,
+                "unsupportedReason": row.unsupported_reason,
+            })
+        })
+        .collect();
+    json!({
+        "ok": true,
+        "command": command,
+        "query": query,
+        "count": rows.len(),
+        "extensions": extensions,
+    })
+}
+
+fn browse_human(rows: &[BrowseExtension]) -> String {
+    if rows.is_empty() {
+        return "no extensions found".to_owned();
+    }
+    let mut lines = vec![format!("{} extensions found", rows.len())];
+    for row in rows {
+        let sources: Vec<_> = row
+            .sources
+            .iter()
+            .map(|source| source.name.as_str())
+            .collect();
+        let installed = if row.installed { "yes" } else { "no" };
+        lines.push(format!(
+            "NAME={} PACKAGE={} CODE={} VERSION={} LANGUAGE={} BADGE={} INSTALLED={} SOURCES={}",
+            row.name,
+            row.package,
+            row.version_code,
+            row.version_name,
+            row.language,
+            row.badge,
+            installed,
+            sources.join(", ")
+        ));
+        if let Some(reason) = &row.unsupported_reason {
+            lines.push(format!("warning: {}: {reason}", row.package));
+        }
+    }
+    lines.join("\n")
+}
+
+fn emit_browse(data: &Value, human: &str, json: bool) -> i32 {
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    let written = if json {
+        let _ = writeln!(stderr, "{human}");
+        writeln!(stdout, "{data}")
+    } else {
+        writeln!(stdout, "{human}")
+    };
+    match written {
+        Ok(()) => 0,
+        Err(error) => report_to(
+            &mut stdout,
+            &mut stderr,
+            &error.to_string(),
+            json,
+            1,
+            "error",
+        ),
+    }
+}
+
 fn add_repository(url: &str, database: &Path) -> Result<AddedRepository, zxcp_ext::Error> {
     let index_url = resolve_index_url(url)?;
     let mut store = Store::open(database)?;
@@ -343,7 +483,8 @@ fn add_repository(url: &str, database: &Path) -> Result<AddedRepository, zxcp_ex
     let sources = loaded.sources();
     let source_count = sources.len();
     let extension_count = loaded.extensions.len();
-    store.add_repository(&loaded.repository, &sources)?;
+    let extensions: Vec<ExtensionRecord> = loaded.extensions.iter().map(Into::into).collect();
+    store.add_repository_with_extensions(&loaded.repository, &sources, &extensions)?;
     Ok(AddedRepository {
         repository: loaded.repository,
         extension_count,

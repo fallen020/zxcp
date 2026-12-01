@@ -138,10 +138,16 @@ pub struct Source {
 
 /// Returns the single language shared by every source, or `all` when they differ.
 pub fn extension_language(extension: &Extension) -> String {
-    let mut languages = extension
-        .sources
-        .iter()
-        .map(|source| source.language.as_str());
+    common_language(
+        extension
+            .sources
+            .iter()
+            .map(|source| source.language.as_str()),
+    )
+}
+
+pub(crate) fn common_language<'a>(languages: impl IntoIterator<Item = &'a str>) -> String {
+    let mut languages = languages.into_iter();
     let Some(first) = languages.next() else {
         return UNKNOWN_LANGUAGE.to_owned();
     };

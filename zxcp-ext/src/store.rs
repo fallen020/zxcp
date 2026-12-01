@@ -2,14 +2,17 @@
 
 //! Embedded SQLite migrations and repository metadata storage.
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Row, TransactionBehavior, functions::FunctionFlags, params,
+};
 use rusqlite_migration::{M, Migrations};
 
 use crate::{
+    browse::{BrowseExtension, unsupported_reason},
     error::{Error, Result},
-    index::validate_signing_key,
+    index::{common_language, validate_signing_key},
 };
 
 const MIGRATIONS_SLICE: &[M<'static>] = &[
@@ -35,8 +38,23 @@ const MIGRATIONS_SLICE: &[M<'static>] = &[
             UNIQUE(repo_id, package, source_id)
         );",
     ),
+    M::up(
+        "CREATE TABLE index_extensions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+            package TEXT NOT NULL,
+            name TEXT NOT NULL,
+            version_code INTEGER NOT NULL,
+            version_name TEXT NOT NULL,
+            extension_lib TEXT NOT NULL,
+            jar_url TEXT,
+            UNIQUE(repo_id, package)
+        );",
+    ),
+    M::up("CREATE TABLE installed_extensions (package TEXT PRIMARY KEY);"),
 ];
 const MIGRATIONS: Migrations<'static> = Migrations::from_slice(MIGRATIONS_SLICE);
+const LOWER_FUNCTION: &str = "zxcp_lower";
 
 /// A configured repository as stored on disk.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -68,6 +86,23 @@ pub struct SourceRecord {
     pub base_url: String,
 }
 
+/// One extension as published by an index and kept for browsing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExtensionRecord {
+    /// Stable package identifier.
+    pub package: String,
+    /// Human-readable extension name.
+    pub name: String,
+    /// Monotonic extension version code.
+    pub version_code: i64,
+    /// Display version string.
+    pub version_name: String,
+    /// Extension library version string.
+    pub extension_lib: String,
+    /// Published JAR artifact URL, when the index supplies one.
+    pub jar_url: Option<String>,
+}
+
 /// An opened metadata database with migrations already applied.
 pub struct Store {
     connection: Connection,
@@ -82,15 +117,22 @@ impl Store {
     /// embedded schema cannot be applied. Calling this twice on the same path is safe.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let mut connection = Connection::open(path)?;
+        connection.create_scalar_function(
+            LOWER_FUNCTION,
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |context| Ok(context.get::<String>(0)?.to_lowercase()),
+        )?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         MIGRATIONS.to_latest(&mut connection)?;
         Ok(Self { connection })
     }
 
-    /// Stores a repository and replaces its source rows.
+    /// Stores a repository and replaces its source rows, keeping stored extension rows.
     ///
     /// The fingerprint is pinned on first add. Re-adding the same index URL with a different
-    /// fingerprint fails before any row is written.
+    /// fingerprint fails before any row is written. Use
+    /// [`Store::add_repository_with_extensions`] to update the extension rows too.
     ///
     /// # Errors
     ///
@@ -101,6 +143,35 @@ impl Store {
         &mut self,
         repository: &Repository,
         sources: &[SourceRecord],
+    ) -> Result<()> {
+        self.store_repository(repository, sources, None)
+    }
+
+    /// Stores a repository with the extensions published by its index.
+    ///
+    /// Re-adding the same index URL replaces the stored source and extension rows. An empty
+    /// extension slice clears the stored extension rows. The installation state recorded by
+    /// [`Store::set_installed`] is kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::FingerprintChanged`] on a fingerprint change,
+    /// [`Error::TrustConfirmationRequired`] or [`Error::InvalidIndex`] for an unusable fingerprint,
+    /// or [`Error::Database`] on a failed transaction.
+    pub fn add_repository_with_extensions(
+        &mut self,
+        repository: &Repository,
+        sources: &[SourceRecord],
+        extensions: &[ExtensionRecord],
+    ) -> Result<()> {
+        self.store_repository(repository, sources, Some(extensions))
+    }
+
+    fn store_repository(
+        &mut self,
+        repository: &Repository,
+        sources: &[SourceRecord],
+        extensions: Option<&[ExtensionRecord]>,
     ) -> Result<()> {
         validate_signing_key(&repository.signing_key)?;
         let transaction = self
@@ -158,6 +229,28 @@ impl Store {
                     source.base_url
                 ],
             )?;
+        }
+        if let Some(extensions) = extensions {
+            transaction.execute(
+                "DELETE FROM index_extensions WHERE repo_id = ?1",
+                params![repo_id],
+            )?;
+            for extension in extensions {
+                transaction.execute(
+                    "INSERT INTO index_extensions
+                        (repo_id, package, name, version_code, version_name, extension_lib, jar_url)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        repo_id,
+                        extension.package,
+                        extension.name,
+                        extension.version_code,
+                        extension.version_name,
+                        extension.extension_lib,
+                        extension.jar_url
+                    ],
+                )?;
+            }
         }
         transaction.commit()?;
         Ok(())
@@ -217,6 +310,98 @@ impl Store {
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Error::from)
+    }
+
+    /// Records whether a package is installed, for use in browse results.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the statement fails.
+    pub fn set_installed(&self, package: &str, installed: bool) -> Result<()> {
+        if installed {
+            self.connection.execute(
+                "INSERT OR IGNORE INTO installed_extensions (package) VALUES (?1)",
+                params![package],
+            )?;
+        } else {
+            self.connection.execute(
+                "DELETE FROM installed_extensions WHERE package = ?1",
+                params![package],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Lists stored index extensions that match a query, with their sources and support state.
+    ///
+    /// A query matches part of the extension name or part of a source name, ignoring case with
+    /// Unicode folding. `None` lists every extension. Rows are ordered by name and package.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when a query fails.
+    pub fn list_browse_extensions(&self, query: Option<&str>) -> Result<Vec<BrowseExtension>> {
+        let mut statement = self.connection.prepare(
+            "SELECT e.package, e.name, e.version_code, e.version_name, e.extension_lib,
+                    e.jar_url, r.name, r.index_url, r.badge,
+                    EXISTS (SELECT 1 FROM installed_extensions i WHERE i.package = e.package)
+             FROM index_extensions e JOIN repos r ON r.id = e.repo_id
+             WHERE ?1 IS NULL
+                OR instr(zxcp_lower(e.name), zxcp_lower(?1)) > 0
+                OR EXISTS (
+                    SELECT 1 FROM sources s
+                    WHERE s.repo_id = e.repo_id AND s.package = e.package
+                      AND instr(zxcp_lower(s.name), zxcp_lower(?1)) > 0
+                )
+             ORDER BY zxcp_lower(e.name), e.package",
+        )?;
+        let rows = statement.query_map(params![query], |row| {
+            Ok((
+                BrowseExtension {
+                    repository: row.get(6)?,
+                    package: row.get(0)?,
+                    name: row.get(1)?,
+                    version_code: row.get(2)?,
+                    version_name: row.get(3)?,
+                    language: String::new(),
+                    badge: row.get(8)?,
+                    sources: Vec::new(),
+                    installed: row.get(9)?,
+                    supported: false,
+                    unsupported_reason: None,
+                },
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(7)?,
+            ))
+        })?;
+
+        let mut extensions = Vec::new();
+        let mut sources_by_repo: HashMap<String, Vec<SourceRecord>> = HashMap::new();
+        for row in rows {
+            let (mut extension, extension_lib, jar_url, index_url) = row?;
+            let sources = if let Some(sources) = sources_by_repo.get(&index_url) {
+                sources
+            } else {
+                let sources = self.list_sources(&index_url)?;
+                sources_by_repo.entry(index_url).or_insert(sources)
+            };
+            extension.sources = sources
+                .iter()
+                .filter(|source| source.package == extension.package)
+                .cloned()
+                .collect();
+            extension.language = common_language(
+                extension
+                    .sources
+                    .iter()
+                    .map(|source| source.language.as_str()),
+            );
+            extension.unsupported_reason = unsupported_reason(jar_url.as_deref(), &extension_lib);
+            extension.supported = extension.unsupported_reason.is_none();
+            extensions.push(extension);
+        }
+        Ok(extensions)
     }
 }
 

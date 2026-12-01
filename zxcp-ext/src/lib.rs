@@ -4,11 +4,15 @@
 
 #![deny(missing_docs)]
 
+pub mod browse;
 pub mod error;
 pub mod index;
 pub mod repository;
 pub mod store;
 
+pub use browse::BrowseExtension;
 pub use error::{Error, Result};
-pub use repository::{ExtensionSummary, LoadedRepository, load_repository, resolve_index_url};
-pub use store::{Repository, SourceRecord, Store};
+pub use repository::{
+    ExtensionSummary, LoadedRepository, extension_summaries, load_repository, resolve_index_url,
+};
+pub use store::{ExtensionRecord, Repository, SourceRecord, Store};

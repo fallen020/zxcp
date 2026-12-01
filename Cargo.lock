@@ -1652,6 +1652,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "directories",
+ "flate2",
  "prost",
  "serde_json",
  "tempfile",
@@ -1680,4 +1681,5 @@ dependencies = [
  "rusqlite_migration",
  "thiserror",
  "ureq",
+ "zxcp-core",
 ]

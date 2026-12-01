@@ -9,10 +9,10 @@ use ureq::Agent;
 use crate::{
     error::{Error, Result},
     index::{
-        Extension, MAX_INDEX_BYTES, decode_extension_list, decode_index, extension_language,
+        Extension, Index, MAX_INDEX_BYTES, decode_extension_list, decode_index, extension_language,
         read_capped,
     },
-    store::{Repository, SourceRecord},
+    store::{ExtensionRecord, Repository, SourceRecord},
 };
 
 const INDEX_FILE: &str = "index.pb";
@@ -36,12 +36,44 @@ pub struct ExtensionSummary {
     pub package: String,
     /// Human-readable extension name.
     pub name: String,
+    /// Extension library version string.
+    pub extension_lib: String,
+    /// Monotonic extension version code.
+    pub version_code: i64,
+    /// Display version string.
+    pub version_name: String,
     /// Published JAR artifact URL, when the index supplies one.
     pub jar_url: Option<String>,
     /// Single shared source language, or `all` when sources differ.
     pub language: String,
     /// Sources provided by this extension.
     pub sources: Vec<SourceRecord>,
+}
+
+impl From<&ExtensionSummary> for ExtensionRecord {
+    fn from(summary: &ExtensionSummary) -> Self {
+        Self {
+            package: summary.package.clone(),
+            name: summary.name.clone(),
+            version_code: summary.version_code,
+            version_name: summary.version_name.clone(),
+            extension_lib: summary.extension_lib.clone(),
+            jar_url: summary.jar_url.clone(),
+        }
+    }
+}
+
+/// Converts the extensions of a decoded index into summaries used by storage.
+pub fn extension_summaries(index: &Index) -> Vec<ExtensionSummary> {
+    let extensions = index
+        .extension_list
+        .as_ref()
+        .map_or(&[][..], |list| list.extensions.as_slice());
+    extension_summaries_of(extensions)
+}
+
+fn extension_summaries_of(extensions: &[Extension]) -> Vec<ExtensionSummary> {
+    extensions.iter().map(extension_summary).collect()
 }
 
 /// A fetched index together with the repository metadata it declares.
@@ -137,7 +169,7 @@ pub fn load_repository(
 
     Ok(LoadedRepository {
         repository,
-        extensions: extensions.iter().map(extension_summary).collect(),
+        extensions: extension_summaries_of(&extensions),
     })
 }
 
@@ -145,6 +177,9 @@ fn extension_summary(extension: &Extension) -> ExtensionSummary {
     ExtensionSummary {
         package: extension.package_name.clone(),
         name: extension.name.clone(),
+        extension_lib: extension.extension_lib.clone(),
+        version_code: extension.version_code,
+        version_name: extension.version_name.clone(),
         jar_url: extension
             .resources
             .as_ref()

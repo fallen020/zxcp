@@ -131,6 +131,24 @@ async fn repo_add_by_index_url_stores_repository_and_sources() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn repo_add_keeps_index_extensions_available_for_browsing() {
+    let (base, server) = serve(|_| vec![("/index.pb", INLINE.to_vec())]).await;
+    let dir = data_dir("browse-after-add");
+    let added = cli(&dir)
+        .arg("repo")
+        .arg("add")
+        .arg(format!("{base}/index.pb"))
+        .output()
+        .expect("run repo add");
+    server.abort();
+
+    assert!(added.status.success());
+    let listed = json_output(&["ext", "list"], &dir);
+    assert_eq!(listed["count"], 2);
+    assert_eq!(listed["extensions"][0]["package"], "dev.example.alpha");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn repo_add_by_base_url_resolves_the_published_index_url() {
     let (base, server) = serve(|_| vec![("/short/index.pb", INLINE.to_vec())]).await;
     let dir = data_dir("base-url");
