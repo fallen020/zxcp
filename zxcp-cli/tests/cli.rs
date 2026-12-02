@@ -40,6 +40,7 @@ fn missing_jar_factory() -> SpawnTransport {
 async fn missing_bridge_jar_exits_five() {
     let cli = Cli {
         json: false,
+        yes: false,
         data_dir: None,
         command: Command::Handshake,
     };
@@ -104,6 +105,7 @@ fn crashing_factory() -> SpawnTransport {
 async fn handshake_mismatch_exits_five() {
     let cli = Cli {
         json: false,
+        yes: false,
         data_dir: None,
         command: Command::Handshake,
     };
@@ -118,6 +120,7 @@ async fn handshake_mismatch_exits_five() {
 async fn unrecoverable_bridge_failure_exits_five() {
     let cli = Cli {
         json: false,
+        yes: false,
         data_dir: None,
         command: Command::Handshake,
     };

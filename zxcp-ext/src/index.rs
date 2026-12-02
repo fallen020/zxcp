@@ -197,6 +197,7 @@ pub fn validate_signing_key(key: &str) -> Result<()> {
     if key == NO_SIGNING_KEY {
         return Err(Error::TrustConfirmationRequired {
             detail: "no signing fingerprint was published".to_owned(),
+            candidate: None,
         });
     }
     let is_lower_hex = key.len() == 64

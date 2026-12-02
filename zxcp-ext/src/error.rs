@@ -63,10 +63,59 @@ pub enum Error {
         actual: String,
     },
 
-    /// The index has no confirmed fingerprint and needs confirmation before use.
+    /// A signing identity needs confirmation before use.
     #[error("fingerprint confirmation required: {detail}")]
     TrustConfirmationRequired {
         /// Why confirmation is required.
+        detail: String,
+        /// The signer digest awaiting confirmation, when one is known.
+        candidate: Option<String>,
+    },
+
+    /// Several repositories publish the same package, so its trust root is ambiguous.
+    #[error("package {package} is published by multiple repositories: {repositories}")]
+    AmbiguousPackage {
+        /// The package that was requested.
+        package: String,
+        /// Repository names and index URLs joined for display.
+        repositories: String,
+    },
+
+    /// No stored index lists the requested package.
+    #[error("extension not found: {package}")]
+    NotFound {
+        /// The package that was requested.
+        package: String,
+    },
+
+    /// No stored repository matches the requested index URL.
+    #[error("repository not found: {url}")]
+    RepositoryNotFound {
+        /// The index URL that was requested.
+        url: String,
+    },
+
+    /// The index publishes no JAR artifact for the extension.
+    #[error("no JAR published, unsupported in v1")]
+    NoJarPublished,
+
+    /// The JAR artifact could not be downloaded.
+    #[error("cannot download {url}: {detail}")]
+    Download {
+        /// The artifact URL that was requested.
+        url: String,
+        /// The transport error text.
+        detail: String,
+    },
+
+    /// The artifact has no verified signer.
+    #[error("JAR has no verified signer")]
+    UnsignedJar,
+
+    /// An artifact could not be staged or published on disk.
+    #[error("cannot stage or publish JAR: {detail}")]
+    InstallIo {
+        /// Why the filesystem operation failed.
         detail: String,
     },
 
@@ -77,6 +126,13 @@ pub enum Error {
     /// An embedded migration failed.
     #[error("database migration error: {0}")]
     Migration(#[from] rusqlite_migration::Error),
+}
+
+/// Converts a filesystem failure into an installation error.
+pub(crate) fn io_error(error: std::io::Error) -> Error {
+    Error::InstallIo {
+        detail: error.to_string(),
+    }
 }
 
 /// The result type used by this crate.

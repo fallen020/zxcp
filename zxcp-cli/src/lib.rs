@@ -9,7 +9,7 @@
 
 use std::{
     fs,
-    io::Write,
+    io::{IsTerminal, Write},
     path::{Path, PathBuf},
 };
 
@@ -20,9 +20,33 @@ use zxcp_bridge::{
     SpawnTransport, install_jre, list_jre, remove_jre, resolve_java, spawn_bridge,
 };
 use zxcp_core::{EXIT_BRIDGE_UNAVAILABLE, EXIT_TRUST_CONFIRMATION_REQUIRED};
-use zxcp_ext::{BrowseExtension, ExtensionRecord, Store, load_repository, resolve_index_url};
+use zxcp_ext::{
+    BrowseExtension, ExtensionRecord, Store, install, load_repository, resolve_index_url,
+};
 
 const DATABASE_FILE: &str = "zxcp.sqlite3";
+
+/// Callback that answers a trust confirmation prompt on a blocking worker.
+pub type Confirmation = Box<dyn FnOnce(&str) -> bool + Send>;
+
+/// Returns a callback that reads the answer from a terminal, or declines without one.
+pub fn terminal_confirmation() -> Confirmation {
+    Box::new(|_prompt| {
+        if !std::io::stdin().is_terminal() {
+            return false;
+        }
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_err() {
+            return false;
+        }
+        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    })
+}
+
+/// Returns a callback that never confirms, for runs without a terminal.
+pub fn no_confirmation() -> Confirmation {
+    Box::new(|_| false)
+}
 
 /// Top-level command line arguments.
 #[derive(Debug, Parser)]
@@ -35,6 +59,10 @@ pub struct Cli {
     /// Directory that holds configuration, state, and managed runtimes.
     #[arg(long, global = true, value_name = "DIR")]
     pub data_dir: Option<PathBuf>,
+
+    /// Confirm identity changes without prompting.
+    #[arg(long, global = true)]
+    pub yes: bool,
 
     /// The command to run.
     #[command(subcommand)]
@@ -92,6 +120,11 @@ pub enum ExtCommand {
         /// Text to match, ignoring case.
         query: String,
     },
+    /// Download and verify the JAR artifact published for a package.
+    Install {
+        /// Package identifier from a stored index.
+        package: String,
+    },
 }
 
 /// Actions available under `jre`.
@@ -122,13 +155,55 @@ pub async fn run(cli: Cli) -> i32 {
 
 /// Runs the selected command against a bridge started through `factory`.
 ///
-/// Repository and runtime commands run on a blocking worker because fetching and SQLite access
-/// are synchronous. Bridge failures are reported on stderr and mapped to exit code 5.
+/// Bridge failures are reported on stderr and mapped to exit code 5.
 pub async fn run_with(cli: Cli, factory: SpawnTransport) -> i32 {
+    if matches!(
+        &cli.command,
+        Command::Handshake
+            | Command::Ext {
+                action: ExtCommand::Install { .. }
+            }
+    ) {
+        let mut stdout = std::io::stdout().lock();
+        let mut stderr = std::io::stderr().lock();
+        return run_with_streams(
+            cli,
+            factory,
+            &mut stdout,
+            &mut stderr,
+            terminal_confirmation(),
+        )
+        .await;
+    }
+    let mut stdout = std::io::sink();
+    let mut stderr = std::io::sink();
+    run_with_streams(
+        cli,
+        factory,
+        &mut stdout,
+        &mut stderr,
+        terminal_confirmation(),
+    )
+    .await
+}
+
+/// Runs the selected command and writes its output to the supplied streams.
+///
+/// Repository, browse, and runtime commands run on a blocking worker because fetching and SQLite
+/// access are synchronous. An install stages its artifact on a blocking worker and verifies it
+/// through the bridge before publication.
+pub async fn run_with_streams(
+    cli: Cli,
+    factory: SpawnTransport,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    confirmation: Confirmation,
+) -> i32 {
     let json = cli.json;
+    let yes = cli.yes;
     let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
     match cli.command {
-        Command::Handshake => run_handshake(factory, json).await,
+        Command::Handshake => run_handshake_with(factory, json, stdout, stderr).await,
         Command::Repo { action } => {
             let outcome =
                 tokio::task::spawn_blocking(move || run_repo(action, json, &data_dir)).await;
@@ -137,31 +212,39 @@ pub async fn run_with(cli: Cli, factory: SpawnTransport) -> i32 {
                 Err(error) => report(&error.to_string(), json, 1, "error"),
             }
         }
-        Command::Ext { action } => {
-            let action = action.clone();
-            match tokio::task::spawn_blocking(move || run_ext(&action, json, &data_dir)).await {
-                Ok(code) => code,
-                Err(error) => report(&error.to_string(), json, 1, "error"),
+        Command::Ext { action } => match action {
+            ExtCommand::Install { package } => {
+                run_install(
+                    &package,
+                    InstallOptions { json, yes },
+                    factory,
+                    &data_dir,
+                    stdout,
+                    stderr,
+                    confirmation,
+                )
+                .await
             }
-        }
+            other => {
+                let outcome =
+                    tokio::task::spawn_blocking(move || run_ext(&other, json, &data_dir)).await;
+                match outcome {
+                    Ok(code) => code,
+                    Err(error) => report(&error.to_string(), json, 1, "error"),
+                }
+            }
+        },
         Command::Jre { command } => {
-            let command = command.clone();
-            match tokio::task::spawn_blocking(move || {
+            let outcome = tokio::task::spawn_blocking(move || {
                 run_jre_with(&command, &data_dir, &HttpFetcher, json)
             })
-            .await
-            {
+            .await;
+            match outcome {
                 Ok(code) => code,
                 Err(error) => report(&error.to_string(), json, 1, "error"),
             }
         }
     }
-}
-
-async fn run_handshake(factory: SpawnTransport, json: bool) -> i32 {
-    let mut stdout = std::io::stdout().lock();
-    let mut stderr = std::io::stderr().lock();
-    run_handshake_with(factory, json, &mut stdout, &mut stderr).await
 }
 
 /// Runs the handshake and writes its result to the supplied output streams.
@@ -367,18 +450,240 @@ fn run_ext(action: &ExtCommand, json: bool, data_dir: &Path) -> i32 {
     let outcome = Store::open(&database).and_then(|store| match action {
         ExtCommand::List => store.list_browse_extensions(None),
         ExtCommand::Search { query } => store.list_browse_extensions(Some(query)),
+        ExtCommand::Install { .. } => Err(zxcp_ext::Error::InvalidIndex {
+            detail: "install is handled before browse".to_owned(),
+        }),
     });
     match outcome {
         Ok(rows) => {
             let (command, query) = match action {
                 ExtCommand::List => ("ext list", None),
                 ExtCommand::Search { query } => ("ext search", Some(query.as_str())),
+                ExtCommand::Install { .. } => ("ext install", None),
             };
             let data = browse_json(command, query, &rows);
             let human = browse_human(&rows);
             emit_browse(&data, &human, json)
         }
         Err(error) => report(&error.to_string(), json, 1, "error"),
+    }
+}
+
+struct InstallOptions {
+    json: bool,
+    yes: bool,
+}
+
+async fn run_install(
+    package: &str,
+    options: InstallOptions,
+    factory: SpawnTransport,
+    data_dir: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    confirmation: Confirmation,
+) -> i32 {
+    let json = options.json;
+    let yes = options.yes;
+    if let Err(error) = tokio::fs::create_dir_all(data_dir).await {
+        return report_to(stdout, stderr, &error.to_string(), json, 1, "error");
+    }
+    let database = data_dir.join(DATABASE_FILE);
+    let prepare_dir = data_dir.to_path_buf();
+    let prepare_database = database.clone();
+    let prepare_package = package.to_owned();
+    let prepared = tokio::task::spawn_blocking(move || {
+        install::prepare(&prepare_dir, &prepare_database, &prepare_package)
+    })
+    .await;
+    let pending = match prepared {
+        Ok(Ok(install::Preparation::Install(pending))) => pending,
+        Ok(Ok(install::Preparation::AlreadyInstalled(row))) => {
+            return emit_install(install::outcome(&row, true), json, stdout, stderr);
+        }
+        Ok(Err(error)) => return report_install_error(&error, json, stdout, stderr),
+        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    };
+
+    let verification = verify_artifact_with(factory, &pending.staging_path).await;
+    let digests = match verification {
+        Ok(digests) => digests,
+        Err(error) => {
+            discard_pending(pending).await;
+            return report_to(
+                stdout,
+                stderr,
+                &error.to_string(),
+                json,
+                EXIT_BRIDGE_UNAVAILABLE,
+                "bridge_unavailable",
+            );
+        }
+    };
+
+    let fingerprint = match install::select_signer(&pending.repository.signing_key, &digests) {
+        Ok(fingerprint) => fingerprint,
+        Err(error) if is_trust_error(&error) => {
+            let proposed = match &error {
+                zxcp_ext::Error::FingerprintChanged { actual, .. } => actual.clone(),
+                _ => digests.first().cloned().unwrap_or_default(),
+            };
+            if identity_confirmed(&error, yes, stderr, confirmation).await {
+                proposed
+            } else {
+                discard_pending(pending).await;
+                return report_install_error(&error, json, stdout, stderr);
+            }
+        }
+        Err(error) => {
+            discard_pending(pending).await;
+            return report_install_error(&error, json, stdout, stderr);
+        }
+    };
+
+    let cleanup = pending.clone();
+    let outcome =
+        tokio::task::spawn_blocking(move || install::finish(&database, pending, &fingerprint))
+            .await;
+    match outcome {
+        Ok(Ok(installed)) => emit_install(installed, json, stdout, stderr),
+        Ok(Err(error)) => report_install_error(&error, json, stdout, stderr),
+        Err(error) => {
+            discard_pending(cleanup).await;
+            report_to(stdout, stderr, &error.to_string(), json, 1, "error")
+        }
+    }
+}
+
+/// Verifies the signers of a staged artifact through a bridge started by `factory`.
+///
+/// # Errors
+///
+/// Returns the startup, handshake, or verification error from the bridge.
+pub async fn verify_artifact_with(
+    factory: SpawnTransport,
+    path: &Path,
+) -> Result<Vec<String>, BridgeError> {
+    let mut session = BridgeSession::new(factory);
+    let (client, _handshake) = session.connect().await?;
+    client.verify_jar(path).await
+}
+
+async fn discard_pending(pending: install::PendingInstall) {
+    let _ = tokio::task::spawn_blocking(move || install::discard(&pending)).await;
+}
+
+async fn identity_confirmed(
+    error: &zxcp_ext::Error,
+    yes: bool,
+    stderr: &mut dyn Write,
+    confirmation: Confirmation,
+) -> bool {
+    if yes {
+        return true;
+    }
+    let prompt = trust_prompt(error);
+    let _ = writeln!(stderr, "{prompt}");
+    let _ = stderr.flush();
+    tokio::task::spawn_blocking(move || confirmation(&prompt))
+        .await
+        .unwrap_or(false)
+}
+
+fn trust_prompt(error: &zxcp_ext::Error) -> String {
+    let mut prompt = error.to_string();
+    if let Some(fingerprint) = candidate_fingerprint(error) {
+        prompt.push_str(&format!("\nsigner SHA-256 fingerprint: {fingerprint}"));
+    }
+    prompt.push_str("\nconfirm the new signing identity? [y/N]");
+    prompt
+}
+
+fn candidate_fingerprint(error: &zxcp_ext::Error) -> Option<&str> {
+    match error {
+        zxcp_ext::Error::FingerprintChanged { actual, .. } => Some(actual),
+        zxcp_ext::Error::TrustConfirmationRequired {
+            candidate: Some(fingerprint),
+            ..
+        } => Some(fingerprint),
+        _ => None,
+    }
+}
+
+fn is_trust_error(error: &zxcp_ext::Error) -> bool {
+    matches!(
+        error,
+        zxcp_ext::Error::FingerprintChanged { .. }
+            | zxcp_ext::Error::TrustConfirmationRequired { .. }
+    )
+}
+
+fn trust_details(error: &zxcp_ext::Error) -> Value {
+    let mut details = serde_json::Map::new();
+    if let zxcp_ext::Error::FingerprintChanged { pinned, .. } = error {
+        details.insert("pinnedFingerprint".to_owned(), json!(pinned));
+    }
+    if let Some(fingerprint) = candidate_fingerprint(error) {
+        details.insert("candidateFingerprint".to_owned(), json!(fingerprint));
+    }
+    Value::Object(details)
+}
+
+fn emit_install(
+    outcome: install::InstallOutcome,
+    json: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let data = json!({
+        "ok": true,
+        "command": "ext install",
+        "package": outcome.package,
+        "versionCode": outcome.version_code,
+        "versionName": outcome.version_name,
+        "jarPath": outcome.jar_path,
+        "signerFingerprint": outcome.signer_fingerprint,
+        "alreadyInstalled": outcome.already_installed,
+    });
+    let state = if outcome.already_installed {
+        "already installed"
+    } else {
+        "installed"
+    };
+    let human = format!(
+        "{state} {} {} with signer fingerprint {}",
+        outcome.package, outcome.version_name, outcome.signer_fingerprint
+    );
+    let written = if json {
+        let _ = writeln!(stderr, "{human}");
+        writeln!(stdout, "{data}")
+    } else {
+        writeln!(stdout, "{human}")
+    };
+    match written {
+        Ok(()) => 0,
+        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    }
+}
+
+fn report_install_error(
+    error: &zxcp_ext::Error,
+    json: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    if is_trust_error(error) {
+        report_with_details(
+            stdout,
+            stderr,
+            &error.to_string(),
+            json,
+            EXIT_TRUST_CONFIRMATION_REQUIRED,
+            "trust_confirmation_required",
+            &trust_details(error),
+        )
+    } else {
+        report_to(stdout, stderr, &error.to_string(), json, 1, "error")
     }
 }
 
@@ -527,6 +832,26 @@ fn report_to(
     exit_code: i32,
     error_code: &str,
 ) -> i32 {
+    report_with_details(
+        stdout,
+        stderr,
+        message,
+        json,
+        exit_code,
+        error_code,
+        &json!({}),
+    )
+}
+
+fn report_with_details(
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    message: &str,
+    json: bool,
+    exit_code: i32,
+    error_code: &str,
+    details: &Value,
+) -> i32 {
     if json {
         let _ = writeln!(
             stdout,
@@ -535,7 +860,7 @@ fn report_to(
                 "ok": false,
                 "code": error_code,
                 "message": message,
-                "details": serde_json::Map::new(),
+                "details": details,
             })
         );
     } else {
@@ -561,11 +886,7 @@ fn emit_output(message: &str, json: bool) -> i32 {
 }
 
 fn report_index_error(error: &zxcp_ext::Error, json: bool) -> i32 {
-    if matches!(
-        error,
-        zxcp_ext::Error::FingerprintChanged { .. }
-            | zxcp_ext::Error::TrustConfirmationRequired { .. }
-    ) {
+    if is_trust_error(error) {
         report(
             &error.to_string(),
             json,

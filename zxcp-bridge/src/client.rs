@@ -4,6 +4,7 @@
 
 use std::{
     collections::HashMap,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -175,6 +176,43 @@ impl BridgeClient {
             bridge_version,
             extension_lib_versions,
         })
+    }
+
+    /// Asks the bridge to verify every signer of the JAR at `path`.
+    ///
+    /// The response carries one SHA-256 signer fingerprint per verified signer. An unsigned JAR
+    /// has an empty list.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error or a protocol error when the response has no digest array.
+    pub async fn verify_jar(&self, path: &Path) -> Result<Vec<String>, BridgeError> {
+        let response = self
+            .request_with_id(
+                self.next_id(),
+                "verifyJar",
+                json!({ "jarPath": path.to_string_lossy() }),
+            )
+            .await?;
+        let result = response.as_object().ok_or_else(|| {
+            BridgeError::Protocol("verifyJar response has no result object".to_owned())
+        })?;
+        let digests = result
+            .get("signerDigests")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                BridgeError::Protocol("verifyJar response has no signerDigests array".to_owned())
+            })?;
+        digests
+            .iter()
+            .map(|digest| {
+                digest.as_str().map(str::to_owned).ok_or_else(|| {
+                    BridgeError::Protocol(
+                        "verifyJar response has a non-string signer digest".to_owned(),
+                    )
+                })
+            })
+            .collect()
     }
 
     /// Sends a request with a caller-chosen id and waits for its response.

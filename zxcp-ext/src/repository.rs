@@ -2,12 +2,12 @@
 
 //! Index URL resolution, remote index loading, and repository metadata assembly.
 
-use std::{sync::LazyLock, time::Duration};
+use std::{fs::File, io::Write, path::Path, sync::LazyLock, time::Duration};
 
 use ureq::Agent;
 
 use crate::{
-    error::{Error, Result},
+    error::{Error, Result, io_error},
     index::{
         Extension, Index, MAX_INDEX_BYTES, decode_extension_list, decode_index, extension_language,
         read_capped,
@@ -214,6 +214,34 @@ fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
     let bytes = read_capped(response.body_mut().as_reader(), MAX_INDEX_BYTES)
         .map_err(|error| fetch_error(url, error.to_string()))?;
     Ok(bytes)
+}
+
+/// Downloads a JAR artifact into `destination`, reading at most `max` bytes.
+///
+/// The same connect, read, and global timeouts as index fetches apply. The destination is created
+/// only after the complete response has been read within the limit.
+///
+/// # Errors
+///
+/// Returns [`Error::Download`] for a failed fetch and [`Error::InstallIo`] when the file cannot
+/// be written.
+pub(crate) fn download_jar(url: &str, destination: &Path, max: u64) -> Result<()> {
+    let mut response = AGENT
+        .get(url)
+        .call()
+        .map_err(|error| download_error(url, error.to_string()))?;
+    let bytes = read_capped(response.body_mut().as_reader(), max)
+        .map_err(|error| download_error(url, error.to_string()))?;
+    let mut file = File::create(destination).map_err(io_error)?;
+    file.write_all(&bytes).map_err(io_error)?;
+    file.sync_all().map_err(io_error)
+}
+
+fn download_error(url: &str, detail: String) -> Error {
+    Error::Download {
+        url: url.to_owned(),
+        detail,
+    }
 }
 
 fn fetch_error(url: &str, detail: String) -> Error {

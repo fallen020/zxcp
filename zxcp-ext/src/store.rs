@@ -52,6 +52,12 @@ const MIGRATIONS_SLICE: &[M<'static>] = &[
         );",
     ),
     M::up("CREATE TABLE installed_extensions (package TEXT PRIMARY KEY);"),
+    M::up(
+        "ALTER TABLE installed_extensions ADD COLUMN version_code INTEGER;
+         ALTER TABLE installed_extensions ADD COLUMN version_name TEXT;
+         ALTER TABLE installed_extensions ADD COLUMN jar_path TEXT;
+         ALTER TABLE installed_extensions ADD COLUMN signer_fingerprint TEXT;",
+    ),
 ];
 const MIGRATIONS: Migrations<'static> = Migrations::from_slice(MIGRATIONS_SLICE);
 const LOWER_FUNCTION: &str = "zxcp_lower";
@@ -103,6 +109,30 @@ pub struct ExtensionRecord {
     pub jar_url: Option<String>,
 }
 
+/// One extension from an index and the repository that published it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IndexedExtension {
+    /// The extension row as published by the index.
+    pub extension: ExtensionRecord,
+    /// The repository that published the extension.
+    pub repository: Repository,
+}
+
+/// One installed extension as recorded on disk.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InstalledExtension {
+    /// Stable package identifier.
+    pub package: String,
+    /// Extension version code at install time.
+    pub version_code: i64,
+    /// Display version at install time.
+    pub version_name: String,
+    /// Path of the stored JAR artifact.
+    pub jar_path: String,
+    /// Signer fingerprint accepted during installation.
+    pub signer_fingerprint: String,
+}
+
 /// An opened metadata database with migrations already applied.
 pub struct Store {
     connection: Connection,
@@ -125,7 +155,41 @@ impl Store {
         )?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         MIGRATIONS.to_latest(&mut connection)?;
-        Ok(Self { connection })
+        let mut store = Self { connection };
+        store.reconcile_installed()?;
+        Ok(store)
+    }
+
+    fn reconcile_installed(&mut self) -> Result<()> {
+        let stale: Vec<String> = {
+            let mut statement = self.connection.prepare(
+                "SELECT package, jar_path FROM installed_extensions
+                 WHERE jar_path IS NOT NULL AND jar_path <> ''",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter()
+                .filter(|(_, path)| !Path::new(path).exists())
+                .map(|(package, _)| package)
+                .collect()
+        };
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for package in &stale {
+            transaction.execute(
+                "DELETE FROM installed_extensions WHERE package = ?1",
+                params![package],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Stores a repository and replaces its source rows, keeping stored extension rows.
@@ -332,6 +396,162 @@ impl Store {
         Ok(())
     }
 
+    /// Finds an indexed extension by its package identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AmbiguousPackage`] when several repositories publish the package and
+    /// [`Error::Database`] when the query fails.
+    pub fn find_extension(&self, package: &str) -> Result<Option<IndexedExtension>> {
+        let mut statement = self.connection.prepare(
+            "SELECT e.package, e.name, e.version_code, e.version_name, e.extension_lib,
+                    e.jar_url, r.name, r.index_url, r.badge, r.website, r.signing_key
+             FROM index_extensions e JOIN repos r ON r.id = e.repo_id
+             WHERE e.package = ?1",
+        )?;
+        let rows = statement
+            .query_map(params![package], |row| {
+                Ok(IndexedExtension {
+                    extension: ExtensionRecord {
+                        package: row.get(0)?,
+                        name: row.get(1)?,
+                        version_code: row.get(2)?,
+                        version_name: row.get(3)?,
+                        extension_lib: row.get(4)?,
+                        jar_url: row.get(5)?,
+                    },
+                    repository: Repository {
+                        name: row.get(6)?,
+                        index_url: row.get(7)?,
+                        badge: row.get(8)?,
+                        website: row.get(9)?,
+                        signing_key: row.get(10)?,
+                    },
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        match rows.len() {
+            0 => Ok(None),
+            1 => Ok(rows.into_iter().next()),
+            _ => Err(Error::AmbiguousPackage {
+                package: package.to_owned(),
+                repositories: rows
+                    .iter()
+                    .map(|row| format!("{} ({})", row.repository.name, row.repository.index_url))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            }),
+        }
+    }
+
+    /// Finds the installed row for a package, including rows written by older versions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the query fails.
+    pub fn find_installed(&self, package: &str) -> Result<Option<InstalledExtension>> {
+        self.connection
+            .query_row(
+                "SELECT package, version_code, version_name, jar_path, signer_fingerprint
+                 FROM installed_extensions WHERE package = ?1",
+                params![package],
+                installed_from_row,
+            )
+            .optional()
+            .map_err(Error::from)
+    }
+
+    /// Records an installation and confirms the signer fingerprint for its repository.
+    ///
+    /// Replacing an earlier version of the same package keeps one installed row. The repository
+    /// fingerprint is updated so an accepted identity stays trusted on later operations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TrustConfirmationRequired`] or [`Error::InvalidIndex`] for an unusable
+    /// fingerprint, [`Error::RepositoryNotFound`] for an unknown repository, or [`Error::Database`]
+    /// on a failed statement.
+    pub fn record_install(
+        &mut self,
+        installed: &InstalledExtension,
+        index_url: &str,
+    ) -> Result<()> {
+        self.insert_installed(installed)?;
+        self.confirm_signing_key(index_url, &installed.signer_fingerprint)
+    }
+
+    /// Inserts or replaces the installed row for a package without changing repository trust.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TrustConfirmationRequired`] or [`Error::InvalidIndex`] for an unusable
+    /// fingerprint, or [`Error::Database`] when the statement fails.
+    pub fn insert_installed(&self, installed: &InstalledExtension) -> Result<()> {
+        validate_signing_key(&installed.signer_fingerprint)?;
+        self.connection.execute(
+            "INSERT OR REPLACE INTO installed_extensions
+                (package, version_code, version_name, jar_path, signer_fingerprint)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                installed.package,
+                installed.version_code,
+                installed.version_name,
+                installed.jar_path,
+                installed.signer_fingerprint
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Removes the installed row for a package.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the statement fails.
+    pub fn remove_installed(&self, package: &str) -> Result<()> {
+        self.connection.execute(
+            "DELETE FROM installed_extensions WHERE package = ?1",
+            params![package],
+        )?;
+        Ok(())
+    }
+
+    /// Confirms a signer fingerprint for the repository at `index_url`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TrustConfirmationRequired`] or [`Error::InvalidIndex`] for an unusable
+    /// fingerprint, [`Error::RepositoryNotFound`] for an unknown repository, or [`Error::Database`]
+    /// on a failed statement.
+    pub fn confirm_signing_key(&self, index_url: &str, fingerprint: &str) -> Result<()> {
+        validate_signing_key(fingerprint)?;
+        let updated = self.connection.execute(
+            "UPDATE repos SET signing_key = ?2 WHERE index_url = ?1",
+            params![index_url, fingerprint],
+        )?;
+        if updated == 0 {
+            return Err(Error::RepositoryNotFound {
+                url: index_url.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Lists every installed row, including rows written by older versions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the query fails.
+    pub fn list_installed(&self) -> Result<Vec<InstalledExtension>> {
+        let mut statement = self.connection.prepare(
+            "SELECT package, version_code, version_name, jar_path, signer_fingerprint
+             FROM installed_extensions ORDER BY package",
+        )?;
+        let rows = statement.query_map([], installed_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Error::from)
+    }
+
     /// Lists stored index extensions that match a query, with their sources and support state.
     ///
     /// A query matches part of the extension name or part of a source name, ignoring case with
@@ -403,6 +623,16 @@ impl Store {
         }
         Ok(extensions)
     }
+}
+
+fn installed_from_row(row: &Row<'_>) -> rusqlite::Result<InstalledExtension> {
+    Ok(InstalledExtension {
+        package: row.get(0)?,
+        version_code: row.get::<_, Option<i64>>(1)?.unwrap_or_default(),
+        version_name: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        jar_path: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        signer_fingerprint: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+    })
 }
 
 fn repository_from_row(row: &Row<'_>) -> rusqlite::Result<Repository> {
