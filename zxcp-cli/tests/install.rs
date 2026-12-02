@@ -2,6 +2,9 @@
 
 //! Extension installation observed through CLI dispatch with a fake bridge and a local artifact.
 
+#[path = "../../zxcp-bridge/tests/common/respond.rs"]
+mod respond;
+
 use std::{
     collections::HashMap,
     fs,
@@ -14,6 +17,7 @@ use std::{
     },
 };
 
+use respond::{Reply, responding_factory};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -190,6 +194,19 @@ fn failing_factory() -> SpawnTransport {
     Box::new(|| Box::pin(async { Err(BridgeError::JarNotEmbedded) }))
 }
 
+fn rejecting_verification_factory() -> SpawnTransport {
+    responding_factory(
+        vec![(
+            "verifyJar",
+            Reply::Error {
+                code: -32000,
+                message: "JAR entry failed verification".to_owned(),
+            },
+        )],
+        None,
+    )
+}
+
 async fn serve_artifact(body: Vec<u8>) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -241,6 +258,13 @@ fn unpin_store(dir: &Path) {
     connection
         .execute("UPDATE repos SET signing_key = ?1", [NO_SIGNING_KEY])
         .expect("unpin repository");
+}
+
+fn set_library_version(dir: &Path, version: &str) {
+    let connection = rusqlite::Connection::open(dir.join("zxcp.sqlite3")).expect("open database");
+    connection
+        .execute("UPDATE index_extensions SET extension_lib = ?1", [version])
+        .expect("set library version");
 }
 
 async fn install_with_confirmation(
@@ -540,6 +564,48 @@ async fn an_extension_without_a_jar_url_reports_the_exact_message() {
     let error = parse_json(&stdout);
     assert_eq!(error["code"], "error");
     assert_eq!(error["message"], "no JAR published, unsupported in v1");
+}
+
+#[tokio::test]
+async fn an_unsupported_library_version_is_refused_before_a_download() {
+    let dir = test_dir("bad-library");
+    seed_store(&dir, FINGERPRINT, Some("http://127.0.0.1:1/extension.jar"));
+    set_library_version(&dir, "2.0");
+
+    let (code, stdout, _) = install(&dir, true, false, verifying_factory(HashMap::new())).await;
+
+    assert_eq!(code, 1);
+    let error = parse_json(&stdout);
+    assert_eq!(error["code"], "error");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("library version 2.0 is not supported"))
+    );
+    assert!(no_staging_files(&dir));
+    assert!(no_published_jar(&dir));
+}
+
+#[tokio::test]
+async fn a_tampered_jar_reports_verification_failed() {
+    let dir = test_dir("tampered");
+    let (jar, fingerprint) = signed_jar("tampered-key", "signer");
+    let (url, server) = serve_artifact(jar).await;
+    seed_store(&dir, &fingerprint, Some(&url));
+
+    let (code, stdout, _) = install(&dir, true, false, rejecting_verification_factory()).await;
+    server.abort();
+
+    assert_eq!(code, 1);
+    let error = parse_json(&stdout);
+    assert_eq!(error["code"], "verification_failed");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("failed verification"))
+    );
+    assert!(no_staging_files(&dir));
+    assert!(no_published_jar(&dir));
 }
 
 struct FailingWriter;

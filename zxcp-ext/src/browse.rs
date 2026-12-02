@@ -2,7 +2,7 @@
 
 //! Browse results assembled from stored index extensions.
 
-use zxcp_core::SUPPORTED_EXTENSION_LIB_VERSIONS;
+use zxcp_core::{SUPPORTED_EXTENSION_LIB_VERSIONS, library_version_supported};
 
 use crate::store::SourceRecord;
 
@@ -54,17 +54,6 @@ pub(crate) fn unsupported_reason(jar_url: Option<&str>, extension_lib: &str) -> 
     } else {
         Some(reasons.join("; "))
     }
-}
-
-fn library_version_supported(extension_lib: &str) -> bool {
-    let mut parts = extension_lib.split('.');
-    let (Some(major), Some(minor), None) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    let (Ok(major), Ok(minor)) = (major.parse::<u32>(), minor.parse::<u32>()) else {
-        return false;
-    };
-    major == 1 && SUPPORTED_EXTENSION_LIB_VERSIONS.contains(&minor)
 }
 
 #[cfg(test)]

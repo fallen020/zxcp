@@ -25,6 +25,16 @@ fn help_works_without_a_bridge_jar() {
 }
 
 #[test]
+fn help_lists_the_source_commands() {
+    let output = cli().args(["--help"]).output().expect("run zxcp --help");
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success());
+    assert!(text.contains("manga"), "{text}");
+    assert!(text.contains("ext"), "{text}");
+}
+
+#[test]
 fn version_works_without_a_bridge_jar() {
     let output = cli().arg("--version").output().expect("run zxcp --version");
 
@@ -133,7 +143,12 @@ async fn unrecoverable_bridge_failure_exits_five() {
 
 #[test]
 fn json_handshake_failure_is_one_error_object_and_exits_five() {
-    let output = cli().arg("--json").arg("handshake").output().expect("run");
+    let output = cli()
+        .arg("--json")
+        .arg("handshake")
+        .env("ZXCP_JAVA", "/nonexistent/java")
+        .output()
+        .expect("run");
 
     assert_eq!(
         output.status.code(),

@@ -42,15 +42,6 @@ pub enum Behavior {
         /// Receives the id of the request that started.
         requests: mpsc::UnboundedSender<u64>,
     },
-    /// Answer `verifyJar` with the given signer digests.
-    VerifyJar {
-        /// SHA-256 digests returned for the requested JAR.
-        digests: Vec<String>,
-        /// Receives every request frame for assertions.
-        requests: Option<mpsc::UnboundedSender<Value>>,
-    },
-    /// Answer `verifyJar` with a result that has no digest array.
-    VerifyJarMalformed,
     /// Write one frame larger than the cap and close.
     OversizedFrame,
     /// Close without writing anything.
@@ -188,51 +179,6 @@ async fn serve(transport: BoxedTransport, behavior: Behavior) {
                     }
                     send(&mut write, &response).await;
                 }
-            }
-        }
-        Behavior::VerifyJar { digests, requests } => {
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(message) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                if let Some(sender) = &requests {
-                    let _ = sender.send(message.clone());
-                }
-                let Some(id) = message.get("id").cloned() else {
-                    continue;
-                };
-                let result = match message.get("method").and_then(Value::as_str) {
-                    Some("initialize") => handshake_result(1, "0.1.0", &[6]),
-                    Some("verifyJar") => json!({"result": {"signerDigests": digests}}),
-                    _ => continue,
-                };
-                let mut response = result;
-                response
-                    .as_object_mut()
-                    .expect("response object")
-                    .insert("id".to_owned(), id);
-                send(&mut write, &response).await;
-            }
-        }
-        Behavior::VerifyJarMalformed => {
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(message) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                let Some(id) = message.get("id").cloned() else {
-                    continue;
-                };
-                let result = match message.get("method").and_then(Value::as_str) {
-                    Some("initialize") => handshake_result(1, "0.1.0", &[6]),
-                    Some("verifyJar") => json!({"result": {"signers": []}}),
-                    _ => continue,
-                };
-                let mut response = result;
-                response
-                    .as_object_mut()
-                    .expect("response object")
-                    .insert("id".to_owned(), id);
-                send(&mut write, &response).await;
             }
         }
         Behavior::CancellableRequest { requests } => {

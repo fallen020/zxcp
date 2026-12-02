@@ -99,6 +99,13 @@ pub enum Error {
     #[error("no JAR published, unsupported in v1")]
     NoJarPublished,
 
+    /// The indexed Extension Library Version cannot be loaded by this build.
+    #[error("extension library version {version} is not supported")]
+    UnsupportedLibraryVersion {
+        /// The version declared by the index.
+        version: String,
+    },
+
     /// The JAR artifact could not be downloaded.
     #[error("cannot download {url}: {detail}")]
     Download {

@@ -11,6 +11,7 @@ use std::{
     },
 };
 
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
@@ -19,7 +20,12 @@ use tokio::{
 };
 use zxcp_core::{PROTOCOL_VERSION, SUPPORTED_EXTENSION_LIB_VERSIONS};
 
-use crate::{error::BridgeError, frame::FrameReader, process::BoxedTransport};
+use crate::{
+    error::BridgeError,
+    frame::FrameReader,
+    process::BoxedTransport,
+    source::{MangasPage, Page, SeriesUpdate, SourceInfo},
+};
 
 type Pending = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, BridgeError>>>>>;
 type PendingGuard<'a> =
@@ -107,10 +113,23 @@ impl BridgeClient {
     ///
     /// Returns a handshake error on a version mismatch or a transport error on a failed request.
     pub async fn initialize(&mut self) -> Result<Handshake, BridgeError> {
+        self.initialize_with(None).await
+    }
+
+    /// Negotiates the protocol version and checks `extension_lib` when one is declared.
+    ///
+    /// # Errors
+    ///
+    /// Returns a handshake error when the bridge rejects the declared library version.
+    pub async fn initialize_with(
+        &mut self,
+        extension_lib: Option<&str>,
+    ) -> Result<Handshake, BridgeError> {
         let id = self.next_id();
         let params = json!({
             "protocolVersion": PROTOCOL_VERSION,
             "clientVersion": env!("CARGO_PKG_VERSION"),
+            "extensionLib": extension_lib,
         });
         let response = self
             .request_with_id(id, "initialize", params)
@@ -213,6 +232,144 @@ impl BridgeClient {
                 })
             })
             .collect()
+    }
+
+    /// Lists the Sources provided by the Extension at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport or protocol error when the host cannot load the Extension.
+    pub async fn list_sources(&self, path: &Path) -> Result<Vec<SourceInfo>, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct SourcesResult {
+            sources: Vec<SourceInfo>,
+        }
+        let result: SourcesResult = self
+            .request_typed("source.list", json!({ "jarPath": path.to_string_lossy() }))
+            .await?;
+        Ok(result.sources)
+    }
+
+    /// Requests the first page of popular Series from one Source.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport or protocol error when the Source fails.
+    pub async fn get_popular_manga(
+        &self,
+        path: &Path,
+        source_id: &str,
+        page: i32,
+    ) -> Result<MangasPage, BridgeError> {
+        self.request_typed(
+            "getPopularManga",
+            json!({
+                "jarPath": path.to_string_lossy(),
+                "sourceId": source_id,
+                "page": page,
+            }),
+        )
+        .await
+    }
+
+    /// Requests the first page of latest updates from one Source.
+    ///
+    /// # Errors
+    ///
+    /// Returns the host's error when the Source does not support latest updates.
+    pub async fn get_latest_updates(
+        &self,
+        path: &Path,
+        source_id: &str,
+        page: i32,
+    ) -> Result<MangasPage, BridgeError> {
+        self.request_typed(
+            "getLatestUpdates",
+            json!({
+                "jarPath": path.to_string_lossy(),
+                "sourceId": source_id,
+                "page": page,
+            }),
+        )
+        .await
+    }
+
+    /// Searches one Source for Series matching `query`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport or protocol error when the Source fails.
+    pub async fn get_search_manga(
+        &self,
+        path: &Path,
+        source_id: &str,
+        page: i32,
+        query: &str,
+    ) -> Result<MangasPage, BridgeError> {
+        self.request_typed(
+            "getSearchManga",
+            json!({
+                "jarPath": path.to_string_lossy(),
+                "sourceId": source_id,
+                "page": page,
+                "query": query,
+            }),
+        )
+        .await
+    }
+
+    /// Requests Series details and Chapters in one call.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport or protocol error when the Source fails.
+    pub async fn get_manga_update(
+        &self,
+        path: &Path,
+        source_id: &str,
+        url: &str,
+    ) -> Result<SeriesUpdate, BridgeError> {
+        self.request_typed(
+            "getMangaUpdate",
+            json!({
+                "jarPath": path.to_string_lossy(),
+                "sourceId": source_id,
+                "url": url,
+            }),
+        )
+        .await
+    }
+
+    /// Requests the Pages of one Chapter.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport or protocol error when the Source fails.
+    pub async fn get_page_list(
+        &self,
+        path: &Path,
+        source_id: &str,
+        url: &str,
+    ) -> Result<Vec<Page>, BridgeError> {
+        self.request_typed(
+            "getPageList",
+            json!({
+                "jarPath": path.to_string_lossy(),
+                "sourceId": source_id,
+                "url": url,
+            }),
+        )
+        .await
+    }
+
+    async fn request_typed<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<T, BridgeError> {
+        let response = self.request_with_id(self.next_id(), method, params).await?;
+        serde_json::from_value(response)
+            .map_err(|error| BridgeError::Protocol(format!("invalid {method} result: {error}")))
     }
 
     /// Sends a request with a caller-chosen id and waits for its response.

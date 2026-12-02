@@ -9,6 +9,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use zxcp_core::library_version_supported;
+
 use crate::{
     error::{Error, Result, io_error},
     index::NO_SIGNING_KEY,
@@ -65,9 +67,10 @@ pub struct InstallOutcome {
 ///
 /// # Errors
 ///
-/// Returns [`Error::NotFound`] for an unknown package, [`Error::NoJarPublished`] when the index
-/// publishes no artifact, [`Error::Download`] for a failed fetch, [`Error::InstallIo`] for a
-/// filesystem failure, and [`Error::Database`] for a failed query.
+/// Returns [`Error::NotFound`] for an unknown package, [`Error::UnsupportedLibraryVersion`]
+/// for an unusable declared version, [`Error::NoJarPublished`] when the index publishes no
+/// artifact, [`Error::Download`] for a failed fetch, [`Error::InstallIo`] for a filesystem
+/// failure, and [`Error::Database`] for a failed query.
 pub fn prepare(data_dir: &Path, database: &Path, package: &str) -> Result<Preparation> {
     let store = Store::open(database)?;
     recover(data_dir, &store)?;
@@ -76,6 +79,11 @@ pub fn prepare(data_dir: &Path, database: &Path, package: &str) -> Result<Prepar
             package: package.to_owned(),
         });
     };
+    if !library_version_supported(&indexed.extension.extension_lib) {
+        return Err(Error::UnsupportedLibraryVersion {
+            version: indexed.extension.extension_lib.clone(),
+        });
+    }
     let jar_url = indexed
         .extension
         .jar_url

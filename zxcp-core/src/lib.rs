@@ -10,8 +10,23 @@
 /// The version of the wire protocol spoken between the CLI and the bridge process.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// The Extension Library Versions this build of ZXCP can load.
-pub const SUPPORTED_EXTENSION_LIB_VERSIONS: &[u32] = &[1, 2, 3, 4, 5, 6];
+/// Minor numbers of the supported `1.x` Extension Library Versions.
+///
+/// The wire code and the manifest minor agree, so this set is shared by trust checks, browse
+/// output, installation, and the handshake with the JVM host.
+pub const SUPPORTED_EXTENSION_LIB_VERSIONS: &[u32] = &[4, 6];
+
+/// Reports whether a manifest version such as `1.6` is supported by this build.
+pub fn library_version_supported(version: &str) -> bool {
+    let mut parts = version.split('.');
+    let (Some(major), Some(minor), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let (Ok(major), Ok(minor)) = (major.parse::<u32>(), minor.parse::<u32>()) else {
+        return false;
+    };
+    major == 1 && SUPPORTED_EXTENSION_LIB_VERSIONS.contains(&minor)
+}
 
 /// Exit code returned when a fingerprint change needs explicit confirmation.
 pub const EXIT_TRUST_CONFIRMATION_REQUIRED: i32 = 4;
@@ -26,6 +41,14 @@ mod tests {
     #[test]
     fn supported_versions_include_the_current_1_6_api() {
         assert!(SUPPORTED_EXTENSION_LIB_VERSIONS.contains(&6));
+    }
+
+    #[test]
+    fn library_versions_are_checked_against_the_shared_set() {
+        assert!(library_version_supported("1.4"));
+        assert!(library_version_supported("1.6"));
+        assert!(!library_version_supported("1.5"));
+        assert!(!library_version_supported("2.0"));
     }
 
     #[test]

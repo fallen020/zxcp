@@ -43,10 +43,22 @@ impl BridgeSession {
     ///
     /// Returns the startup or handshake error. A second restartable failure is returned as-is.
     pub async fn connect(&mut self) -> Result<(BridgeClient, Handshake), BridgeError> {
+        self.connect_with(None).await
+    }
+
+    /// Starts a bridge and negotiates, checking `extension_lib` when one is declared.
+    ///
+    /// # Errors
+    ///
+    /// Returns the startup or handshake error. A second restartable failure is returned as-is.
+    pub async fn connect_with(
+        &mut self,
+        extension_lib: Option<&str>,
+    ) -> Result<(BridgeClient, Handshake), BridgeError> {
         loop {
             let transport = (self.factory)().await?;
             let mut client = BridgeClient::new(transport, self.sink.clone());
-            match client.initialize().await {
+            match client.initialize_with(extension_lib).await {
                 Ok(handshake) => return Ok((client, handshake)),
                 Err(error) if error.is_restartable() && self.restarts == 0 => {
                     self.restarts += 1;

@@ -16,6 +16,7 @@ mod java;
 mod jre;
 mod process;
 mod session;
+mod source;
 
 pub use client::{BridgeClient, Handshake, Notification};
 pub use embed::embedded_jar;
@@ -34,3 +35,4 @@ pub use process::{
     BoxedTransport, BridgeTransport, SpawnTransport, TransportFuture, drain_stderr, spawn_bridge,
 };
 pub use session::BridgeSession;
+pub use source::{Chapter, MangasPage, Page, Series, SeriesUpdate, SourceInfo};

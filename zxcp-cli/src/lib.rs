@@ -16,10 +16,13 @@ use std::{
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use zxcp_bridge::{
-    AssetFetcher, BridgeError, BridgeSession, CommandProbe, Handshake, HttpFetcher, JavaSources,
-    SpawnTransport, install_jre, list_jre, remove_jre, resolve_java, spawn_bridge,
+    AssetFetcher, BridgeClient, BridgeError, BridgeSession, CommandProbe, Handshake, HttpFetcher,
+    JavaSources, SourceInfo, SpawnTransport, install_jre, list_jre, remove_jre, resolve_java,
+    spawn_bridge,
 };
-use zxcp_core::{EXIT_BRIDGE_UNAVAILABLE, EXIT_TRUST_CONFIRMATION_REQUIRED};
+use zxcp_core::{
+    EXIT_BRIDGE_UNAVAILABLE, EXIT_TRUST_CONFIRMATION_REQUIRED, library_version_supported,
+};
 use zxcp_ext::{
     BrowseExtension, ExtensionRecord, Store, install, load_repository, resolve_index_url,
 };
@@ -89,6 +92,15 @@ pub enum Command {
         action: ExtCommand,
     },
 
+    /// Read the details and chapters of one series.
+    Manga {
+        /// Series URL published by a source.
+        url: String,
+        /// Source id or name, needed when the URL is ambiguous.
+        #[arg(long)]
+        source: Option<String>,
+    },
+
     /// Manage a runtime installed by the CLI.
     Jre {
         /// The management action to perform.
@@ -123,6 +135,11 @@ pub enum ExtCommand {
     /// Download and verify the JAR artifact published for a package.
     Install {
         /// Package identifier from a stored index.
+        package: String,
+    },
+    /// List the Sources provided by an installed Extension.
+    Info {
+        /// Package identifier of the installed Extension.
         package: String,
     },
 }
@@ -160,8 +177,9 @@ pub async fn run_with(cli: Cli, factory: SpawnTransport) -> i32 {
     if matches!(
         &cli.command,
         Command::Handshake
+            | Command::Manga { .. }
             | Command::Ext {
-                action: ExtCommand::Install { .. }
+                action: ExtCommand::Install { .. } | ExtCommand::Info { .. },
             }
     ) {
         let mut stdout = std::io::stdout().lock();
@@ -225,6 +243,9 @@ pub async fn run_with_streams(
                 )
                 .await
             }
+            ExtCommand::Info { package } => {
+                run_ext_info(&package, json, factory, &data_dir, stdout, stderr).await
+            }
             other => {
                 let outcome =
                     tokio::task::spawn_blocking(move || run_ext(&other, json, &data_dir)).await;
@@ -234,6 +255,18 @@ pub async fn run_with_streams(
                 }
             }
         },
+        Command::Manga { url, source } => {
+            run_manga(
+                &url,
+                source.as_deref(),
+                json,
+                factory,
+                &data_dir,
+                stdout,
+                stderr,
+            )
+            .await
+        }
         Command::Jre { command } => {
             let outcome = tokio::task::spawn_blocking(move || {
                 run_jre_with(&command, &data_dir, &HttpFetcher, json)
@@ -383,6 +416,328 @@ pub async fn handshake_with(factory: SpawnTransport) -> Result<Handshake, Bridge
     Ok(handshake)
 }
 
+async fn connect_client(
+    factory: SpawnTransport,
+    extension_lib: Option<&str>,
+) -> Result<BridgeClient, BridgeError> {
+    let mut session = BridgeSession::new(factory);
+    let (client, _handshake) = session.connect_with(extension_lib).await?;
+    Ok(client)
+}
+
+async fn sources_for_installed(
+    client: &BridgeClient,
+    installed: &zxcp_ext::store::InstalledExtension,
+) -> Result<Vec<SourceInfo>, BridgeError> {
+    client.list_sources(Path::new(&installed.jar_path)).await
+}
+
+async fn run_ext_info(
+    package: &str,
+    json: bool,
+    factory: SpawnTransport,
+    data_dir: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let database = data_dir.join(DATABASE_FILE);
+    let store = match Store::open(&database) {
+        Ok(store) => store,
+        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    };
+    let installed = match store.find_installed(package) {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return report_to(
+                stdout,
+                stderr,
+                &format!("extension is not installed: {package}"),
+                json,
+                1,
+                "error",
+            );
+        }
+        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    };
+    let declared = store
+        .find_extension(package)
+        .ok()
+        .flatten()
+        .map(|indexed| indexed.extension.extension_lib);
+    let client = match connect_client(factory, declared.as_deref()).await {
+        Ok(client) => client,
+        Err(error) => {
+            return report_to(
+                stdout,
+                stderr,
+                &error.to_string(),
+                json,
+                EXIT_BRIDGE_UNAVAILABLE,
+                "bridge_unavailable",
+            );
+        }
+    };
+    let sources = match sources_for_installed(&client, &installed).await {
+        Ok(sources) => sources,
+        Err(error) => {
+            return report_to(
+                stdout,
+                stderr,
+                &error.to_string(),
+                json,
+                EXIT_BRIDGE_UNAVAILABLE,
+                "bridge_unavailable",
+            );
+        }
+    };
+    emit_sources(package, &sources, json, stdout, stderr)
+}
+
+fn emit_sources(
+    package: &str,
+    sources: &[SourceInfo],
+    json: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let rows: Vec<_> = sources
+        .iter()
+        .map(|source| {
+            json!({
+                "id": source.id,
+                "name": source.name,
+                "language": source.language,
+            })
+        })
+        .collect();
+    let data = json!({
+        "ok": true,
+        "command": "ext info",
+        "package": package,
+        "sources": rows,
+    });
+    let lines: Vec<_> = sources
+        .iter()
+        .map(|source| {
+            format!(
+                "ID={} NAME={} LANGUAGE={}",
+                source.id, source.name, source.language
+            )
+        })
+        .collect();
+    let human = if lines.is_empty() {
+        "no sources found".to_owned()
+    } else {
+        lines.join("\n")
+    };
+    let written = if json {
+        let _ = writeln!(stderr, "{human}");
+        writeln!(stdout, "{data}")
+    } else {
+        writeln!(stdout, "{human}")
+    };
+    match written {
+        Ok(()) => 0,
+        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    }
+}
+
+async fn run_manga(
+    url: &str,
+    selector: Option<&str>,
+    json: bool,
+    factory: SpawnTransport,
+    data_dir: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let database = data_dir.join(DATABASE_FILE);
+    let store = match Store::open(&database) {
+        Ok(store) => store,
+        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    };
+    let installed = match store.list_installed() {
+        Ok(rows) => rows,
+        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    };
+    let declared: Vec<String> = installed
+        .iter()
+        .filter_map(|row| {
+            store
+                .find_extension(&row.package)
+                .ok()
+                .flatten()
+                .map(|indexed| indexed.extension.extension_lib)
+        })
+        .collect();
+    if let Some(version) = declared
+        .iter()
+        .find(|version| !library_version_supported(version))
+    {
+        return report_to(
+            stdout,
+            stderr,
+            &format!("extension library version {version} is not supported"),
+            json,
+            1,
+            "error",
+        );
+    }
+    let client = match connect_client(factory, declared.first().map(String::as_str)).await {
+        Ok(client) => client,
+        Err(error) => {
+            return report_to(
+                stdout,
+                stderr,
+                &error.to_string(),
+                json,
+                EXIT_BRIDGE_UNAVAILABLE,
+                "bridge_unavailable",
+            );
+        }
+    };
+    let mut matches: Vec<(String, SourceInfo)> = Vec::new();
+    for record in &installed {
+        let sources = match sources_for_installed(&client, record).await {
+            Ok(sources) => sources,
+            Err(error) => {
+                let _ = writeln!(
+                    stderr,
+                    "warning: cannot list sources for {}: {error}",
+                    record.package
+                );
+                let _ = stderr.flush();
+                continue;
+            }
+        };
+        for source in sources {
+            let matches_selector = match selector {
+                Some(value) => source.id == value || source.name.eq_ignore_ascii_case(value),
+                None => true,
+            };
+            if matches_selector {
+                matches.push((record.jar_path.clone(), source));
+            }
+        }
+    }
+    if matches.len() > 1 {
+        let candidates: Vec<_> = matches
+            .iter()
+            .map(|(_, source)| format!("{} ({})", source.name, source.id))
+            .collect();
+        return report_to(
+            stdout,
+            stderr,
+            &format!(
+                "source is ambiguous; pass --source with one of: {}",
+                candidates.join(", ")
+            ),
+            json,
+            1,
+            "error",
+        );
+    }
+    let Some((jar_path, source)) = matches.into_iter().next() else {
+        let message = match selector {
+            Some(value) => format!("no source matches {value}"),
+            None => "no source is available; install an extension first".to_owned(),
+        };
+        return report_to(stdout, stderr, &message, json, 1, "error");
+    };
+    let update = match client
+        .get_manga_update(Path::new(&jar_path), &source.id, url)
+        .await
+    {
+        Ok(update) => update,
+        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    };
+    emit_manga(&update, source.name.as_str(), json, stdout, stderr)
+}
+
+fn emit_manga(
+    update: &zxcp_bridge::SeriesUpdate,
+    source_name: &str,
+    json: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let series = &update.manga;
+    let chapters: Vec<_> = update
+        .chapters
+        .iter()
+        .map(|chapter| {
+            json!({
+                "url": chapter.url,
+                "name": chapter.name,
+                "number": chapter.chapter_number,
+                "scanlator": chapter.scanlator,
+                "dateUpload": chapter.date_upload,
+            })
+        })
+        .collect();
+    let data = json!({
+        "ok": true,
+        "command": "manga",
+        "source": source_name,
+        "title": series.title,
+        "author": series.author,
+        "artist": series.artist,
+        "status": status_label(series.status),
+        "description": series.description,
+        "genres": split_genres(&series.genre),
+        "coverUrl": series.thumbnail_url,
+        "chapters": chapters,
+    });
+    let mut lines = vec![
+        format!("TITLE={}", series.title),
+        format!("AUTHOR={}", series.author),
+        format!("ARTIST={}", series.artist),
+        format!("STATUS={}", status_label(series.status)),
+        format!("DESCRIPTION={}", series.description),
+        format!("GENRES={}", series.genre),
+        format!("COVER={}", series.thumbnail_url),
+    ];
+    for chapter in &update.chapters {
+        lines.push(format!(
+            "CHAPTER {} {} date={}",
+            chapter.chapter_number, chapter.name, chapter.date_upload
+        ));
+    }
+    let human = lines.join("\n");
+    let written = if json {
+        let _ = writeln!(stderr, "{human}");
+        writeln!(stdout, "{data}")
+    } else {
+        writeln!(stdout, "{human}")
+    };
+    match written {
+        Ok(()) => 0,
+        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    }
+}
+
+fn status_label(status: i32) -> &'static str {
+    match status {
+        0 => "unknown",
+        1 => "ongoing",
+        2 => "completed",
+        3 => "licensed",
+        4 => "publishing finished",
+        5 => "cancelled",
+        6 => "on hiatus",
+        _ => "unknown",
+    }
+}
+
+fn split_genres(genre: &str) -> Vec<String> {
+    genre
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 fn run_repo(action: RepoCommand, json: bool, data_dir: &Path) -> i32 {
     if let Err(error) = fs::create_dir_all(data_dir) {
         return report(&error.to_string(), json, 1, "error");
@@ -450,9 +805,11 @@ fn run_ext(action: &ExtCommand, json: bool, data_dir: &Path) -> i32 {
     let outcome = Store::open(&database).and_then(|store| match action {
         ExtCommand::List => store.list_browse_extensions(None),
         ExtCommand::Search { query } => store.list_browse_extensions(Some(query)),
-        ExtCommand::Install { .. } => Err(zxcp_ext::Error::InvalidIndex {
-            detail: "install is handled before browse".to_owned(),
-        }),
+        ExtCommand::Install { .. } | ExtCommand::Info { .. } => {
+            Err(zxcp_ext::Error::InvalidIndex {
+                detail: "this operation is handled before browse".to_owned(),
+            })
+        }
     });
     match outcome {
         Ok(rows) => {
@@ -460,6 +817,7 @@ fn run_ext(action: &ExtCommand, json: bool, data_dir: &Path) -> i32 {
                 ExtCommand::List => ("ext list", None),
                 ExtCommand::Search { query } => ("ext search", Some(query.as_str())),
                 ExtCommand::Install { .. } => ("ext install", None),
+                ExtCommand::Info { .. } => ("ext info", None),
             };
             let data = browse_json(command, query, &rows);
             let human = browse_human(&rows);
@@ -510,14 +868,19 @@ async fn run_install(
         Ok(digests) => digests,
         Err(error) => {
             discard_pending(pending).await;
-            return report_to(
-                stdout,
-                stderr,
-                &error.to_string(),
-                json,
-                EXIT_BRIDGE_UNAVAILABLE,
-                "bridge_unavailable",
-            );
+            return match error {
+                BridgeError::Rejected { message, .. } => {
+                    report_to(stdout, stderr, &message, json, 1, "verification_failed")
+                }
+                other => report_to(
+                    stdout,
+                    stderr,
+                    &other.to_string(),
+                    json,
+                    EXIT_BRIDGE_UNAVAILABLE,
+                    "bridge_unavailable",
+                ),
+            };
         }
     };
 
