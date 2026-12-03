@@ -12,6 +12,7 @@ path = "src/main.rs"
 zxcp-core.workspace = true
 zxcp-bridge.workspace = true
 zxcp-ext.workspace = true
+zxcp-download.workspace = true
 clap.workspace = true
 directories.workspace = true
 serde.workspace = true
@@ -26,6 +27,7 @@ rusqlite.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "net"] }
+zip.workspace = true
 
 [lints]
 workspace = true

@@ -1661,8 +1661,10 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing-subscriber",
+ "zip",
  "zxcp-bridge",
  "zxcp-core",
+ "zxcp-download",
  "zxcp-ext",
 ]
 
@@ -1673,6 +1675,11 @@ version = "0.1.0"
 [[package]]
 name = "zxcp-download"
 version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror",
+ "zip",
+]
 
 [[package]]
 name = "zxcp-ext"

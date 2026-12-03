@@ -76,7 +76,7 @@ async fn unsupported_extension_library_version_fails_the_handshake() {
 
 #[tokio::test]
 async fn notifications_without_ids_carry_progress_and_logs() {
-    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let (sender, mut receiver) = mpsc::channel(8);
     let mut session = BridgeSession::new(factory(vec![Behavior::Handshake {
         protocol_version: 1,
         bridge_version: "0.1.0".to_owned(),

@@ -62,10 +62,7 @@ pub struct BridgeClient {
 impl BridgeClient {
     /// Creates a client on top of a transport, forwarding notifications to `sink` when given.
     #[must_use]
-    pub fn new(
-        transport: BoxedTransport,
-        sink: Option<mpsc::UnboundedSender<Notification>>,
-    ) -> Self {
+    pub fn new(transport: BoxedTransport, sink: Option<mpsc::Sender<Notification>>) -> Self {
         let (read, write) = tokio::io::split(transport);
         let pending: Pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let reader_pending = Arc::clone(&pending);
@@ -443,7 +440,7 @@ impl Drop for BridgeClient {
 fn dispatch(
     message: &Value,
     pending: &Pending,
-    sink: Option<&mpsc::UnboundedSender<Notification>>,
+    sink: Option<&mpsc::Sender<Notification>>,
 ) -> Result<(), BridgeError> {
     let has_id = message.get("id").is_some();
     if has_id {
@@ -483,8 +480,10 @@ fn dispatch(
         params: message.get("params").cloned().unwrap_or(Value::Null),
     };
     tracing::debug!(method = %notification.method, "bridge notification");
-    if let Some(sink) = sink {
-        let _ = sink.send(notification);
+    if let Some(sink) = sink
+        && let Err(error) = sink.try_send(notification)
+    {
+        tracing::warn!(error = %error, "dropping bridge notification");
     }
     Ok(())
 }

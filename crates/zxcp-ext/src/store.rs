@@ -58,6 +58,23 @@ const MIGRATIONS_SLICE: &[M<'static>] = &[
          ALTER TABLE installed_extensions ADD COLUMN jar_path TEXT;
          ALTER TABLE installed_extensions ADD COLUMN signer_fingerprint TEXT;",
     ),
+    M::up(
+        "CREATE TABLE queue (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             chapter_url TEXT NOT NULL,
+             manga_url TEXT NOT NULL,
+             source TEXT NOT NULL,
+             state TEXT NOT NULL,
+             attempts INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE downloads (
+             job_id INTEGER PRIMARY KEY REFERENCES queue(id) ON DELETE CASCADE,
+             staging_path TEXT,
+             total_pages INTEGER,
+             downloaded_pages INTEGER,
+             error TEXT
+         );",
+    ),
 ];
 const MIGRATIONS: Migrations<'static> = Migrations::from_slice(MIGRATIONS_SLICE);
 const LOWER_FUNCTION: &str = "zxcp_lower";
@@ -131,6 +148,31 @@ pub struct InstalledExtension {
     pub jar_path: String,
     /// Signer fingerprint accepted during installation.
     pub signer_fingerprint: String,
+}
+
+/// One Chapter requested for download, with its latest persisted state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DownloadJob {
+    /// Identifier assigned when the job was queued.
+    pub id: i64,
+    /// URL of the requested Chapter.
+    pub chapter_url: String,
+    /// URL of the Series that owns the Chapter.
+    pub manga_url: String,
+    /// Human-readable Source that serves the Chapter.
+    pub source: String,
+    /// Current queue state: `queued`, `downloading`, `downloaded`, or `error`.
+    pub state: String,
+    /// Number of download attempts started for this job.
+    pub attempts: i64,
+    /// Staging directory recorded for the current attempt.
+    pub staging_path: Option<String>,
+    /// Number of Pages the Source reported.
+    pub total_pages: Option<i64>,
+    /// Number of Pages written to staging.
+    pub downloaded_pages: Option<i64>,
+    /// Error text for a failed job.
+    pub error: Option<String>,
 }
 
 /// An opened metadata database with migrations already applied.
@@ -622,6 +664,143 @@ impl Store {
             extensions.push(extension);
         }
         Ok(extensions)
+    }
+
+    /// Queues one Chapter for download and returns its job identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the insert fails.
+    pub fn insert_job(&self, chapter_url: &str, manga_url: &str, source: &str) -> Result<i64> {
+        self.connection.execute(
+            "INSERT INTO queue (chapter_url, manga_url, source, state)
+             VALUES (?1, ?2, ?3, 'queued')",
+            params![chapter_url, manga_url, source],
+        )?;
+        Ok(self.connection.last_insert_rowid())
+    }
+
+    /// Marks a queued job as downloading and records its staging directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when a statement fails.
+    pub fn mark_job_downloading(&self, job_id: i64, staging_path: &str) -> Result<()> {
+        self.connection.execute(
+            "UPDATE queue SET state = 'downloading', attempts = attempts + 1 WHERE id = ?1",
+            params![job_id],
+        )?;
+        self.connection.execute(
+            "INSERT INTO downloads (job_id, staging_path) VALUES (?1, ?2)
+             ON CONFLICT(job_id) DO UPDATE SET staging_path = excluded.staging_path,
+                 error = NULL",
+            params![job_id, staging_path],
+        )?;
+        Ok(())
+    }
+
+    /// Records a successful download with its final page counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when a statement fails.
+    pub fn finish_job(
+        &self,
+        job_id: i64,
+        staging_path: &str,
+        total_pages: i64,
+        downloaded_pages: i64,
+    ) -> Result<()> {
+        self.record_job_result(
+            job_id,
+            "downloaded",
+            staging_path,
+            total_pages,
+            downloaded_pages,
+            None,
+        )
+    }
+
+    /// Records a failed download with the page counts reached before the failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when a statement fails.
+    pub fn fail_job(
+        &self,
+        job_id: i64,
+        staging_path: &str,
+        total_pages: i64,
+        downloaded_pages: i64,
+        error: &str,
+    ) -> Result<()> {
+        self.record_job_result(
+            job_id,
+            "error",
+            staging_path,
+            total_pages,
+            downloaded_pages,
+            Some(error),
+        )
+    }
+
+    fn record_job_result(
+        &self,
+        job_id: i64,
+        state: &str,
+        staging_path: &str,
+        total_pages: i64,
+        downloaded_pages: i64,
+        error: Option<&str>,
+    ) -> Result<()> {
+        self.connection.execute(
+            "UPDATE queue SET state = ?2 WHERE id = ?1",
+            params![job_id, state],
+        )?;
+        self.connection.execute(
+            "INSERT INTO downloads
+                (job_id, staging_path, total_pages, downloaded_pages, error)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(job_id) DO UPDATE SET
+                 staging_path = excluded.staging_path,
+                 total_pages = excluded.total_pages,
+                 downloaded_pages = excluded.downloaded_pages,
+                 error = excluded.error",
+            params![job_id, staging_path, total_pages, downloaded_pages, error],
+        )?;
+        Ok(())
+    }
+
+    /// Reads one queued job with its persisted download details.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the query fails.
+    pub fn find_job(&self, job_id: i64) -> Result<Option<DownloadJob>> {
+        self.connection
+            .query_row(
+                "SELECT q.id, q.chapter_url, q.manga_url, q.source, q.state, q.attempts,
+                        d.staging_path, d.total_pages, d.downloaded_pages, d.error
+                 FROM queue q LEFT JOIN downloads d ON d.job_id = q.id
+                 WHERE q.id = ?1",
+                params![job_id],
+                |row| {
+                    Ok(DownloadJob {
+                        id: row.get(0)?,
+                        chapter_url: row.get(1)?,
+                        manga_url: row.get(2)?,
+                        source: row.get(3)?,
+                        state: row.get(4)?,
+                        attempts: row.get(5)?,
+                        staging_path: row.get(6)?,
+                        total_pages: row.get(7)?,
+                        downloaded_pages: row.get(8)?,
+                        error: row.get(9)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Error::from)
     }
 }
 

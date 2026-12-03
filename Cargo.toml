@@ -21,6 +21,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(zxcp_embedded_bridge)'] }
 zxcp-core = { path = "crates/zxcp-core" }
 zxcp-bridge = { path = "crates/zxcp-bridge" }
 zxcp-ext = { path = "crates/zxcp-ext" }
+zxcp-download = { path = "crates/zxcp-download" }
 clap = { version = "4.6.7", features = ["derive"] }
 directories = "6.0.0"
 flate2 = "1.1.11"

@@ -8,7 +8,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use zxcp_ext::{Error, Repository, SourceRecord, Store};
+use zxcp_ext::{Error, Repository, SourceRecord, Store, store::DownloadJob};
 
 const FINGERPRINT: &str = "9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d671a5a75d4da2";
 const INDEX_URL: &str = "http://127.0.0.1:8080/repo/index.pb";
@@ -147,6 +147,76 @@ fn an_unconfirmed_fingerprint_is_never_stored() {
         repositories.is_empty(),
         "unexpected repositories: {repositories:?}"
     );
+}
+
+#[test]
+fn a_download_job_tracks_its_state_staging_path_and_page_counts() {
+    let path = temp_db("download-job");
+    let store = Store::open(&path).expect("open database");
+    let id = store
+        .insert_job(
+            "https://series.test/a/12",
+            "https://series.test/a",
+            "Alpha Source",
+        )
+        .expect("insert job");
+
+    let queued: DownloadJob = store
+        .find_job(id)
+        .expect("read queued job")
+        .expect("job exists");
+    assert_eq!(queued.chapter_url, "https://series.test/a/12");
+    assert_eq!(queued.manga_url, "https://series.test/a");
+    assert_eq!(queued.source, "Alpha Source");
+    assert_eq!(queued.state, "queued");
+    assert_eq!(queued.attempts, 0);
+
+    store
+        .mark_job_downloading(id, "/tmp/staging")
+        .expect("mark downloading");
+    let active = store
+        .find_job(id)
+        .expect("read active job")
+        .expect("job exists");
+    assert_eq!(active.state, "downloading");
+    assert_eq!(active.staging_path.as_deref(), Some("/tmp/staging"));
+
+    store
+        .finish_job(id, "/tmp/staging", 3, 3)
+        .expect("finish job");
+    let finished = store
+        .find_job(id)
+        .expect("read finished job")
+        .expect("job exists");
+    assert_eq!(finished.state, "downloaded");
+    assert_eq!(finished.total_pages, Some(3));
+    assert_eq!(finished.downloaded_pages, Some(3));
+    assert!(finished.error.is_none());
+}
+
+#[test]
+fn a_failed_download_job_keeps_the_error_and_partial_counts() {
+    let path = temp_db("failed-job");
+    let store = Store::open(&path).expect("open database");
+    let id = store
+        .insert_job(
+            "https://series.test/a/13",
+            "https://series.test/a",
+            "Alpha Source",
+        )
+        .expect("insert job");
+    store
+        .fail_job(id, "/tmp/staging", 2, 1, "page could not be fetched")
+        .expect("fail job");
+
+    let job = store
+        .find_job(id)
+        .expect("read failed job")
+        .expect("job exists");
+    assert_eq!(job.state, "error");
+    assert_eq!(job.total_pages, Some(2));
+    assert_eq!(job.downloaded_pages, Some(1));
+    assert_eq!(job.error.as_deref(), Some("page could not be fetched"));
 }
 
 #[test]

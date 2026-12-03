@@ -13,7 +13,7 @@ use crate::{
 /// Owns bridge startup and the single restart allowed after a protocol failure.
 pub struct BridgeSession {
     factory: SpawnTransport,
-    sink: Option<mpsc::UnboundedSender<Notification>>,
+    sink: Option<mpsc::Sender<Notification>>,
     restarts: u8,
 }
 
@@ -29,7 +29,7 @@ impl BridgeSession {
     }
 
     /// Forwards received notifications to `sink` in addition to tracing.
-    pub fn set_notification_sink(&mut self, sink: mpsc::UnboundedSender<Notification>) {
+    pub fn set_notification_sink(&mut self, sink: mpsc::Sender<Notification>) {
         self.sink = Some(sink);
     }
 

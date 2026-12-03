@@ -17,20 +17,26 @@ use std::fmt::Write as _;
 
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 use zxcp_bridge::{
     AssetFetcher, BridgeClient, BridgeError, BridgeSession, CommandProbe, Handshake, HttpFetcher,
-    JavaSources, SearchFilter, SourceInfo, SpawnTransport, install_jre, list_jre, remove_jre,
-    resolve_java, spawn_bridge,
+    JavaSources, Notification, SearchFilter, SourceInfo, SpawnTransport, install_jre, list_jre,
+    remove_jre, resolve_java, spawn_bridge,
 };
 use zxcp_core::{
     EXIT_BRIDGE_UNAVAILABLE, EXIT_TRUST_CONFIRMATION_REQUIRED, library_version_supported,
 };
+use zxcp_download::{ChapterFailure, ChapterRequest, ChapterResult, JobHandle, download_chapter};
 use zxcp_ext::{
     BrowseExtension, ExtensionRecord, Store, install, load_repository, resolve_index_url,
+    store::InstalledExtension,
 };
 
 const DATABASE_FILE: &str = "zxcp.sqlite3";
 const EXIT_USAGE: i32 = 2;
+const DEFAULT_PADDING_WIDTH: usize = 3;
+const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const NOTIFICATION_QUEUE: usize = 32;
 
 /// Callback that answers a trust confirmation prompt on a blocking worker.
 pub type Confirmation = Box<dyn FnOnce(&str) -> bool + Send>;
@@ -102,6 +108,21 @@ pub enum Command {
         /// Source id or name, needed when the URL is ambiguous.
         #[arg(long)]
         source: Option<String>,
+    },
+
+    /// Download one Chapter into a CBZ archive.
+    Download {
+        /// Chapter URL published by a source.
+        url: String,
+        /// Source id or name, needed when the URL is ambiguous.
+        #[arg(long)]
+        source: Option<String>,
+        /// Directory that receives the source and series folders.
+        #[arg(short, long, value_name = "DIR")]
+        output: Option<PathBuf>,
+        /// Minimum digit count of the chapter number's integer part.
+        #[arg(long, value_name = "N", default_value_t = DEFAULT_PADDING_WIDTH)]
+        padding_width: usize,
     },
 
     /// Search installed Sources for Series matching a query.
@@ -195,6 +216,7 @@ pub async fn run_with(cli: Cli, factory: SpawnTransport) -> i32 {
         &cli.command,
         Command::Handshake
             | Command::Manga { .. }
+            | Command::Download { .. }
             | Command::Search { .. }
             | Command::Ext {
                 action: ExtCommand::Install { .. } | ExtCommand::Info { .. },
@@ -280,6 +302,29 @@ pub async fn run_with_streams(
                 json,
                 factory,
                 &data_dir,
+                stdout,
+                stderr,
+            )
+            .await
+        }
+        Command::Download {
+            url,
+            source,
+            output,
+            padding_width,
+        } => {
+            let current_dir = PathBuf::from(".");
+            let output_dir = output.as_deref().unwrap_or(current_dir.as_path());
+            run_download(
+                DownloadOptions {
+                    url: &url,
+                    selector: source.as_deref(),
+                    output: output_dir,
+                    padding_width,
+                    data_dir: &data_dir,
+                    factory,
+                    json,
+                },
                 stdout,
                 stderr,
             )
@@ -456,15 +501,19 @@ pub async fn handshake_with(factory: SpawnTransport) -> Result<Handshake, Bridge
 async fn connect_client(
     factory: SpawnTransport,
     extension_lib: Option<&str>,
+    sink: Option<mpsc::Sender<Notification>>,
 ) -> Result<BridgeClient, BridgeError> {
     let mut session = BridgeSession::new(factory);
+    if let Some(sink) = sink {
+        session.set_notification_sink(sink);
+    }
     let (client, _handshake) = session.connect_with(extension_lib).await?;
     Ok(client)
 }
 
 async fn sources_for_installed(
     client: &BridgeClient,
-    installed: &zxcp_ext::store::InstalledExtension,
+    installed: &InstalledExtension,
 ) -> Result<Vec<SourceInfo>, BridgeError> {
     client.list_sources(Path::new(&installed.jar_path)).await
 }
@@ -501,7 +550,7 @@ async fn run_ext_info(
         .ok()
         .flatten()
         .map(|indexed| indexed.extension.extension_lib);
-    let client = match connect_client(factory, declared.as_deref()).await {
+    let client = match connect_client(factory, declared.as_deref(), None).await {
         Ok(client) => client,
         Err(error) => {
             return report_to(
@@ -624,7 +673,7 @@ async fn run_manga(
             "error",
         );
     }
-    let client = match connect_client(factory, declared.first().map(String::as_str)).await {
+    let client = match connect_client(factory, declared.first().map(String::as_str), None).await {
         Ok(client) => client,
         Err(error) => {
             return report_to(
@@ -899,7 +948,7 @@ async fn run_search(
             "error",
         );
     }
-    let client = match connect_client(factory, declared.first().map(String::as_str)).await {
+    let client = match connect_client(factory, declared.first().map(String::as_str), None).await {
         Ok(client) => client,
         Err(error) => {
             return report_to(
@@ -1071,6 +1120,504 @@ fn emit_search(
     };
     match written {
         Ok(()) => 0,
+        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    }
+}
+
+/// One job row held by the blocking download worker.
+struct StoredJob {
+    /// Open metadata database.
+    store: Store,
+    /// Identifier of the queued Download Job.
+    id: i64,
+}
+
+impl JobHandle for StoredJob {
+    fn start(&self, staging: &Path) -> Result<(), String> {
+        self.store
+            .mark_job_downloading(self.id, &staging.to_string_lossy())
+            .map_err(|error| error.to_string())
+    }
+
+    fn finish(&self, staging: &Path, total: usize, downloaded: usize) -> Result<(), String> {
+        self.store
+            .finish_job(
+                self.id,
+                &staging.to_string_lossy(),
+                total as i64,
+                downloaded as i64,
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    fn fail(
+        &self,
+        staging: Option<&Path>,
+        total: usize,
+        downloaded: usize,
+        error: &str,
+    ) -> Result<(), String> {
+        let record = staging.map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+        self.store
+            .fail_job(self.id, &record, total as i64, downloaded as i64, error)
+            .map_err(|failure| failure.to_string())
+    }
+}
+
+fn prepare_download(database: &Path) -> Result<(Vec<InstalledExtension>, Vec<String>), String> {
+    let store = Store::open(database).map_err(|error| error.to_string())?;
+    let installed = store.list_installed().map_err(|error| error.to_string())?;
+    let declared = installed
+        .iter()
+        .filter_map(|row| {
+            store
+                .find_extension(&row.package)
+                .ok()
+                .flatten()
+                .map(|indexed| indexed.extension.extension_lib)
+        })
+        .collect();
+    Ok((installed, declared))
+}
+
+fn insert_download_job(
+    database: &Path,
+    chapter_url: &str,
+    manga_url: &str,
+    source: &str,
+) -> Result<i64, String> {
+    let store = Store::open(database).map_err(|error| error.to_string())?;
+    store
+        .insert_job(chapter_url, manga_url, source)
+        .map_err(|error| error.to_string())
+}
+
+fn write_notification(notice: &Notification, stderr: &mut dyn Write) {
+    let line = json!({ "method": notice.method, "params": notice.params });
+    let _ = writeln!(stderr, "{line}");
+    let _ = stderr.flush();
+}
+
+fn drain_notifications(receiver: &mut mpsc::Receiver<Notification>, stderr: &mut dyn Write) {
+    while let Ok(notice) = receiver.try_recv() {
+        write_notification(&notice, stderr);
+    }
+}
+
+fn page_image_url(page: &zxcp_bridge::Page) -> &str {
+    page.image_url.as_deref().unwrap_or(&page.url)
+}
+
+fn series_url_candidate(chapter_url: &str) -> String {
+    chapter_url
+        .rsplit_once('/')
+        .filter(|(prefix, _)| !prefix.is_empty())
+        .map_or_else(|| chapter_url.to_owned(), |(prefix, _)| prefix.to_owned())
+}
+
+/// Labels reported for one completed download.
+struct DownloadLabels<'a> {
+    /// Human-readable Source name.
+    source: &'a str,
+    /// Series title reported by the source.
+    series: &'a str,
+    /// Chapter number reported by the source.
+    chapter_number: f32,
+}
+
+fn emit_download(
+    labels: &DownloadLabels<'_>,
+    outcome: &ChapterResult,
+    job_id: i64,
+    json: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    if let Some(warning) = &outcome.warning {
+        let _ = writeln!(stderr, "warning: {warning}");
+        let _ = stderr.flush();
+    }
+    let data = json!({
+        "ok": true,
+        "command": "download",
+        "source": labels.source,
+        "series": labels.series,
+        "chapter": labels.chapter_number,
+        "path": outcome.path,
+        "cover": outcome.cover,
+        "pages": outcome.pages,
+        "job": job_id,
+    });
+    let human = format!(
+        "CHAPTER={} PATH={} COVER={} PAGES={}",
+        labels.chapter_number,
+        outcome.path.display(),
+        outcome.cover.display(),
+        outcome.pages
+    );
+    let written = if json {
+        let _ = writeln!(stderr, "{human}");
+        writeln!(stdout, "{data}")
+    } else {
+        writeln!(stdout, "{human}")
+    };
+    match written {
+        Ok(()) => 0,
+        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    }
+}
+
+/// Arguments supplied to one Chapter download.
+struct DownloadOptions<'a> {
+    /// Chapter URL requested by the caller.
+    url: &'a str,
+    /// Source id or name that limits resolution.
+    selector: Option<&'a str>,
+    /// Output directory chosen by the caller.
+    output: &'a Path,
+    /// Minimum digit count of the integer part of the Chapter number.
+    padding_width: usize,
+    /// Directory that holds metadata.
+    data_dir: &'a Path,
+    /// Factory used to start the bridge.
+    factory: SpawnTransport,
+    /// Whether stdout carries exactly one JSON object.
+    json: bool,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "source selection and one chapter download form one command"
+)]
+async fn run_download(
+    options: DownloadOptions<'_>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let DownloadOptions {
+        url,
+        selector,
+        output,
+        padding_width,
+        data_dir,
+        factory,
+        json,
+    } = options;
+    if padding_width == 0 {
+        return report_to(
+            stdout,
+            stderr,
+            "padding width must be positive",
+            json,
+            EXIT_USAGE,
+            "usage",
+        );
+    }
+    let database = data_dir.join(DATABASE_FILE);
+    let prepared = tokio::task::spawn_blocking({
+        let database = database.clone();
+        move || prepare_download(&database)
+    })
+    .await;
+    let (installed, declared) = match prepared {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(message)) => return report_to(stdout, stderr, &message, json, 1, "error"),
+        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    };
+    if let Some(version) = declared
+        .iter()
+        .find(|version| !library_version_supported(version))
+    {
+        return report_to(
+            stdout,
+            stderr,
+            &format!("extension library version {version} is not supported"),
+            json,
+            1,
+            "error",
+        );
+    }
+
+    let (sink, mut receiver) = mpsc::channel(NOTIFICATION_QUEUE);
+    let client =
+        match connect_client(factory, declared.first().map(String::as_str), Some(sink)).await {
+            Ok(client) => client,
+            Err(error) => {
+                drain_notifications(&mut receiver, stderr);
+                return report_to(
+                    stdout,
+                    stderr,
+                    &error.to_string(),
+                    json,
+                    EXIT_BRIDGE_UNAVAILABLE,
+                    "bridge_unavailable",
+                );
+            }
+        };
+
+    let mut matches: Vec<(String, SourceInfo)> = Vec::new();
+    for record in &installed {
+        let sources = match sources_for_installed(&client, record).await {
+            Ok(sources) => sources,
+            Err(error) => {
+                let _ = writeln!(
+                    stderr,
+                    "warning: cannot list sources for {}: {error}",
+                    record.package
+                );
+                let _ = stderr.flush();
+                continue;
+            }
+        };
+        for source in sources {
+            let selected = match selector {
+                Some(value) => source.id == value || source.name.eq_ignore_ascii_case(value),
+                None => true,
+            };
+            if selected {
+                matches.push((record.jar_path.clone(), source));
+            }
+        }
+    }
+    if matches.len() > 1 {
+        let candidates: Vec<_> = matches
+            .iter()
+            .map(|(_, source)| format!("{} ({})", source.name, source.id))
+            .collect();
+        drain_notifications(&mut receiver, stderr);
+        return report_to(
+            stdout,
+            stderr,
+            &format!(
+                "source is ambiguous; pass --source with one of: {}",
+                candidates.join(", ")
+            ),
+            json,
+            1,
+            "error",
+        );
+    }
+    let Some((jar_path, source)) = matches.into_iter().next() else {
+        let message = match selector {
+            Some(value) => format!("no source matches {value}"),
+            None => "no source is available; install an extension first".to_owned(),
+        };
+        let (code, error_code) = match selector {
+            Some(_) => (EXIT_USAGE, "usage"),
+            None => (1, "error"),
+        };
+        drain_notifications(&mut receiver, stderr);
+        return report_to(stdout, stderr, &message, json, code, error_code);
+    };
+    let jar = PathBuf::from(&jar_path);
+
+    let candidate = series_url_candidate(url);
+    let mut detail_urls = vec![candidate];
+    if detail_urls[0] != url {
+        detail_urls.push(url.to_owned());
+    }
+    let mut resolved: Option<(zxcp_bridge::SeriesUpdate, usize)> = None;
+    let mut last_error: Option<BridgeError> = None;
+    for detail_url in detail_urls {
+        match client.get_manga_update(&jar, &source.id, &detail_url).await {
+            Ok(update) => {
+                if let Some(position) = update
+                    .chapters
+                    .iter()
+                    .position(|chapter| chapter.url == url)
+                {
+                    resolved = Some((update, position));
+                    break;
+                }
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let (update, chapter_index) = match resolved {
+        Some(resolved) => resolved,
+        None => {
+            drain_notifications(&mut receiver, stderr);
+            if let Some(error) = last_error {
+                return report_to(
+                    stdout,
+                    stderr,
+                    &error.to_string(),
+                    json,
+                    EXIT_BRIDGE_UNAVAILABLE,
+                    "bridge_unavailable",
+                );
+            }
+            return report_to(
+                stdout,
+                stderr,
+                &format!("no chapter with URL {url} in this series"),
+                json,
+                1,
+                "error",
+            );
+        }
+    };
+    let chapter = &update.chapters[chapter_index];
+    let pages = match client.get_page_list(&jar, &source.id, &chapter.url).await {
+        Ok(pages) => pages,
+        Err(error) => {
+            drain_notifications(&mut receiver, stderr);
+            return report_to(
+                stdout,
+                stderr,
+                &error.to_string(),
+                json,
+                EXIT_BRIDGE_UNAVAILABLE,
+                "bridge_unavailable",
+            );
+        }
+    };
+    if pages.is_empty() {
+        drain_notifications(&mut receiver, stderr);
+        return report_to(
+            stdout,
+            stderr,
+            &format!("chapter has no pages: {url}"),
+            json,
+            1,
+            "error",
+        );
+    }
+
+    let cover_url =
+        (!update.manga.thumbnail_url.trim().is_empty()).then(|| update.manga.thumbnail_url.clone());
+    let cover_fallback_url = match update.chapters.first() {
+        Some(first) if first.url == chapter.url => {
+            pages.first().map(|page| page_image_url(page).to_owned())
+        }
+        Some(first) => match client.get_page_list(&jar, &source.id, &first.url).await {
+            Ok(first_pages) => first_pages
+                .first()
+                .map(|page| page_image_url(page).to_owned()),
+            Err(error) => {
+                drain_notifications(&mut receiver, stderr);
+                return report_to(
+                    stdout,
+                    stderr,
+                    &error.to_string(),
+                    json,
+                    EXIT_BRIDGE_UNAVAILABLE,
+                    "bridge_unavailable",
+                );
+            }
+        },
+        None => None,
+    };
+    if cover_url.is_none() && cover_fallback_url.is_none() {
+        drain_notifications(&mut receiver, stderr);
+        return report_to(
+            stdout,
+            stderr,
+            &format!("no cover is available for {url}"),
+            json,
+            1,
+            "error",
+        );
+    }
+
+    let source_name = source.name.clone();
+    let series_title = update.manga.title.clone();
+    let chapter_number = chapter.chapter_number;
+    let job_id = match tokio::task::spawn_blocking({
+        let database = database.clone();
+        let chapter_url = url.to_owned();
+        let manga_url = update.manga.url.clone();
+        let source_name = source_name.clone();
+        move || insert_download_job(&database, &chapter_url, &manga_url, &source_name)
+    })
+    .await
+    {
+        Ok(Ok(id)) => id,
+        Ok(Err(message)) => {
+            drain_notifications(&mut receiver, stderr);
+            return report_to(stdout, stderr, &message, json, 1, "error");
+        }
+        Err(error) => {
+            drain_notifications(&mut receiver, stderr);
+            return report_to(stdout, stderr, &error.to_string(), json, 1, "error");
+        }
+    };
+
+    let request = ChapterRequest {
+        output: output.to_path_buf(),
+        chapter_url: url.to_owned(),
+        source: source_name.clone(),
+        series_title: series_title.clone(),
+        series_author: update.manga.author.clone(),
+        series_artist: update.manga.artist.clone(),
+        series_description: update.manga.description.clone(),
+        series_genre: update.manga.genre.clone(),
+        chapter_number,
+        chapter_name: chapter.name.clone(),
+        chapter_scanlator: chapter.scanlator.clone(),
+        page_urls: pages
+            .iter()
+            .map(|page| page_image_url(page).to_owned())
+            .collect(),
+        cover_url,
+        cover_fallback_url,
+    };
+    let mut worker = tokio::task::spawn_blocking(move || {
+        let store = match Store::open(&database) {
+            Ok(store) => store,
+            Err(error) => {
+                return Err(ChapterFailure {
+                    message: error.to_string(),
+                    staging: None,
+                });
+            }
+        };
+        let job = StoredJob { store, id: job_id };
+        let fetch = |image_url: &str| {
+            let bytes = HttpFetcher
+                .fetch(image_url)
+                .map_err(|error| error.to_string())?;
+            if bytes.len() > MAX_IMAGE_BYTES {
+                return Err(format!("image exceeds the size limit: {image_url}"));
+            }
+            Ok(bytes)
+        };
+        download_chapter(request, padding_width, &fetch, &job)
+    });
+    let mut closed = false;
+    let outcome = loop {
+        if closed {
+            break worker.await;
+        }
+        tokio::select! {
+            notice = receiver.recv(), if !closed => match notice {
+                Some(notice) => write_notification(&notice, stderr),
+                None => closed = true,
+            },
+            result = &mut worker => break result,
+        }
+    };
+    drain_notifications(&mut receiver, stderr);
+    match outcome {
+        Ok(Ok(result)) => emit_download(
+            &DownloadLabels {
+                source: &source_name,
+                series: &series_title,
+                chapter_number,
+            },
+            &result,
+            job_id,
+            json,
+            stdout,
+            stderr,
+        ),
+        Ok(Err(ChapterFailure { message, staging })) => {
+            let mut details = json!({ "job": job_id });
+            if let Some(path) = staging {
+                details["staging"] = json!(path);
+            }
+            report_with_details(stdout, stderr, &message, json, 1, "error", &details)
+        }
         Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
     }
 }
