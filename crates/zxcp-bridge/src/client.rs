@@ -24,7 +24,7 @@ use crate::{
     error::BridgeError,
     frame::FrameReader,
     process::BoxedTransport,
-    source::{MangasPage, Page, SeriesUpdate, SourceInfo},
+    source::{MangasPage, Page, SearchFilter, SeriesUpdate, SourceInfo},
 };
 
 type Pending = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, BridgeError>>>>>;
@@ -295,7 +295,7 @@ impl BridgeClient {
         .await
     }
 
-    /// Searches one Source for Series matching `query`.
+    /// Searches one Source for Series matching `query` with the given filter values.
     ///
     /// # Errors
     ///
@@ -306,6 +306,7 @@ impl BridgeClient {
         source_id: &str,
         page: i32,
         query: &str,
+        filters: &[SearchFilter],
     ) -> Result<MangasPage, BridgeError> {
         self.request_typed(
             "getSearchManga",
@@ -314,6 +315,7 @@ impl BridgeClient {
                 "sourceId": source_id,
                 "page": page,
                 "query": query,
+                "filters": filters,
             }),
         )
         .await

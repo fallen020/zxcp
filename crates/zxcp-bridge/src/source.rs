@@ -4,6 +4,15 @@
 
 use serde::{Deserialize, Serialize};
 
+/// A filter value supplied for one source search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchFilter {
+    /// Name of the filter published by the source.
+    pub name: String,
+    /// Value to apply, carried as text on the wire.
+    pub value: String,
+}
+
 /// One source published by an Extension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

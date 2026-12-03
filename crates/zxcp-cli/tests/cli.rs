@@ -35,6 +35,19 @@ fn help_lists_the_source_commands() {
 }
 
 #[test]
+fn search_help_lists_the_source_and_filter_flags() {
+    let output = cli()
+        .args(["search", "--help"])
+        .output()
+        .expect("run zxcp search --help");
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success());
+    assert!(text.contains("--source"), "{text}");
+    assert!(text.contains("--filter <NAME=VALUE>"), "{text}");
+}
+
+#[test]
 fn version_works_without_a_bridge_jar() {
     let output = cli().arg("--version").output().expect("run zxcp --version");
 

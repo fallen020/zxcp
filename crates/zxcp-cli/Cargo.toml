@@ -14,6 +14,7 @@ zxcp-bridge.workspace = true
 zxcp-ext.workspace = true
 clap.workspace = true
 directories.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["fs"] }
 tracing-subscriber.workspace = true

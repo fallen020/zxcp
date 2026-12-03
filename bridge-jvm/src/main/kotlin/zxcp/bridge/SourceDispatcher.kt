@@ -32,17 +32,14 @@ class SourceDispatcher {
         return pageInfo(source.getLatestUpdates(page = page))
     }
 
-    /** Searches the selected source with the given query and default filters. */
+    /** Searches the selected source with the given query and supplied filter values. */
     suspend fun search(params: JsonObject?): JsonElement {
         val source = sourceFor(params)
         val query = JsonParams.string(params?.get("query")).orEmpty()
         val page = JsonParams.int(params?.get("page")) ?: DEFAULT_PAGE
-        val result =
-            source.getSearchManga(
-                page = page,
-                query = query,
-                filters = source.getFilterList(),
-            )
+        val filters = source.getFilterList()
+        applyFilters(filters, params?.get("filters"))
+        val result = source.getSearchManga(page = page, query = query, filters = filters)
         return pageInfo(result)
     }
 

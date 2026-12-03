@@ -10,7 +10,7 @@ use std::{path::Path, sync::Arc};
 use respond::{Reply, responding_factory, responding_with};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use zxcp_bridge::{BridgeError, BridgeSession};
+use zxcp_bridge::{BridgeError, BridgeSession, SearchFilter};
 
 async fn client_for(
     responses: Vec<(&'static str, Reply)>,
@@ -129,6 +129,61 @@ async fn unsupported_latest_updates_are_reported_as_an_error() {
         error,
         BridgeError::Rejected { message, .. } if message.contains("does not support latest updates")
     ));
+}
+
+#[tokio::test]
+async fn search_sends_filter_name_value_pairs() {
+    let (client, mut received) = client_for(vec![(
+        "getSearchManga",
+        Reply::Result(json!({
+            "mangas": [{
+                "url": "https://fixture.test/series",
+                "title": "Fixture Series",
+                "thumbnailUrl": "https://fixture.test/cover.jpg",
+                "artist": "Artist",
+                "author": "Author",
+                "status": 1,
+                "description": "A local series.",
+                "genre": "Action",
+            }],
+            "hasNextPage": false,
+        })),
+    )])
+    .await;
+    let filters = vec![
+        SearchFilter {
+            name: "Genre".to_owned(),
+            value: "1".to_owned(),
+        },
+        SearchFilter {
+            name: "Ongoing".to_owned(),
+            value: "true".to_owned(),
+        },
+    ];
+
+    let page = client
+        .get_search_manga(
+            Path::new("/tmp/extension.jar"),
+            "123",
+            1,
+            "fixture",
+            &filters,
+        )
+        .await
+        .expect("search results are returned");
+
+    assert_eq!(page.mangas[0].title, "Fixture Series");
+    let _initialize = received.recv().await.expect("initialize was sent");
+    let request = received.recv().await.expect("getSearchManga was sent");
+    assert_eq!(request["method"], "getSearchManga");
+    assert_eq!(request["params"]["query"], "fixture");
+    assert_eq!(
+        request["params"]["filters"],
+        json!([
+            {"name": "Genre", "value": "1"},
+            {"name": "Ongoing", "value": "true"},
+        ])
+    );
 }
 
 #[tokio::test]
