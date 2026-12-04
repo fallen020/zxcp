@@ -1,0 +1,405 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! CLI behavior seen by a subprocess, plus the handshake command against a fake bridge.
+
+use std::process::Command as StdCommand;
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
+use zxcp_bridge::{AssetFetcher, BoxedTransport, BridgeError, JreError, SpawnTransport};
+use zxcp_cli::{Cli, Command, JreCommand, run_jre_with};
+
+const FAKE_BRIDGE_VERSION: &str = "0.2.0";
+
+fn cli() -> StdCommand {
+    StdCommand::new(env!("CARGO_BIN_EXE_zxcp"))
+}
+
+#[test]
+fn help_works_without_a_bridge_jar() {
+    let output = cli().arg("--help").output().expect("run zxcp --help");
+
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("handshake"));
+}
+
+#[test]
+fn help_lists_the_source_commands() {
+    let output = cli().args(["--help"]).output().expect("run zxcp --help");
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success());
+    assert!(text.contains("manga"), "{text}");
+    assert!(text.contains("ext"), "{text}");
+}
+
+#[test]
+fn search_help_lists_the_source_and_filter_flags() {
+    let output = cli()
+        .args(["search", "--help"])
+        .output()
+        .expect("run zxcp search --help");
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success());
+    assert!(text.contains("--source"), "{text}");
+    assert!(text.contains("--filter <NAME=VALUE>"), "{text}");
+}
+
+#[test]
+fn version_works_without_a_bridge_jar() {
+    let output = cli().arg("--version").output().expect("run zxcp --version");
+
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains(env!("CARGO_PKG_VERSION")));
+}
+
+fn missing_jar_factory() -> SpawnTransport {
+    Box::new(|| Box::pin(async { Err(BridgeError::JarNotEmbedded) }))
+}
+
+#[tokio::test]
+async fn missing_bridge_jar_exits_five() {
+    let cli = Cli {
+        json: false,
+        yes: false,
+        data_dir: None,
+        command: Command::Handshake,
+    };
+
+    assert_eq!(
+        zxcp_cli::run_with(cli, missing_jar_factory()).await,
+        zxcp_core::EXIT_BRIDGE_UNAVAILABLE
+    );
+}
+
+fn fake_factory(protocol_version: u32) -> SpawnTransport {
+    Box::new(move || {
+        let (client_side, bridge_side) = duplex(64 * 1024);
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(bridge_side);
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if message.get("method").and_then(Value::as_str) == Some("initialize") {
+                    let id = message.get("id").cloned().unwrap_or(Value::Null);
+                    let response = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": protocol_version,
+                            "bridgeVersion": FAKE_BRIDGE_VERSION,
+                            "extensionLibVersions": [6],
+                        },
+                    });
+                    let mut bytes = serde_json::to_vec(&response).expect("serialize response");
+                    bytes.push(b'\n');
+                    let _ = write.write_all(&bytes).await;
+                }
+            }
+        });
+        Box::pin(async move { Ok(Box::new(client_side) as BoxedTransport) })
+    })
+}
+
+#[tokio::test]
+async fn handshake_returns_the_negotiated_protocol_version() {
+    let handshake = zxcp_cli::handshake_with(fake_factory(1))
+        .await
+        .expect("handshake succeeds");
+
+    assert_eq!(handshake.protocol_version, 1);
+    assert_eq!(handshake.bridge_version, FAKE_BRIDGE_VERSION);
+    assert_eq!(handshake.extension_lib_versions, vec![6]);
+}
+
+fn crashing_factory() -> SpawnTransport {
+    Box::new(|| {
+        let (client_side, bridge_side) = duplex(1024);
+        drop(bridge_side);
+        Box::pin(async move { Ok(Box::new(client_side) as BoxedTransport) })
+    })
+}
+
+#[tokio::test]
+async fn handshake_mismatch_exits_five() {
+    let cli = Cli {
+        json: false,
+        yes: false,
+        data_dir: None,
+        command: Command::Handshake,
+    };
+
+    assert_eq!(
+        zxcp_cli::run_with(cli, fake_factory(99)).await,
+        zxcp_core::EXIT_BRIDGE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn unrecoverable_bridge_failure_exits_five() {
+    let cli = Cli {
+        json: false,
+        yes: false,
+        data_dir: None,
+        command: Command::Handshake,
+    };
+
+    assert_eq!(
+        zxcp_cli::run_with(cli, crashing_factory()).await,
+        zxcp_core::EXIT_BRIDGE_UNAVAILABLE
+    );
+}
+
+#[test]
+fn json_handshake_failure_is_one_error_object_and_exits_five() {
+    let output = cli()
+        .arg("--json")
+        .arg("handshake")
+        .env("ZXCP_JAVA", "/nonexistent/java")
+        .output()
+        .expect("run");
+
+    assert_eq!(
+        output.status.code(),
+        Some(zxcp_core::EXIT_BRIDGE_UNAVAILABLE)
+    );
+    let error: Value = serde_json::from_slice(&output.stdout).expect("JSON error object");
+    assert_eq!(error["ok"], false);
+    assert_eq!(error["code"], "bridge_unavailable");
+    assert!(error["message"].as_str().is_some_and(|m| !m.is_empty()));
+    assert_eq!(error["details"], json!({}));
+}
+
+#[tokio::test]
+async fn json_handshake_success_is_one_data_object() {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+
+    let code = zxcp_cli::run_handshake_with(fake_factory(1), true, &mut stdout, &mut stderr).await;
+
+    assert_eq!(code, 0);
+    let data: Value = serde_json::from_slice(&stdout).expect("stdout is one JSON object");
+    assert_eq!(data["ok"], true);
+    assert_eq!(data["command"], "handshake");
+    assert_eq!(data["protocolVersion"], 1);
+    assert_eq!(data["bridgeVersion"], FAKE_BRIDGE_VERSION);
+    assert_eq!(data["extensionLibVersions"], json!([6]));
+}
+
+#[test]
+fn jre_help_lists_install_list_and_remove() {
+    let output = cli()
+        .args(["jre", "--help"])
+        .output()
+        .expect("run jre help");
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success());
+    assert!(text.contains("install") && text.contains("list") && text.contains("remove"));
+}
+
+#[test]
+fn jre_list_reports_no_runtime_without_a_manifest() {
+    let data_dir = TempDir::new().expect("data directory");
+    let output = cli()
+        .args(["--data-dir"])
+        .arg(data_dir.path())
+        .args(["jre", "list"])
+        .output()
+        .expect("run jre list");
+
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("no managed runtime installed"));
+}
+
+#[test]
+fn json_jre_list_emits_one_data_object_without_a_runtime() {
+    let data_dir = TempDir::new().expect("data directory");
+    let output = cli()
+        .arg("--json")
+        .arg("--data-dir")
+        .arg(data_dir.path())
+        .args(["jre", "list"])
+        .output()
+        .expect("run jre list");
+
+    assert!(output.status.success());
+    let data: Value = serde_json::from_slice(&output.stdout).expect("stdout is one JSON object");
+    assert_eq!(data["ok"], true);
+    assert_eq!(data["command"], "jre list");
+    assert!(data["installed"].is_null());
+}
+
+#[test]
+fn json_jre_list_emits_the_recorded_runtime() {
+    let data_dir = TempDir::new().expect("data directory");
+    write_manifest(&data_dir);
+    let output = cli()
+        .arg("--json")
+        .arg("--data-dir")
+        .arg(data_dir.path())
+        .args(["jre", "list"])
+        .output()
+        .expect("run jre list");
+
+    assert!(output.status.success());
+    let data: Value = serde_json::from_slice(&output.stdout).expect("stdout is one JSON object");
+    assert_eq!(data["installed"]["version"], "jdk-21.0.13+11");
+    assert_eq!(data["installed"]["os"], "linux");
+    assert_eq!(data["installed"]["arch"], "x64");
+}
+
+#[test]
+fn jre_remove_is_idempotent() {
+    let data_dir = TempDir::new().expect("data directory");
+    let output = cli()
+        .args(["--data-dir"])
+        .arg(data_dir.path())
+        .args(["jre", "remove"])
+        .output()
+        .expect("run jre remove");
+
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("no managed runtime installed"));
+}
+
+fn write_manifest(data_dir: &TempDir) {
+    let jre_dir = data_dir.path().join("jre/jdk-21.0.13_11/bin");
+    std::fs::create_dir_all(&jre_dir).expect("create runtime directory");
+    std::fs::write(jre_dir.join("java"), b"java").expect("write java");
+    let manifest = json!({
+        "version": "jdk-21.0.13+11",
+        "directory": "jdk-21.0.13_11",
+        "os": "linux",
+        "arch": "x64",
+    });
+    std::fs::write(
+        data_dir.path().join("jre/manifest.json"),
+        serde_json::to_vec(&manifest).expect("serialize manifest"),
+    )
+    .expect("write manifest");
+}
+
+#[test]
+fn jre_list_shows_the_recorded_version() {
+    let data_dir = TempDir::new().expect("data directory");
+    write_manifest(&data_dir);
+    let output = cli()
+        .args(["--data-dir"])
+        .arg(data_dir.path())
+        .args(["jre", "list"])
+        .output()
+        .expect("run jre list");
+
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("jdk-21.0.13+11"));
+}
+
+#[test]
+fn jre_remove_deletes_the_recorded_runtime() {
+    let data_dir = TempDir::new().expect("data directory");
+    write_manifest(&data_dir);
+    let output = cli()
+        .args(["--data-dir"])
+        .arg(data_dir.path())
+        .args(["jre", "remove"])
+        .output()
+        .expect("run jre remove");
+
+    assert!(output.status.success());
+    assert!(!data_dir.path().join("jre/manifest.json").exists());
+    assert!(!data_dir.path().join("jre/jdk-21.0.13_11").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_java_below_21_exits_five() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data_dir = TempDir::new().expect("data directory");
+    let script = data_dir.path().join("old-java");
+    std::fs::write(&script, "#!/bin/sh\necho 'java version \"17.0.9\"' >&2\n")
+        .expect("write fake java");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake java executable");
+
+    let output = cli()
+        .args(["--data-dir"])
+        .arg(data_dir.path())
+        .args(["handshake"])
+        .env("ZXCP_JAVA", &script)
+        .output()
+        .expect("run handshake with old java");
+
+    assert_eq!(
+        output.status.code(),
+        Some(zxcp_core::EXIT_BRIDGE_UNAVAILABLE)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("version 17"), "stderr: {stderr}");
+    assert!(stderr.contains("21 or newer"), "stderr: {stderr}");
+}
+
+struct RejectingFetcher;
+
+impl AssetFetcher for RejectingFetcher {
+    fn fetch(&self, _url: &str) -> Result<Vec<u8>, JreError> {
+        Err(JreError::Fetch("network disabled in test".to_owned()))
+    }
+}
+
+#[test]
+fn install_failure_exits_nonzero_without_a_manifest() {
+    let data_dir = TempDir::new().expect("data directory");
+    let code = run_jre_with(
+        &JreCommand::Install,
+        data_dir.path(),
+        &RejectingFetcher,
+        false,
+    );
+
+    assert_ne!(code, 0);
+    assert!(!data_dir.path().join("jre/manifest.json").exists());
+}
+
+struct BadChecksumFetcher {
+    link: String,
+    response: Vec<u8>,
+}
+
+impl AssetFetcher for BadChecksumFetcher {
+    fn fetch(&self, url: &str) -> Result<Vec<u8>, JreError> {
+        if url == self.link {
+            Ok(b"corrupt archive".to_vec())
+        } else {
+            Ok(self.response.clone())
+        }
+    }
+}
+
+#[test]
+fn checksum_mismatch_exits_nonzero() {
+    let data_dir = TempDir::new().expect("data directory");
+    let link = "https://assets.example/runtime.tar.gz".to_owned();
+    let query = zxcp_bridge::host_asset_query().expect("host query");
+    let response = serde_json::to_vec(&json!([{
+        "release_name": "jdk-21.0.13+11",
+        "binary": {
+            "os": query.os,
+            "architecture": query.arch,
+            "image_type": "jre",
+            "package": { "link": link, "checksum": "0".repeat(64) },
+        },
+    }]))
+    .expect("serialize response");
+    let fetcher = BadChecksumFetcher { link, response };
+
+    let code = run_jre_with(&JreCommand::Install, data_dir.path(), &fetcher, false);
+
+    assert_ne!(code, 0);
+    assert!(!data_dir.path().join("jre/manifest.json").exists());
+}

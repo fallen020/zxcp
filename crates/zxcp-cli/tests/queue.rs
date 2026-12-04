@@ -1,0 +1,1431 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Queue scheduling observed through CLI dispatch: source overlap, exit codes and resume.
+
+#[path = "../../zxcp-bridge/tests/common/respond.rs"]
+mod respond;
+
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use respond::Reply;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    sync::{Barrier, Notify, Semaphore, mpsc},
+    task::JoinHandle,
+    time::timeout,
+};
+use zip::ZipArchive;
+use zxcp_bridge::SpawnTransport;
+use zxcp_cli::{Cli, Command, no_confirmation, parse_retry_delays, run_with_streams};
+use zxcp_ext::{ExtensionRecord, Repository, SourceRecord, Store, store::InstalledExtension};
+
+const FINGERPRINT: &str = "9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d671a5a75d4da2";
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nqueued page";
+
+fn test_dir(name: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("zxcp-queue-{}-{id}-{name}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create test directory");
+    dir
+}
+
+#[derive(Clone)]
+struct Spec {
+    jar_path: String,
+    source_id: String,
+    name: String,
+    series_url: String,
+    chapter_url: String,
+    page_path: String,
+    thumbnail: String,
+}
+
+impl Spec {
+    fn new(index: usize, base: &str, thumbnail: bool) -> Self {
+        Self {
+            jar_path: format!("source-{index}.jar"),
+            source_id: format!("{}01", index + 1),
+            name: format!("Source {}", index + 1),
+            series_url: format!("https://series.test/{index}"),
+            chapter_url: format!("https://series.test/{index}/1"),
+            page_path: format!("/page-{index}.bin"),
+            thumbnail: if thumbnail {
+                format!("{base}/cover.jpg")
+            } else {
+                String::new()
+            },
+        }
+    }
+}
+
+fn seed(dir: &Path, specs: &[Spec]) {
+    let mut store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+    for (index, spec) in specs.iter().enumerate() {
+        let jar = dir.join(&spec.jar_path);
+        fs::write(&jar, b"fixture artifact").expect("write fixture artifact");
+        let package = format!("dev.example.source{}", index + 1);
+        store
+            .insert_installed(&InstalledExtension {
+                package: package.clone(),
+                version_code: 106_001,
+                version_name: "1.6.1".to_owned(),
+                jar_path: jar.to_string_lossy().into_owned(),
+                signer_fingerprint: FINGERPRINT.to_owned(),
+            })
+            .expect("store installed extension");
+        let repository = Repository {
+            name: format!("Repository {}", index + 1),
+            index_url: format!("https://repo.test/{index}/index.pb"),
+            badge: String::new(),
+            website: String::new(),
+            signing_key: FINGERPRINT.to_owned(),
+        };
+        let extension = ExtensionRecord {
+            package,
+            name: format!("Extension {}", index + 1),
+            version_code: 106_001,
+            version_name: "1.6.1".to_owned(),
+            extension_lib: "1.6".to_owned(),
+            jar_url: Some(format!("https://repo.test/{index}/extension.jar")),
+        };
+        store
+            .add_repository_with_extensions(&repository, &[] as &[SourceRecord], &[extension])
+            .expect("store index extension");
+    }
+}
+
+fn details(spec: &Spec) -> Value {
+    json!({
+        "manga": {
+            "url": spec.series_url,
+            "title": format!("Series {}", spec.name),
+            "thumbnailUrl": spec.thumbnail,
+            "artist": "Artist",
+            "author": "Author",
+            "status": 1,
+            "description": "Description",
+            "genre": "Action"
+        },
+        "chapters": [
+            {
+                "url": format!("{}/first", spec.series_url),
+                "name": "Chapter 1",
+                "chapterNumber": 1.0,
+                "scanlator": "Scanner",
+                "dateUpload": 1_700_000_000_000_i64
+            },
+            {
+                "url": spec.chapter_url,
+                "name": "Chapter 2",
+                "chapterNumber": 2.0,
+                "scanlator": "Scanner",
+                "dateUpload": 1_700_000_100_000_i64
+            }
+        ]
+    })
+}
+
+fn factory(base: &str, specs: Vec<Spec>) -> SpawnTransport {
+    let base = base.to_owned();
+    respond::responding_with(
+        Arc::new(move |method, message| {
+            let jar = message["params"]["jarPath"].as_str().unwrap_or_default();
+            let url = message["params"]["url"].as_str().unwrap_or_default();
+            let spec = specs.iter().find(|spec| {
+                jar.ends_with(&spec.jar_path) || url == spec.series_url || url == spec.chapter_url
+            });
+            match (method, spec) {
+                ("source.list", Some(spec)) => Some(Reply::Result(json!({
+                    "sources": [{"id": spec.source_id, "name": spec.name, "language": "en"}]
+                }))),
+                ("getMangaUpdate", Some(spec)) => Some(Reply::Result(details(spec))),
+                ("getPageList", Some(spec)) if url == spec.chapter_url => Some(Reply::Result(
+                    json!([{"index": 0, "url": format!("{base}{}", spec.page_path), "imageUrl": null}]),
+                )),
+                ("getPageList", Some(_)) => Some(Reply::Result(json!([]))),
+                _ => None,
+            }
+        }),
+        None,
+    )
+}
+
+async fn image_server(
+    routes: HashMap<String, Vec<u8>>,
+    barrier: Option<Arc<Barrier>>,
+) -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local server");
+    let address = listener.local_addr().expect("local address");
+    let shared = Arc::new(routes);
+    let handle = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let routes = Arc::clone(&shared);
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                let (reader, mut writer) = socket.split();
+                let mut lines = BufReader::new(reader);
+                let mut request = Vec::new();
+                if lines.read_until(b'\n', &mut request).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let head = String::from_utf8_lossy(&request).into_owned();
+                let path = head
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                loop {
+                    request.clear();
+                    match lines.read_until(b'\n', &mut request).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) if request == b"\r\n" || request == b"\n" => break,
+                        Ok(_) => {}
+                    }
+                }
+                let page = path.starts_with("/page-");
+                if page
+                    && let Some(guard) = barrier.as_ref()
+                    && timeout(Duration::from_secs(10), guard.wait())
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+                let (status, body) = routes
+                    .get(&path)
+                    .map_or(("404 Not Found", Vec::new()), |body| {
+                        ("200 OK", body.clone())
+                    });
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if writer.write_all(header.as_bytes()).await.is_err()
+                    || writer.write_all(&body).await.is_err()
+                {
+                    return;
+                }
+                let _ = writer.flush().await;
+            });
+        }
+    });
+    (format!("http://{address}"), handle)
+}
+
+fn queue_run(data_dir: &Path, output: &Path) -> Cli {
+    Cli {
+        json: true,
+        yes: false,
+        data_dir: Some(data_dir.to_path_buf()),
+        command: Command::Download {
+            url: None,
+            source: None,
+            output: Some(output.to_path_buf()),
+            padding_width: 3,
+            retry_delays: "2,4,8".to_owned(),
+        },
+    }
+}
+
+async fn run(cli: Cli, factory: SpawnTransport) -> (i32, String, String) {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_with_streams(cli, factory, &mut stdout, &mut stderr, no_confirmation()).await;
+    (
+        code,
+        String::from_utf8(stdout).expect("stdout is UTF-8"),
+        String::from_utf8(stderr).expect("stderr is UTF-8"),
+    )
+}
+
+fn parse(stdout: &str) -> Value {
+    serde_json::from_str(stdout).expect("stdout is one JSON object")
+}
+
+fn request_counts(path: &Path) -> usize {
+    fs::read_dir(path)
+        .expect("read series directory")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(".staging"))
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn three_sources_run_at_the_same_time() {
+    let dir = test_dir("three-sources");
+    let barrier = Arc::new(Barrier::new(3));
+    let mut routes = HashMap::new();
+    routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
+    for index in 0..3 {
+        routes.insert(format!("/page-{index}.bin"), PNG.to_vec());
+    }
+    let (base, server) = image_server(routes, Some(Arc::clone(&barrier))).await;
+    let specs: Vec<_> = (0..3).map(|index| Spec::new(index, &base, true)).collect();
+    seed(&dir, &specs);
+    {
+        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        for spec in &specs {
+            store
+                .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
+                .expect("queue chapter");
+        }
+    }
+    let output = dir.join("out");
+    let (code, stdout, stderr) = run(queue_run(&dir, &output), factory(&base, specs)).await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["ok"], true);
+    assert_eq!(data["chapters"].as_array().map(Vec::len), Some(3));
+}
+
+#[tokio::test]
+async fn a_mixed_run_exits_three_and_lists_the_failed_item() {
+    let dir = test_dir("mixed");
+    let (base, server) = image_server(
+        HashMap::from([
+            ("/page-0.bin".to_owned(), PNG.to_vec()),
+            ("/cover.jpg".to_owned(), b"GIF89acover".to_vec()),
+        ]),
+        None,
+    )
+    .await;
+    let good = Spec::new(0, &base, true);
+    let mut bad = Spec::new(1, &base, false);
+    bad.thumbnail.clear();
+    let specs = vec![good, bad.clone()];
+    seed(&dir, &specs);
+    {
+        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        for spec in &specs {
+            store
+                .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
+                .expect("queue chapter");
+        }
+    }
+    let output = dir.join("out");
+    let (code, stdout, stderr) = run(queue_run(&dir, &output), factory(&base, specs)).await;
+    server.abort();
+
+    assert_eq!(code, 3, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["ok"], false);
+    assert_eq!(data["code"], "partial_download");
+    let failed = data["details"]["failed"].as_array().expect("failed items");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["chapterUrl"], bad.chapter_url);
+    assert_eq!(
+        data["details"]["succeeded"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(stdout.lines().count(), 1, "stdout: {stdout}");
+}
+
+#[tokio::test]
+async fn an_all_failed_run_exits_one() {
+    let dir = test_dir("all-failed");
+    let (base, server) = image_server(HashMap::new(), None).await;
+    let mut spec = Spec::new(0, &base, false);
+    spec.thumbnail.clear();
+    seed(&dir, std::slice::from_ref(&spec));
+    {
+        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
+            .expect("queue chapter");
+    }
+    let output = dir.join("out");
+    let (code, stdout, stderr) = run(queue_run(&dir, &output), factory(&base, vec![spec])).await;
+    server.abort();
+
+    assert_eq!(code, 1, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["ok"], false);
+    assert_eq!(data["code"], "error");
+    assert_eq!(data["details"]["failed"].as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
+async fn an_unfinished_job_resumes_its_staged_page() {
+    let dir = test_dir("resume");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut routes = HashMap::new();
+    routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
+    routes.insert("/page-0.bin".to_owned(), PNG.to_vec());
+    let (base, server) =
+        image_server_with_counter(routes, Arc::clone(&calls), "/page-0.bin".to_owned()).await;
+    let spec = Spec::new(0, &base, true);
+    seed(&dir, std::slice::from_ref(&spec));
+    let series = dir
+        .join("out")
+        .join(spec.name.clone())
+        .join("Series Source 1");
+    let staging = series.join(".staging");
+    fs::create_dir_all(&staging).expect("create staging directory");
+    fs::write(staging.join("001.png"), PNG).expect("write staged page");
+
+    let job_id = {
+        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let id = store
+            .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
+            .expect("queue chapter");
+        store
+            .mark_job_downloading(id, &staging.to_string_lossy())
+            .expect("record first attempt");
+        store
+            .fail_job(
+                id,
+                &staging.to_string_lossy(),
+                1,
+                1,
+                "cover was unavailable on the first attempt",
+            )
+            .expect("record failure");
+        id
+    };
+
+    let (code, stdout, stderr) = run(
+        queue_run(&dir, &dir.join("out")),
+        factory(&base, vec![spec]),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["pages"], 1);
+    assert_eq!(data["job"], job_id);
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "staged page was refetched");
+    assert!(!staging.exists());
+    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let job = store
+        .find_job(job_id)
+        .expect("read job")
+        .expect("job exists");
+    assert_eq!(job.state, "downloaded");
+    assert_eq!(job.attempts, 2);
+    drop(store);
+    assert_eq!(request_counts(&series), 0);
+    let cbz = series.join("Chapter 002.cbz");
+    assert!(cbz.is_file());
+    let file = fs::File::open(cbz).expect("open CBZ");
+    let mut archive = ZipArchive::new(file).expect("read CBZ");
+    let names: Vec<_> = (0..archive.len())
+        .map(|index| archive.by_index(index).expect("entry").name().to_owned())
+        .collect();
+    assert_eq!(names, ["001.png", "ComicInfo.xml"]);
+}
+
+#[derive(Clone)]
+struct PageGate {
+    seen: mpsc::UnboundedSender<()>,
+    release: Arc<Notify>,
+    first: Arc<AtomicBool>,
+}
+
+async fn image_server_with_gate(
+    routes: HashMap<String, Vec<u8>>,
+    gate: PageGate,
+) -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local server");
+    let address = listener.local_addr().expect("local address");
+    let shared = Arc::new(routes);
+    let handle = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let routes = Arc::clone(&shared);
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                let (reader, mut writer) = socket.split();
+                let mut lines = BufReader::new(reader);
+                let mut request = Vec::new();
+                if lines.read_until(b'\n', &mut request).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let head = String::from_utf8_lossy(&request).into_owned();
+                let path = head
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                loop {
+                    request.clear();
+                    match lines.read_until(b'\n', &mut request).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) if request == b"\r\n" || request == b"\n" => break,
+                        Ok(_) => {}
+                    }
+                }
+                if path.starts_with("/page-") && gate.first.swap(false, Ordering::Relaxed) {
+                    let _ = gate.seen.send(());
+                    gate.release.notified().await;
+                }
+                let (status, body) = routes
+                    .get(&path)
+                    .map_or(("404 Not Found", Vec::new()), |body| {
+                        ("200 OK", body.clone())
+                    });
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if writer.write_all(header.as_bytes()).await.is_err()
+                    || writer.write_all(&body).await.is_err()
+                {
+                    return;
+                }
+                let _ = writer.flush().await;
+            });
+        }
+    });
+    (format!("http://{address}"), handle)
+}
+
+#[tokio::test]
+async fn chapters_of_one_source_run_sequentially() {
+    let dir = test_dir("sequential");
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let (base, server) = image_server_with_gate(
+        HashMap::from([
+            ("/cover.jpg".to_owned(), b"GIF89acover".to_vec()),
+            ("/page-0.bin".to_owned(), PNG.to_vec()),
+        ]),
+        PageGate {
+            seen: seen_tx,
+            release: Arc::clone(&release),
+            first: Arc::new(AtomicBool::new(true)),
+        },
+    )
+    .await;
+    let spec = Spec::new(0, &base, true);
+    let second_chapter = format!("{}/2", spec.series_url);
+    seed(&dir, std::slice::from_ref(&spec));
+    {
+        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
+            .expect("queue first chapter");
+        store
+            .insert_job(&second_chapter, &spec.series_url, &spec.name)
+            .expect("queue second chapter");
+    }
+    let (resolved_tx, mut resolved_rx) = mpsc::unbounded_channel::<String>();
+    let info = details(&spec);
+    let mut with_second = info.clone();
+    with_second["chapters"]
+        .as_array_mut()
+        .expect("chapters")
+        .push(json!({
+            "url": second_chapter,
+            "name": "Chapter 3",
+            "chapterNumber": 3.0,
+            "scanlator": "Scanner",
+            "dateUpload": 1_700_000_200_000_i64
+        }));
+    let spec_for_factory = spec.clone();
+    let base = base.clone();
+    let factory = respond::responding_with(
+        Arc::new(move |method, message| {
+            let url = message["params"]["url"].as_str().unwrap_or_default();
+            if method == "getMangaUpdate" {
+                let _ = resolved_tx.send(url.to_owned());
+            }
+            match method {
+                "source.list" => Some(Reply::Result(json!({
+                    "sources": [{
+                        "id": spec_for_factory.source_id,
+                        "name": spec_for_factory.name,
+                        "language": "en"
+                    }]
+                }))),
+                "getMangaUpdate" => Some(Reply::Result(with_second.clone())),
+                "getPageList" => Some(Reply::Result(json!([{
+                    "index": 0,
+                    "url": format!("{base}{}", spec_for_factory.page_path),
+                    "imageUrl": null
+                }]))),
+                _ => None,
+            }
+        }),
+        None,
+    );
+    let output = dir.join("out");
+    let run = run(queue_run(&dir, &output), factory);
+    tokio::pin!(run);
+    tokio::select! {
+        _ = &mut run => panic!("download finished before the first page request"),
+        _ = seen_rx.recv() => {}
+    }
+    let first_resolution = resolved_rx.recv().await.expect("first chapter resolved");
+    assert_eq!(first_resolution, spec.series_url);
+    assert!(
+        resolved_rx.try_recv().is_err(),
+        "the second chapter started while the first was still active"
+    );
+
+    release.notify_one();
+    let (code, stdout, stderr) = run.await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(parse(&stdout)["chapters"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        resolved_rx.recv().await.expect("second chapter"),
+        spec.series_url
+    );
+}
+
+async fn image_server_with_counter(
+    routes: HashMap<String, Vec<u8>>,
+    calls: Arc<AtomicUsize>,
+    counted_path: String,
+) -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local server");
+    let address = listener.local_addr().expect("local address");
+    let shared = Arc::new(routes);
+    let handle = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let routes = Arc::clone(&shared);
+            let calls = Arc::clone(&calls);
+            let counted_path = counted_path.clone();
+            tokio::spawn(async move {
+                let (reader, mut writer) = socket.split();
+                let mut lines = BufReader::new(reader);
+                let mut request = Vec::new();
+                if lines.read_until(b'\n', &mut request).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let head = String::from_utf8_lossy(&request).into_owned();
+                let path = head
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                loop {
+                    request.clear();
+                    match lines.read_until(b'\n', &mut request).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) if request == b"\r\n" || request == b"\n" => break,
+                        Ok(_) => {}
+                    }
+                }
+                if path == counted_path {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                }
+                let (status, body) = routes
+                    .get(&path)
+                    .map_or(("404 Not Found", Vec::new()), |body| {
+                        ("200 OK", body.clone())
+                    });
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if writer.write_all(header.as_bytes()).await.is_err()
+                    || writer.write_all(&body).await.is_err()
+                {
+                    return;
+                }
+                let _ = writer.flush().await;
+            });
+        }
+    });
+    (format!("http://{address}"), handle)
+}
+
+fn queue_run_with_delays(data_dir: &Path, output: &Path, delays: &str) -> Cli {
+    let mut cli = queue_run(data_dir, output);
+    if let Command::Download { retry_delays, .. } = &mut cli.command {
+        *retry_delays = delays.to_owned();
+    }
+    cli
+}
+
+#[derive(Clone)]
+struct ConcurrencyGate {
+    seen: mpsc::UnboundedSender<()>,
+    release: Arc<Semaphore>,
+    active: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+}
+
+async fn concurrency_server(
+    routes: HashMap<String, Vec<u8>>,
+    gate: ConcurrencyGate,
+) -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local server");
+    let address = listener.local_addr().expect("local address");
+    let shared = Arc::new(routes);
+    let handle = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let routes = Arc::clone(&shared);
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                let (reader, mut writer) = socket.split();
+                let mut lines = BufReader::new(reader);
+                let mut request = Vec::new();
+                if lines.read_until(b'\n', &mut request).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let head = String::from_utf8_lossy(&request).into_owned();
+                let path = head
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                loop {
+                    request.clear();
+                    match lines.read_until(b'\n', &mut request).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) if request == b"\r\n" || request == b"\n" => break,
+                        Ok(_) => {}
+                    }
+                }
+                if path.starts_with("/page-") {
+                    let current = gate.active.fetch_add(1, Ordering::SeqCst) + 1;
+                    gate.peak.fetch_max(current, Ordering::SeqCst);
+                    let _ = gate.seen.send(());
+                    let Ok(_wait) = Arc::clone(&gate.release).acquire_owned().await else {
+                        return;
+                    };
+                    gate.active.fetch_sub(1, Ordering::SeqCst);
+                }
+                let (status, body) = routes
+                    .get(&path)
+                    .map_or(("404 Not Found", Vec::new()), |body| {
+                        ("200 OK", body.clone())
+                    });
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if writer.write_all(header.as_bytes()).await.is_err()
+                    || writer.write_all(&body).await.is_err()
+                {
+                    return;
+                }
+                let _ = writer.flush().await;
+            });
+        }
+    });
+    (format!("http://{address}"), handle)
+}
+
+fn multi_page_factory(base: &str, spec: Spec, chapters: &[String]) -> SpawnTransport {
+    let base = base.to_owned();
+    let spec = spec.clone();
+    let chapters = chapters.to_vec();
+    respond::responding_with(
+        Arc::new(move |method, message| {
+            let url = message["params"]["url"].as_str().unwrap_or_default();
+            match method {
+                "source.list" => Some(Reply::Result(json!({
+                    "sources": [{
+                        "id": spec.source_id,
+                        "name": spec.name,
+                        "language": "en"
+                    }]
+                }))),
+                "getMangaUpdate" => {
+                    let mut info = details(&spec);
+                    for chapter in &chapters {
+                        info["chapters"]
+                            .as_array_mut()
+                            .expect("chapters")
+                            .push(json!({
+                                "url": chapter,
+                                "name": "Extra chapter",
+                                "chapterNumber": 3.0,
+                                "scanlator": "Scanner",
+                                "dateUpload": 1_700_000_200_000_i64
+                            }));
+                    }
+                    Some(Reply::Result(info))
+                }
+                "getPageList" => {
+                    let pages: Vec<_> = (0..6)
+                        .map(|index| {
+                            json!({
+                                "index": index,
+                                "url": format!("{base}/page-{index}.bin"),
+                                "imageUrl": null
+                            })
+                        })
+                        .collect();
+                    let _ = url;
+                    Some(Reply::Result(json!(pages)))
+                }
+                _ => None,
+            }
+        }),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn two_chapters_share_one_five_page_limit() {
+    let dir = test_dir("shared-page-limit");
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Semaphore::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut routes = HashMap::new();
+    routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
+    for index in 0..6 {
+        routes.insert(format!("/page-{index}.bin"), PNG.to_vec());
+    }
+    let (base, server) = concurrency_server(
+        routes,
+        ConcurrencyGate {
+            seen: seen_tx,
+            release: Arc::clone(&release),
+            active: Arc::clone(&active),
+            peak: Arc::clone(&peak),
+        },
+    )
+    .await;
+    let spec = Spec::new(0, &base, true);
+    let second = format!("{}/2", spec.series_url);
+    seed(&dir, std::slice::from_ref(&spec));
+    {
+        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
+            .expect("queue first chapter");
+        store
+            .insert_job(&second, &spec.series_url, &spec.name)
+            .expect("queue second chapter");
+    }
+    let output = dir.join("out");
+    let task = run(
+        queue_run(&dir, &output),
+        multi_page_factory(&base, spec, &[second]),
+    );
+    tokio::pin!(task);
+    for _ in 0..5 {
+        tokio::select! {
+            result = &mut task => panic!("download finished before page requests: {result:?}"),
+            seen = seen_rx.recv() => { seen.expect("page request"); }
+        }
+    }
+    tokio::task::yield_now().await;
+    assert_eq!(active.load(Ordering::SeqCst), 5);
+    assert!(
+        seen_rx.try_recv().is_err(),
+        "a sixth page started without a slot"
+    );
+    release.add_permits(5);
+    for _ in 5..12 {
+        tokio::select! {
+            result = &mut task => panic!("download finished early: {result:?}"),
+            seen = seen_rx.recv() => { seen.expect("page request"); }
+        }
+        release.add_permits(1);
+    }
+    release.add_permits(12);
+    let (code, stdout, stderr) = task.await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(peak.load(Ordering::SeqCst), 5);
+    assert_eq!(parse(&stdout)["chapters"].as_array().map(Vec::len), Some(2));
+}
+
+fn rejected_pages_factory(base: &str, specs: Vec<Spec>, failing_url: &str) -> SpawnTransport {
+    let base = base.to_owned();
+    let failing_url = failing_url.to_owned();
+    respond::responding_with(
+        Arc::new(move |method, message| {
+            let jar = message["params"]["jarPath"].as_str().unwrap_or_default();
+            let url = message["params"]["url"].as_str().unwrap_or_default();
+            let spec = specs.iter().find(|spec| {
+                jar.ends_with(&spec.jar_path) || url == spec.series_url || url == spec.chapter_url
+            });
+            match (method, spec) {
+                ("source.list", Some(spec)) => Some(Reply::Result(json!({
+                    "sources": [{"id": spec.source_id, "name": spec.name, "language": "en"}]
+                }))),
+                ("getMangaUpdate", Some(spec)) => Some(Reply::Result(details(spec))),
+                ("getPageList", Some(_spec)) if url == failing_url => Some(Reply::Error {
+                    code: -32000,
+                    message: "source failed".to_owned(),
+                }),
+                ("getPageList", Some(spec)) => Some(Reply::Result(json!([{
+                    "index": 0,
+                    "url": format!("{base}{}", spec.page_path),
+                    "imageUrl": null
+                }]))),
+                _ => None,
+            }
+        }),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn a_failed_rpc_keeps_the_other_chapters_in_the_same_run() {
+    let dir = test_dir("rpc-failure");
+    let (base, server) = image_server(
+        HashMap::from([
+            ("/cover.jpg".to_owned(), b"GIF89acover".to_vec()),
+            ("/page-0.bin".to_owned(), PNG.to_vec()),
+            ("/page-1.bin".to_owned(), PNG.to_vec()),
+        ]),
+        None,
+    )
+    .await;
+    let good = Spec::new(0, &base, true);
+    let bad = Spec::new(1, &base, true);
+    let specs = vec![good.clone(), bad.clone()];
+    seed(&dir, &specs);
+    {
+        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        for spec in &specs {
+            store
+                .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
+                .expect("queue chapter");
+        }
+    }
+    let output = dir.join("out");
+    let (code, stdout, stderr) = run(
+        queue_run(&dir, &output),
+        rejected_pages_factory(&base, specs, &bad.chapter_url),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, 3, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["code"], "partial_download");
+    let failed = data["details"]["failed"].as_array().expect("failed items");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["chapterUrl"], bad.chapter_url);
+    assert_eq!(
+        data["details"]["succeeded"].as_array().map(Vec::len),
+        Some(1)
+    );
+}
+
+fn failing_fallback_factory(base: &str, spec: Spec) -> SpawnTransport {
+    let base = base.to_owned();
+    let spec = spec.clone();
+    respond::responding_with(
+        Arc::new(move |method, message| {
+            let url = message["params"]["url"].as_str().unwrap_or_default();
+            match method {
+                "source.list" => Some(Reply::Result(json!({
+                    "sources": [{
+                        "id": spec.source_id,
+                        "name": spec.name,
+                        "language": "en"
+                    }]
+                }))),
+                "getMangaUpdate" => Some(Reply::Result(details(&spec))),
+                "getPageList" if url == spec.chapter_url => Some(Reply::Result(json!([{
+                    "index": 0,
+                    "url": format!("{base}{}", spec.page_path),
+                    "imageUrl": null
+                }]))),
+                "getPageList" => Some(Reply::Error {
+                    code: -32000,
+                    message: "fallback list failed".to_owned(),
+                }),
+                _ => None,
+            }
+        }),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn a_usable_thumbnail_does_not_need_the_fallback_page_list() {
+    let dir = test_dir("thumbnail-cover");
+    let (base, server) = image_server(
+        HashMap::from([
+            ("/cover.jpg".to_owned(), b"GIF89acover".to_vec()),
+            ("/page-0.bin".to_owned(), PNG.to_vec()),
+        ]),
+        None,
+    )
+    .await;
+    let spec = Spec::new(0, &base, true);
+    seed(&dir, std::slice::from_ref(&spec));
+    {
+        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
+            .expect("queue chapter");
+    }
+    let output = dir.join("out");
+    let (code, stdout, stderr) = run(
+        queue_run(&dir, &output),
+        failing_fallback_factory(&base, spec),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let cover = dir
+        .join("out")
+        .join("Source 1")
+        .join("Series Source 1")
+        .join("cover.gif");
+    assert!(cover.is_file());
+}
+
+#[tokio::test]
+async fn two_sources_with_the_same_name_both_run() {
+    let dir = test_dir("same-name");
+    let barrier = Arc::new(Barrier::new(2));
+    let mut routes = HashMap::new();
+    routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
+    for index in 0..2 {
+        routes.insert(format!("/page-{index}.bin"), PNG.to_vec());
+    }
+    let (base, server) = image_server(routes, Some(barrier)).await;
+    let mut first = Spec::new(0, &base, true);
+    let mut second = Spec::new(1, &base, true);
+    first.name = "Same Source".to_owned();
+    second.name = first.name.clone();
+    let specs = vec![first.clone(), second.clone()];
+    seed(&dir, &specs);
+    {
+        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        for spec in &specs {
+            let jar = dir.join(&spec.jar_path).to_string_lossy().into_owned();
+            store
+                .insert_job_with_source(
+                    &spec.chapter_url,
+                    &spec.series_url,
+                    &spec.name,
+                    Some(&spec.source_id),
+                    Some(&jar),
+                )
+                .expect("queue chapter with source identity");
+        }
+    }
+    let output = dir.join("out");
+    let (code, stdout, stderr) = run(queue_run(&dir, &output), factory(&base, specs)).await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(parse(&stdout)["chapters"].as_array().map(Vec::len), Some(2));
+}
+
+#[tokio::test]
+async fn retry_delays_are_validated_and_configurable() {
+    assert_eq!(
+        parse_retry_delays("1,2,3").expect("valid schedule"),
+        [
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(3)
+        ]
+    );
+    for invalid in ["", "0", "2,x", "1,,2", "-1"] {
+        assert!(
+            parse_retry_delays(invalid).is_err(),
+            "{invalid} should be refused"
+        );
+    }
+
+    let dir = test_dir("invalid-delays");
+    let (code, stdout, _) = run(
+        queue_run_with_delays(&dir, &dir.join("out"), "0"),
+        respond::responding_factory(vec![], None),
+    )
+    .await;
+    assert_eq!(code, 2);
+    assert_eq!(parse(&stdout)["code"], "usage");
+}
+
+#[tokio::test]
+async fn a_custom_retry_schedule_is_passed_to_the_pipeline() {
+    let dir = test_dir("custom-delays");
+    let (base, server) = image_server(
+        HashMap::from([
+            ("/cover.jpg".to_owned(), b"GIF89acover".to_vec()),
+            ("/page-0.bin".to_owned(), PNG.to_vec()),
+        ]),
+        None,
+    )
+    .await;
+    let spec = Spec::new(0, &base, true);
+    seed(&dir, std::slice::from_ref(&spec));
+    {
+        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
+            .expect("queue chapter");
+    }
+    let output = dir.join("out");
+    let (code, stdout, stderr) = run(
+        queue_run_with_delays(&dir, &output, "1,2,3"),
+        factory(&base, vec![spec]),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(parse(&stdout)["pages"], 1);
+}
+
+fn url_run(data_dir: &Path, output: &Path, url: &str, source: &str) -> Cli {
+    Cli {
+        json: true,
+        yes: false,
+        data_dir: Some(data_dir.to_path_buf()),
+        command: Command::Download {
+            url: Some(url.to_owned()),
+            source: Some(source.to_owned()),
+            output: Some(output.to_path_buf()),
+            padding_width: 3,
+            retry_delays: "2,4,8".to_owned(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_rerun_reuses_the_staging_left_by_a_finished_job() {
+    let dir = test_dir("finished-staging");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut routes = HashMap::new();
+    routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
+    routes.insert("/page-0.bin".to_owned(), PNG.to_vec());
+    let (base, server) =
+        image_server_with_counter(routes, Arc::clone(&calls), "/page-0.bin".to_owned()).await;
+    let spec = Spec::new(0, &base, true);
+    let jar = dir.join(&spec.jar_path).to_string_lossy().into_owned();
+    seed(&dir, std::slice::from_ref(&spec));
+    let series = dir
+        .join("out")
+        .join(spec.name.clone())
+        .join("Series Source 1");
+    let staging = series.join(".staging");
+    fs::create_dir_all(&staging).expect("create staging directory");
+    fs::write(staging.join("001.png"), PNG).expect("write staged page");
+    {
+        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let id = store
+            .insert_job_with_source(
+                &spec.chapter_url,
+                &spec.series_url,
+                &spec.name,
+                Some(&spec.source_id),
+                Some(&jar),
+            )
+            .expect("queue first job");
+        store
+            .mark_job_downloading(id, &staging.to_string_lossy())
+            .expect("start first job");
+        store
+            .finish_job(id, &staging.to_string_lossy(), 1, 1)
+            .expect("finish first job without cleanup");
+    }
+
+    let output = dir.join("out");
+    let (code, stdout, stderr) = run(
+        url_run(&dir, &output, &spec.chapter_url, &spec.source_id),
+        factory(&base, vec![spec]),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "staged page was refetched");
+    assert!(!staging.exists());
+    assert_eq!(parse(&stdout)["pages"], 1);
+    assert_eq!(request_counts(&series), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cover_failure_does_not_duplicate_the_archive_on_rerun() {
+    let dir = test_dir("cover-failure");
+    let (base, server) = image_server(
+        HashMap::from([
+            ("/cover.jpg".to_owned(), b"GIF89acover".to_vec()),
+            ("/page-0.bin".to_owned(), PNG.to_vec()),
+        ]),
+        None,
+    )
+    .await;
+    let spec = Spec::new(0, &base, true);
+    seed(&dir, std::slice::from_ref(&spec));
+    let series = dir
+        .join("out")
+        .join(spec.name.clone())
+        .join("Series Source 1");
+    fs::create_dir_all(&series).expect("create series directory");
+    let cover = series.join("cover.gif");
+    symlink("/proc/self/no-such-target", &cover).expect("create broken cover link");
+
+    let output = dir.join("out");
+    let (code, stdout, _) = run(
+        url_run(&dir, &output, &spec.chapter_url, &spec.source_id),
+        factory(&base, vec![spec.clone()]),
+    )
+    .await;
+    assert_eq!(code, 1, "stdout: {stdout}");
+    fs::remove_file(&cover).expect("remove broken cover link");
+    assert_eq!(
+        fs::read_dir(&series)
+            .expect("read series directory")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "cbz"))
+            .count(),
+        0
+    );
+
+    let (code, stdout, stderr) =
+        run(queue_run(&dir, &output), factory(&base, vec![spec.clone()])).await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let archives: Vec<_> = fs::read_dir(&series)
+        .expect("read series directory")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".cbz"))
+        .collect();
+    assert_eq!(archives, ["Chapter 002.cbz"]);
+}
+
+fn noisy_factory(base: &str, spec: Spec) -> SpawnTransport {
+    let base = base.to_owned();
+    let spec = spec.clone();
+    Box::new(move || {
+        let spec = spec.clone();
+        let base = base.clone();
+        let (client_side, bridge_side) = tokio::io::duplex(256 * 1024);
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(bridge_side);
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let Some(id) = message.get("id").cloned() else {
+                    continue;
+                };
+                let method = message["method"].as_str().unwrap_or_default();
+                if method == "source.list" {
+                    for index in 0..40 {
+                        let notice = json!({
+                            "jsonrpc": "2.0",
+                            "method": "progress",
+                            "params": {"index": index}
+                        });
+                        let mut bytes = serde_json::to_vec(&notice).expect("serialize notice");
+                        bytes.push(b'\n');
+                        let _ = write.write_all(&bytes).await;
+                    }
+                }
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": 1,
+                        "bridgeVersion": "0.1.0",
+                        "extensionLibVersions": [6],
+                    }),
+                    "source.list" => json!({
+                        "sources": [{
+                            "id": spec.source_id,
+                            "name": spec.name,
+                            "language": "en"
+                        }]
+                    }),
+                    "getMangaUpdate" => details(&spec),
+                    "getPageList" => json!([{
+                        "index": 0,
+                        "url": format!("{base}{}", spec.page_path),
+                        "imageUrl": null
+                    }]),
+                    _ => Value::Null,
+                };
+                let frame = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                let mut bytes = serde_json::to_vec(&frame).expect("serialize response");
+                bytes.push(b'\n');
+                let _ = write.write_all(&bytes).await;
+            }
+        });
+        Box::pin(async move { Ok(Box::new(client_side) as zxcp_bridge::BoxedTransport) })
+    })
+}
+
+#[tokio::test]
+async fn notices_emitted_during_source_discovery_reach_stderr() {
+    let dir = test_dir("early-notices");
+    let (base, server) = image_server(
+        HashMap::from([
+            ("/cover.jpg".to_owned(), b"GIF89acover".to_vec()),
+            ("/page-0.bin".to_owned(), PNG.to_vec()),
+        ]),
+        None,
+    )
+    .await;
+    let spec = Spec::new(0, &base, true);
+    seed(&dir, std::slice::from_ref(&spec));
+    {
+        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
+            .expect("queue chapter");
+    }
+    let output = dir.join("out");
+    let (code, stdout, stderr) = run(queue_run(&dir, &output), noisy_factory(&base, spec)).await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(
+        stderr.matches("\"method\":\"progress\"").count(),
+        40,
+        "stderr: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn a_source_rename_between_queue_and_run_keeps_one_group() {
+    let dir = test_dir("renamed-source");
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let (base, server) = image_server_with_gate(
+        HashMap::from([
+            ("/cover.jpg".to_owned(), b"GIF89acover".to_vec()),
+            ("/page-0.bin".to_owned(), PNG.to_vec()),
+        ]),
+        PageGate {
+            seen: seen_tx,
+            release: Arc::clone(&release),
+            first: Arc::new(AtomicBool::new(true)),
+        },
+    )
+    .await;
+    let spec = Spec::new(0, &base, true);
+    let queued_name = spec.name.clone();
+    let catalog_name = "Renamed Source".to_owned();
+    let second_chapter = format!("{}/2", spec.series_url);
+    let jar = dir.join(&spec.jar_path).to_string_lossy().into_owned();
+    seed(&dir, std::slice::from_ref(&spec));
+    {
+        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_job_with_source(
+                &spec.chapter_url,
+                &spec.series_url,
+                &queued_name,
+                Some(&spec.source_id),
+                Some(&jar),
+            )
+            .expect("queue first chapter");
+        store
+            .insert_job_with_source(
+                &second_chapter,
+                &spec.series_url,
+                &queued_name,
+                Some(&spec.source_id),
+                Some(&jar),
+            )
+            .expect("queue second chapter");
+    }
+
+    let (resolved_tx, mut resolved_rx) = mpsc::unbounded_channel::<String>();
+    let mut info = details(&spec);
+    info["chapters"]
+        .as_array_mut()
+        .expect("chapters")
+        .push(json!({
+            "url": second_chapter,
+            "name": "Chapter 3",
+            "chapterNumber": 3.0,
+            "scanlator": "Scanner",
+            "dateUpload": 1_700_000_200_000_i64
+        }));
+    let factory_spec = spec.clone();
+    let factory_catalog_name = catalog_name.clone();
+    let factory_base = base.clone();
+    let factory = respond::responding_with(
+        Arc::new(move |method, message| {
+            let url = message["params"]["url"].as_str().unwrap_or_default();
+            if method == "getMangaUpdate" {
+                let _ = resolved_tx.send(url.to_owned());
+            }
+            match method {
+                "source.list" => Some(Reply::Result(json!({
+                    "sources": [{
+                        "id": factory_spec.source_id,
+                        "name": factory_catalog_name,
+                        "language": "en"
+                    }]
+                }))),
+                "getMangaUpdate" => Some(Reply::Result(info.clone())),
+                "getPageList" => Some(Reply::Result(json!([{
+                    "index": 0,
+                    "url": format!("{factory_base}{}", factory_spec.page_path),
+                    "imageUrl": null
+                }]))),
+                _ => None,
+            }
+        }),
+        None,
+    );
+
+    let output = dir.join("out");
+    let task = run(queue_run(&dir, &output), factory);
+    tokio::pin!(task);
+    tokio::select! {
+        result = &mut task => panic!("download finished before the first page request: {result:?}"),
+        seen = seen_rx.recv() => { seen.expect("page request"); }
+    }
+    assert_eq!(
+        resolved_rx.recv().await.expect("first resolution"),
+        spec.series_url
+    );
+    assert!(
+        resolved_rx.try_recv().is_err(),
+        "the renamed source started a second chapter while the first was active"
+    );
+
+    release.notify_one();
+    let (code, stdout, stderr) = task.await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    let chapters = data["chapters"].as_array().expect("chapters");
+    assert_eq!(chapters.len(), 2);
+    assert_eq!(chapters[0]["source"], queued_name);
+    assert_eq!(chapters[1]["source"], queued_name);
+    assert_eq!(
+        resolved_rx.recv().await.expect("second resolution"),
+        spec.series_url
+    );
+}

@@ -1,0 +1,17 @@
+[package]
+name = "zxcp-ext"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zxcp-core.workspace = true
+flate2.workspace = true
+prost.workspace = true
+rusqlite.workspace = true
+rusqlite_migration.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+
+[lints]
+workspace = true

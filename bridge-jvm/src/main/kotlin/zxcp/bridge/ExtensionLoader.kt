@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package zxcp.bridge
+
+import eu.kanade.tachiyomi.source.Source
+import eu.kanade.tachiyomi.source.SourceFactory
+import java.io.File
+import java.net.URLClassLoader
+import java.util.concurrent.ConcurrentHashMap
+import java.util.jar.JarFile
+
+/** A failure to load or classify an extension. */
+class ExtensionException(
+    message: String,
+) : Exception(message)
+
+/** The sources published by one loaded extension. */
+class LoadedExtension(
+    val sources: List<Source>,
+) {
+    /** Finds a source by its id or, ignoring case, by its name. */
+    fun find(id: String): Source? {
+        val match = sources.find { it.id.toString() == id || it.name.equals(id, ignoreCase = true) }
+        return match
+    }
+}
+
+/** Reads the manifest of a JAR and instantiates the classes it names. */
+object ExtensionLoader {
+    private val loaded = ConcurrentHashMap<String, LoadedExtension>()
+
+    private val metaDataTag = Regex("""<meta-data\b[^>]*/?>""")
+    private val nameAttribute = Regex("""android:name\s*=\s*"([^"]*)"""")
+    private val valueAttribute = Regex("""android:value\s*=\s*"([^"]*)"""")
+    private val packageAttribute = Regex("""<manifest\b[^>]*package\s*=\s*"([^"]*)"""")
+
+    /** Checks a manifest declaration such as `1.6` against the supported set. */
+    fun validateVersion(declared: String) {
+        val parts = declared.split('.')
+        val major = parts.getOrNull(0)?.toIntOrNull()
+        val minor = parts.getOrNull(1)?.toIntOrNull()
+        if (major != 1 || minor == null || minor !in SUPPORTED_LIBRARY_VERSIONS) {
+            fail("unsupported extension library version: $declared")
+        }
+    }
+
+    /** Checks the declared library version in a JAR before any class is loaded. */
+    fun validateLibraryVersion(jarPath: String) {
+        val declared =
+            manifestAttributes(jarPath)["tachiyomix.extensionLib"]
+                ?: fail("extension manifest has no library version")
+        validateVersion(declared)
+    }
+
+    /** Loads and caches the sources of the extension at `jarPath`. */
+    fun load(jarPath: String): LoadedExtension {
+        val cached = loaded.computeIfAbsent(jarPath) { path -> loadOnce(path) }
+        return cached
+    }
+
+    private fun loadOnce(jarPath: String): LoadedExtension {
+        val manifest = readManifest(File(jarPath))
+        val attributes = parseAttributes(manifest)
+        val declared =
+            attributes["tachiyomix.extensionLib"]
+                ?: fail("extension manifest has no library version")
+        validateVersion(declared)
+        val className =
+            attributes["tachiyomi.extension.class"]
+                ?: attributes["tachiyomi.extension.factory"]
+                ?: fail("extension manifest declares no source or factory class")
+        val packageName =
+            packageAttribute
+                .find(manifest)
+                ?.groupValues
+                ?.get(1)
+                .orEmpty()
+        val loader = URLClassLoader(arrayOf(File(jarPath).toURI().toURL()), javaClass.classLoader)
+        val sources = instantiate(className, packageName, loader)
+        if (sources.isEmpty()) {
+            fail("extension declared no sources")
+        }
+        return LoadedExtension(sources)
+    }
+
+    private fun instantiate(
+        className: String,
+        packageName: String,
+        loader: URLClassLoader,
+    ): List<Source> {
+        val sources = mutableListOf<Source>()
+        className.split(';').map(String::trim).filter(String::isNotEmpty).forEach { declared ->
+            val name = if (declared.startsWith(".")) "$packageName$declared" else declared
+            val instance = Class.forName(name, true, loader).getDeclaredConstructor().newInstance()
+            when (instance) {
+                is SourceFactory -> sources.addAll(instance.createSources())
+                is Source -> sources.add(instance)
+                else -> fail("$name is not a source or a factory")
+            }
+        }
+        return sources
+    }
+
+    private fun manifestAttributes(jarPath: String): Map<String, String> {
+        val file = File(jarPath)
+        if (!file.isFile) {
+            fail("extension JAR not found: $jarPath")
+        }
+        return parseAttributes(readManifest(file))
+    }
+
+    private fun readManifest(file: File): String =
+        JarFile(file).use { archive ->
+            val entry =
+                archive.getJarEntry("AndroidManifest.xml")
+                    ?: fail("extension has no AndroidManifest.xml")
+            archive.getInputStream(entry).bufferedReader().useLines { lines ->
+                lines.joinToString("\n")
+            }
+        }
+
+    private fun parseAttributes(manifest: String): Map<String, String> {
+        val result = mutableMapOf<String, String>()
+        metaDataTag.findAll(manifest).forEach { tag ->
+            val name = nameAttribute.find(tag.value)?.groupValues?.get(1)
+            val value = valueAttribute.find(tag.value)?.groupValues?.get(1)
+            if (name != null && value != null) {
+                result[name] = value
+            }
+        }
+        return result
+    }
+
+    private fun fail(message: String): Nothing = throw ExtensionException(message)
+}

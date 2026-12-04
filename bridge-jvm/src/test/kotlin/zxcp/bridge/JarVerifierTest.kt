@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package zxcp.bridge
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import java.io.ByteArrayOutputStream
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import kotlin.io.path.createTempDirectory
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNotEquals
+import kotlin.test.assertTrue
+
+class JarVerifierTest {
+    @Test
+    fun `signed fixture has one expected signer digest`() {
+        assertEquals(listOf(FIXTURE_DIGEST), JarVerifier.signerDigests(fixture().toString()))
+    }
+
+    @Test
+    fun `unsigned jar has no signer digest`() {
+        val path = createJar("unsigned.jar", "content.txt")
+        assertTrue(JarVerifier.signerDigests(path.toString()).isEmpty())
+    }
+
+    @Test
+    fun `jars signed by different keys have different digests`() {
+        val first = signedJar("first", "first-key")
+        val second = signedJar("second", "second-key")
+        assertNotEquals(
+            JarVerifier.signerDigests(first.toString()),
+            JarVerifier.signerDigests(second.toString()),
+        )
+    }
+
+    @Test
+    fun `verify jar rpc returns the signed fixture digest`() {
+        assertEquals(listOf(FIXTURE_DIGEST), rpcDigests(fixture().toString()))
+    }
+
+    @Test
+    fun `verify jar rpc reports unsigned jars and changed signers`() {
+        val unsigned = createJar("rpc-unsigned.jar", "content.txt")
+        val changed = signedJar("rpc-changed", "changed-key")
+        assertTrue(rpcDigests(unsigned.toString()).isEmpty())
+        assertNotEquals(listOf(FIXTURE_DIGEST), rpcDigests(changed.toString()))
+    }
+
+    @Test
+    fun `a tampered entry is rejected`() {
+        val directory = createTempDirectory("zxcp-tampered-")
+        val store = generateKey(directory, "signer")
+        val jar = createJar(directory.resolve("extension.jar"), "content.txt")
+        sign(jar, store, "signer")
+        tamper(jar)
+
+        assertFailsWith<VerificationException> { JarVerifier.signerDigests(jar.toString()) }
+    }
+
+    @Test
+    fun `jar with two signers is rejected`() {
+        val directory = createTempDirectory("zxcp-two-signers-")
+        val store = generateKey(directory, "one")
+        generateKey(directory, "two", reuse = store)
+        val jar = createJar(directory.resolve("extension.jar"), "content.txt")
+        sign(jar, store, "one")
+        sign(jar, store, "two")
+        assertFailsWith<VerificationException> { JarVerifier.signerDigests(jar.toString()) }
+    }
+
+    private fun rpcDigests(path: String): List<String> {
+        val frame = """{"jsonrpc":"2.0","id":1,"method":"verifyJar","params":{"jarPath":"$path"}}"""
+        val output = ByteArrayOutputStream()
+        BridgeServer().serve(frame.byteInputStream(), output)
+        val response =
+            Json.parseToJsonElement(output.toString(Charsets.UTF_8)) as? JsonObject
+                ?: error("response is not an object")
+        val result = response["result"] as? JsonObject ?: error("response has no result")
+        val digests = result["signerDigests"] as? JsonArray ?: error("result has no digests")
+        return digests.map { (it as? JsonPrimitive)?.content ?: error("digest is not a string") }
+    }
+
+    private fun fixture(): Path = Path.of(System.getProperty("zxcp.fixture.dir"), "fixture.jar")
+
+    private fun tamper(jar: Path) {
+        val copy = jar.resolveSibling("tampered.jar")
+        java.util.zip
+            .ZipFile(jar.toFile())
+            .use { source -> copyEntries(source, copy) }
+        Files.move(copy, jar, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    }
+
+    private fun copyEntries(
+        source: java.util.zip.ZipFile,
+        copy: Path,
+    ) {
+        ZipOutputStream(Files.newOutputStream(copy)).use { target ->
+            source.stream().forEach { entry -> copyEntry(source, target, entry) }
+        }
+    }
+
+    private fun copyEntry(
+        source: java.util.zip.ZipFile,
+        target: ZipOutputStream,
+        entry: ZipEntry,
+    ) {
+        val bytes =
+            if (entry.name == "content.txt") {
+                "tampered content".toByteArray()
+            } else {
+                source.getInputStream(entry).readBytes()
+            }
+        target.putNextEntry(ZipEntry(entry.name))
+        target.write(bytes)
+        target.closeEntry()
+    }
+
+    private fun signedJar(
+        name: String,
+        alias: String,
+    ): Path {
+        val directory = createTempDirectory("zxcp-signed-$name-")
+        val store = generateKey(directory, alias)
+        val jar = createJar(directory.resolve("extension.jar"), "content.txt")
+        sign(jar, store, alias)
+        return jar
+    }
+
+    private fun createJar(
+        name: String,
+        entry: String,
+    ): Path = createJar(createTempDirectory("zxcp-unsigned-$name-").resolve(name), entry)
+
+    private fun createJar(
+        path: Path,
+        entry: String,
+    ): Path {
+        ZipOutputStream(Files.newOutputStream(path)).use { archive ->
+            archive.putNextEntry(ZipEntry(entry))
+            archive.write("fixture content".toByteArray())
+            archive.closeEntry()
+        }
+        return path
+    }
+
+    private fun generateKey(
+        directory: Path,
+        alias: String,
+        reuse: Path? = null,
+    ): Path {
+        val store = reuse ?: directory.resolve("$alias.p12")
+        val command =
+            mutableListOf(
+                "keytool",
+                "-genkeypair",
+                "-alias",
+                alias,
+                "-keyalg",
+                "RSA",
+                "-keysize",
+                "2048",
+                "-validity",
+                "1",
+                "-dname",
+                "CN=$alias",
+                "-keystore",
+                store.toString(),
+                "-storetype",
+                "PKCS12",
+                "-storepass",
+                STORE_PASSWORD,
+                "-keypass",
+                STORE_PASSWORD,
+                "-noprompt",
+            )
+        run(command)
+        return store
+    }
+
+    private fun sign(
+        jar: Path,
+        store: Path,
+        alias: String,
+    ) {
+        run(
+            listOf(
+                "jarsigner",
+                "-keystore",
+                store.toString(),
+                "-storepass",
+                STORE_PASSWORD,
+                jar.toString(),
+                alias,
+            ),
+        )
+    }
+
+    private fun run(command: List<String>) {
+        val process = ProcessBuilder(command).redirectErrorStream(true).start()
+        val output = ByteArrayOutputStream()
+        process.inputStream.use { it.copyTo(output) }
+        val status = process.waitFor()
+        assertEquals(0, status, "${command.first()} failed: $output")
+    }
+
+    private companion object {
+        const val STORE_PASSWORD = "changeit"
+        const val FIXTURE_DIGEST =
+            "23c969f8fc31a916eac124489b404f936" + "501372e1bafa1ee6536cdc06fa4e7a8"
+    }
+}
