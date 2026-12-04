@@ -75,9 +75,18 @@ const MIGRATIONS_SLICE: &[M<'static>] = &[
              error TEXT
          );",
     ),
+    M::up(
+        "ALTER TABLE queue ADD COLUMN source_id TEXT;
+         ALTER TABLE queue ADD COLUMN jar_path TEXT;",
+    ),
 ];
 const MIGRATIONS: Migrations<'static> = Migrations::from_slice(MIGRATIONS_SLICE);
 const LOWER_FUNCTION: &str = "zxcp_lower";
+const JOB_SELECT: &str = "SELECT q.id, q.chapter_url, q.manga_url, q.source, q.state, q.attempts,
+                         d.staging_path, d.total_pages, d.downloaded_pages, d.error,
+                         q.source_id, q.jar_path
+                  FROM queue q LEFT JOIN downloads d ON d.job_id = q.id";
+const UNFINISHED_JOBS: &str = "WHERE q.state IN ('queued', 'downloading', 'error')";
 
 /// A configured repository as stored on disk.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -173,6 +182,10 @@ pub struct DownloadJob {
     pub downloaded_pages: Option<i64>,
     /// Error text for a failed job.
     pub error: Option<String>,
+    /// Stable Source identifier recorded when the job was queued.
+    pub source_id: Option<String>,
+    /// Extension artifact path recorded when the job was queued.
+    pub jar_path: Option<String>,
 }
 
 /// An opened metadata database with migrations already applied.
@@ -672,10 +685,26 @@ impl Store {
     ///
     /// Returns [`Error::Database`] when the insert fails.
     pub fn insert_job(&self, chapter_url: &str, manga_url: &str, source: &str) -> Result<i64> {
+        self.insert_job_with_source(chapter_url, manga_url, source, None, None)
+    }
+
+    /// Queues one Chapter together with the Source identity that serves it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the insert fails.
+    pub fn insert_job_with_source(
+        &self,
+        chapter_url: &str,
+        manga_url: &str,
+        source: &str,
+        source_id: Option<&str>,
+        jar_path: Option<&str>,
+    ) -> Result<i64> {
         self.connection.execute(
-            "INSERT INTO queue (chapter_url, manga_url, source, state)
-             VALUES (?1, ?2, ?3, 'queued')",
-            params![chapter_url, manga_url, source],
+            "INSERT INTO queue (chapter_url, manga_url, source, state, source_id, jar_path)
+             VALUES (?1, ?2, ?3, 'queued', ?4, ?5)",
+            params![chapter_url, manga_url, source, source_id, jar_path],
         )?;
         Ok(self.connection.last_insert_rowid())
     }
@@ -777,31 +806,111 @@ impl Store {
     ///
     /// Returns [`Error::Database`] when the query fails.
     pub fn find_job(&self, job_id: i64) -> Result<Option<DownloadJob>> {
+        let query = format!("{JOB_SELECT} WHERE q.id = ?1");
+        self.connection
+            .query_row(&query, params![job_id], job_from_row)
+            .optional()
+            .map_err(Error::from)
+    }
+
+    /// Lists every job that has not reached a terminal state, in queue order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the query fails.
+    pub fn find_unfinished_jobs(&self) -> Result<Vec<DownloadJob>> {
+        let query = format!("{JOB_SELECT} {UNFINISHED_JOBS} ORDER BY q.id");
+        let mut statement = self.connection.prepare(&query)?;
+        let rows = statement.query_map([], job_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Error::from)
+    }
+
+    /// Finds the unfinished job for one Chapter URL and Source name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the query fails.
+    pub fn find_unfinished_job(
+        &self,
+        chapter_url: &str,
+        source: &str,
+    ) -> Result<Option<DownloadJob>> {
+        let query =
+            format!("{JOB_SELECT} {UNFINISHED_JOBS} AND q.chapter_url = ?1 AND q.source = ?2");
+        self.connection
+            .query_row(&query, params![chapter_url, source], job_from_row)
+            .optional()
+            .map_err(Error::from)
+    }
+
+    /// Finds the unfinished job for one Chapter and Source identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the query fails.
+    pub fn find_unfinished_job_for(
+        &self,
+        chapter_url: &str,
+        source_id: &str,
+        jar_path: &str,
+    ) -> Result<Option<DownloadJob>> {
+        let query = format!(
+            "{JOB_SELECT} {UNFINISHED_JOBS} AND q.chapter_url = ?1 \
+             AND q.source_id IS ?2 AND q.jar_path IS ?3"
+        );
         self.connection
             .query_row(
-                "SELECT q.id, q.chapter_url, q.manga_url, q.source, q.state, q.attempts,
-                        d.staging_path, d.total_pages, d.downloaded_pages, d.error
-                 FROM queue q LEFT JOIN downloads d ON d.job_id = q.id
-                 WHERE q.id = ?1",
-                params![job_id],
-                |row| {
-                    Ok(DownloadJob {
-                        id: row.get(0)?,
-                        chapter_url: row.get(1)?,
-                        manga_url: row.get(2)?,
-                        source: row.get(3)?,
-                        state: row.get(4)?,
-                        attempts: row.get(5)?,
-                        staging_path: row.get(6)?,
-                        total_pages: row.get(7)?,
-                        downloaded_pages: row.get(8)?,
-                        error: row.get(9)?,
-                    })
-                },
+                &query,
+                params![chapter_url, source_id, jar_path],
+                job_from_row,
             )
             .optional()
             .map_err(Error::from)
     }
+
+    /// Returns the staging path of the most recent finished job for one Chapter and Source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the query fails.
+    pub fn find_latest_job_staging(
+        &self,
+        chapter_url: &str,
+        source_id: Option<&str>,
+        jar_path: Option<&str>,
+    ) -> Result<Option<String>> {
+        self.connection
+            .query_row(
+                "SELECT d.staging_path FROM queue q
+                 JOIN downloads d ON d.job_id = q.id
+                 WHERE q.chapter_url = ?1 AND q.state = 'downloaded'
+                   AND q.source_id IS ?2 AND q.jar_path IS ?3
+                 ORDER BY q.id DESC LIMIT 1",
+                params![chapter_url, source_id, jar_path],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(Error::from)
+            .map(|value| value.flatten())
+    }
+}
+
+fn job_from_row(row: &Row<'_>) -> rusqlite::Result<DownloadJob> {
+    Ok(DownloadJob {
+        id: row.get(0)?,
+        chapter_url: row.get(1)?,
+        manga_url: row.get(2)?,
+        source: row.get(3)?,
+        state: row.get(4)?,
+        attempts: row.get(5)?,
+        staging_path: row.get(6)?,
+        total_pages: row.get(7)?,
+        downloaded_pages: row.get(8)?,
+        error: row.get(9)?,
+        source_id: row.get(10)?,
+        jar_path: row.get(11)?,
+    })
 }
 
 fn installed_from_row(row: &Row<'_>) -> rusqlite::Result<InstalledExtension> {

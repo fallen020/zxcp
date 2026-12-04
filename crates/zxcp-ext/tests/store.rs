@@ -220,6 +220,93 @@ fn a_failed_download_job_keeps_the_error_and_partial_counts() {
 }
 
 #[test]
+fn unfinished_jobs_exclude_finished_jobs_and_can_be_found_by_chapter_url() {
+    let path = temp_db("unfinished-jobs");
+    let store = Store::open(&path).expect("open database");
+    let first = store
+        .insert_job(
+            "https://series.test/a/1",
+            "https://series.test/a",
+            "Alpha Source",
+        )
+        .expect("queue first job");
+    let second = store
+        .insert_job(
+            "https://series.test/a/2",
+            "https://series.test/a",
+            "Beta Source",
+        )
+        .expect("queue second job");
+    let finished = store
+        .insert_job(
+            "https://series.test/a/3",
+            "https://series.test/a",
+            "Alpha Source",
+        )
+        .expect("queue finished job");
+    store
+        .mark_job_downloading(first, "/tmp/staging-1")
+        .expect("start first job");
+    store
+        .fail_job(second, "/tmp/staging-2", 2, 1, "page failed")
+        .expect("fail second job");
+    store
+        .finish_job(finished, "/tmp/staging-3", 1, 1)
+        .expect("finish third job");
+
+    let unfinished = store.find_unfinished_jobs().expect("list unfinished jobs");
+    assert_eq!(
+        unfinished.iter().map(|job| job.id).collect::<Vec<_>>(),
+        [first, second]
+    );
+    let reused = store
+        .find_unfinished_job("https://series.test/a/2", "Beta Source")
+        .expect("look up unfinished job")
+        .expect("job exists");
+    assert_eq!(reused.id, second);
+    assert_eq!(reused.state, "error");
+    assert!(
+        store
+            .find_unfinished_job("https://series.test/a/3", "Alpha Source")
+            .expect("look up finished job")
+            .is_none()
+    );
+}
+
+#[test]
+fn resuming_a_job_keeps_its_staging_path_and_increments_attempts() {
+    let path = temp_db("resume-job");
+    let store = Store::open(&path).expect("open database");
+    let id = store
+        .insert_job(
+            "https://series.test/a/4",
+            "https://series.test/a",
+            "Alpha Source",
+        )
+        .expect("insert job");
+    store
+        .mark_job_downloading(id, "/tmp/staging-resume")
+        .expect("first attempt");
+    store
+        .fail_job(id, "/tmp/staging-resume", 3, 2, "page failed")
+        .expect("record failure");
+
+    store
+        .mark_job_downloading(id, "/tmp/staging-resume")
+        .expect("resume attempt");
+    let job = store
+        .find_job(id)
+        .expect("read resumed job")
+        .expect("job exists");
+
+    assert_eq!(job.attempts, 2);
+    assert_eq!(job.staging_path.as_deref(), Some("/tmp/staging-resume"));
+    assert_eq!(job.state, "downloading");
+    assert!(job.error.is_none());
+    assert_eq!(job.downloaded_pages, Some(2));
+}
+
+#[test]
 fn an_invalid_fingerprint_is_never_stored() {
     let path = temp_db("invalid-key");
     let mut store = Store::open(&path).expect("open database");
@@ -233,5 +320,65 @@ fn an_invalid_fingerprint_is_never_stored() {
     assert!(
         repositories.is_empty(),
         "unexpected repositories: {repositories:?}"
+    );
+}
+
+#[test]
+fn a_job_records_its_source_identity_and_finished_staging_path() {
+    let path = temp_db("source-identity");
+    let store = Store::open(&path).expect("open database");
+    let id = store
+        .insert_job_with_source(
+            "https://series.test/a/20",
+            "https://series.test/a",
+            "Shared Name",
+            Some("101"),
+            Some("/tmp/extension-1.jar"),
+        )
+        .expect("queue job");
+    let other = store
+        .insert_job_with_source(
+            "https://series.test/a/20",
+            "https://series.test/a",
+            "Shared Name",
+            Some("102"),
+            Some("/tmp/extension-2.jar"),
+        )
+        .expect("queue a second source");
+
+    let reused = store
+        .find_unfinished_job_for("https://series.test/a/20", "102", "/tmp/extension-2.jar")
+        .expect("look up by source identity")
+        .expect("job exists");
+    assert_eq!(reused.id, other);
+    assert_eq!(reused.source_id.as_deref(), Some("102"));
+    assert_eq!(reused.jar_path.as_deref(), Some("/tmp/extension-2.jar"));
+
+    store
+        .mark_job_downloading(id, "/tmp/finished-staging")
+        .expect("start job");
+    store
+        .finish_job(id, "/tmp/finished-staging", 1, 1)
+        .expect("finish job");
+    assert_eq!(
+        store
+            .find_latest_job_staging(
+                "https://series.test/a/20",
+                Some("101"),
+                Some("/tmp/extension-1.jar")
+            )
+            .expect("look up finished staging")
+            .as_deref(),
+        Some("/tmp/finished-staging")
+    );
+    assert!(
+        store
+            .find_latest_job_staging(
+                "https://series.test/a/20",
+                Some("102"),
+                Some("/tmp/extension-2.jar")
+            )
+            .expect("look up other source")
+            .is_none()
     );
 }

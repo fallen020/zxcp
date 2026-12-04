@@ -29,6 +29,9 @@ pub fn library_version_supported(version: &str) -> bool {
     major == 1 && SUPPORTED_EXTENSION_LIB_VERSIONS.contains(&minor)
 }
 
+/// Exit code returned when at least one Chapter succeeded and at least one failed.
+pub const EXIT_PARTIAL_DOWNLOAD: i32 = 3;
+
 /// Exit code returned when a fingerprint change needs explicit confirmation.
 pub const EXIT_TRUST_CONFIRMATION_REQUIRED: i32 = 4;
 
@@ -55,6 +58,11 @@ mod tests {
     #[test]
     fn protocol_version_is_nonzero() {
         assert_ne!(PROTOCOL_VERSION, 0);
+    }
+
+    #[test]
+    fn partial_download_exit_code_is_three() {
+        assert_eq!(EXIT_PARTIAL_DOWNLOAD, 3);
     }
 
     #[test]

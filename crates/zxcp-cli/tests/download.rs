@@ -305,10 +305,11 @@ fn download_with_width(
         yes: false,
         data_dir: Some(data_dir.to_path_buf()),
         command: Command::Download {
-            url: url.to_owned(),
+            url: Some(url.to_owned()),
             source: source.map(str::to_owned),
             output: Some(output.to_path_buf()),
             padding_width,
+            retry_delays: "2,4,8".to_owned(),
         },
     }
 }
@@ -566,7 +567,7 @@ async fn a_chapter_url_absent_from_the_series_is_a_general_error() {
 }
 
 #[tokio::test]
-async fn a_rejected_page_list_is_a_bridge_unavailable_error() {
+async fn a_rejected_page_list_is_a_chapter_failure() {
     let dir = test_dir("bridge-rejected");
     seed_installed(&dir);
     let sources: Value = serde_json::from_str(SOURCES).expect("source result");
@@ -589,8 +590,8 @@ async fn a_rejected_page_list_is_a_bridge_unavailable_error() {
     )
     .await;
 
-    assert_eq!(code, 5);
-    assert_eq!(parse(&stdout)["code"], "bridge_unavailable");
+    assert_eq!(code, 1);
+    assert_eq!(parse(&stdout)["code"], "error");
 }
 
 #[tokio::test]

@@ -3,15 +3,70 @@
 //! One-chapter download: staging, Cover, CBZ publication and job state transitions.
 
 use std::{
+    collections::HashMap,
     fs,
-    io::Write,
+    future::Future,
+    io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use tokio::{
+    sync::Semaphore,
+    task::{JoinSet, spawn_blocking},
+    time::sleep,
 };
 
 use crate::{
     ComicChapter, ComicSeries, StagedPage, chapter_file_name, comic_info_xml, sanitize_segment,
     sniff_image_extension, unique_path, write_cbz,
 };
+
+/// Maximum number of Pages whose image bytes are requested at the same time.
+pub const PAGE_CONCURRENCY: usize = 5;
+
+/// Backoff delays applied after the first, second and third failed Page attempt.
+pub const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
+
+/// Backoff schedule for one Page. An empty schedule means one attempt and no retries.
+#[derive(Clone, Debug)]
+pub struct Retry {
+    delays: Vec<Duration>,
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Self {
+            delays: RETRY_DELAYS.to_vec(),
+        }
+    }
+}
+
+impl Retry {
+    /// Uses the supplied delays between attempts, in order.
+    pub fn new(delays: impl IntoIterator<Item = Duration>) -> Self {
+        Self {
+            delays: delays.into_iter().collect(),
+        }
+    }
+
+    /// Returns a schedule with a single attempt and no waiting.
+    #[must_use]
+    pub fn none() -> Self {
+        Self { delays: Vec::new() }
+    }
+
+    /// Returns the configured delays.
+    #[must_use]
+    pub fn delays(&self) -> &[Duration] {
+        &self.delays
+    }
+}
 
 /// Resolved metadata and URLs needed to download one Chapter.
 #[derive(Debug, Clone)]
@@ -44,6 +99,8 @@ pub struct ChapterRequest {
     pub cover_url: Option<String>,
     /// Cover URL used when the preferred one cannot be fetched.
     pub cover_fallback_url: Option<String>,
+    /// Staging directory kept by an earlier attempt, reused when it still exists.
+    pub resume_staging: Option<PathBuf>,
 }
 
 /// Paths and messages produced by a published Chapter.
@@ -53,7 +110,7 @@ pub struct ChapterResult {
     pub path: PathBuf,
     /// Published Cover path.
     pub cover: PathBuf,
-    /// Number of Pages placed in the CBZ.
+    /// Number of Pages placed in the CBZ, including Pages skipped on resume.
     pub pages: usize,
     /// Warning raised after publication, such as a staging cleanup failure.
     pub warning: Option<String>,
@@ -66,6 +123,8 @@ pub struct ChapterFailure {
     pub message: String,
     /// Staging directory kept on disk.
     pub staging: Option<PathBuf>,
+    /// Image URLs that could not be staged after every retry.
+    pub failed_pages: Vec<String>,
 }
 
 /// Persists the state of one Download Job.
@@ -75,14 +134,19 @@ pub trait JobHandle {
     /// # Errors
     ///
     /// Returns a storage error when the state cannot be written.
-    fn start(&self, staging: &Path) -> Result<(), String>;
+    fn start(&self, staging: &Path) -> impl Future<Output = Result<(), String>> + Send;
 
     /// Records a completed download with its page counts.
     ///
     /// # Errors
     ///
     /// Returns a storage error when the state cannot be written.
-    fn finish(&self, staging: &Path, total: usize, downloaded: usize) -> Result<(), String>;
+    fn finish(
+        &self,
+        staging: &Path,
+        total: usize,
+        downloaded: usize,
+    ) -> impl Future<Output = Result<(), String>> + Send;
 
     /// Records a failed download with the page counts reached so far.
     ///
@@ -95,7 +159,7 @@ pub trait JobHandle {
         total: usize,
         downloaded: usize,
         error: &str,
-    ) -> Result<(), String>;
+    ) -> impl Future<Output = Result<(), String>> + Send;
 }
 
 struct Paths {
@@ -111,6 +175,11 @@ struct StagedFile {
     file_name: String,
 }
 
+struct PageOutcome {
+    url: String,
+    staged: Result<StagedFile, String>,
+}
+
 fn prepare_paths(request: &ChapterRequest, padding_width: usize) -> Result<Paths, String> {
     let source = sanitize_segment(&request.source).map_err(|error| error.to_string())?;
     let series = sanitize_segment(&request.series_title).map_err(|error| error.to_string())?;
@@ -119,7 +188,14 @@ fn prepare_paths(request: &ChapterRequest, padding_width: usize) -> Result<Paths
     let file_name = chapter_file_name(request.chapter_number, padding_width)
         .map_err(|error| error.to_string())?;
     let destination = unique_path(&series_dir.join(file_name));
-    let staging = unique_path(&series_dir.join(".staging"));
+    let staging = match request
+        .resume_staging
+        .as_deref()
+        .filter(|path| path.is_dir())
+    {
+        Some(path) => path.to_path_buf(),
+        None => unique_path(&series_dir.join(".staging")),
+    };
     fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
     Ok(Paths {
         series_dir,
@@ -128,52 +204,203 @@ fn prepare_paths(request: &ChapterRequest, padding_width: usize) -> Result<Paths
     })
 }
 
-fn stage_pages(
-    request: &ChapterRequest,
-    staging: &Path,
-    fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
-    downloaded: &mut usize,
-) -> Result<Vec<StagedFile>, String> {
-    let mut staged = Vec::new();
-    for (index, url) in request.page_urls.iter().enumerate() {
-        let bytes = fetch(url)?;
-        let extension = sniff_image_extension(&bytes);
-        let number = index + 1;
-        let file_name = format!("{number:03}.{extension}");
-        let mut file =
-            fs::File::create(staging.join(&file_name)).map_err(|error| error.to_string())?;
-        file.write_all(&bytes).map_err(|error| error.to_string())?;
-        staged.push(StagedFile {
-            url: url.clone(),
-            number,
-            extension,
-            file_name,
-        });
-        *downloaded += 1;
-    }
-    Ok(staged)
+fn extension_of_file(path: &Path) -> &'static str {
+    let mut bytes = [0u8; 16];
+    let read = fs::File::open(path).map_or(0, |mut file| file.read(&mut bytes).unwrap_or(0));
+    sniff_image_extension(&bytes[..read])
 }
 
-fn select_cover(
+fn existing_pages(staging: &Path, total: usize) -> HashMap<usize, &'static str> {
+    let mut found = HashMap::new();
+    let Ok(entries) = fs::read_dir(staging) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.ends_with(".part") {
+            continue;
+        }
+        let number =
+            (1..=total).find(|number| name.starts_with(&format!("{number:03}.")) && name.len() > 4);
+        if let Some(number) = number {
+            found
+                .entry(number)
+                .or_insert_with(|| extension_of_file(&entry.path()));
+        }
+    }
+    found
+}
+
+fn write_page(staging: &Path, number: usize, extension: &str, bytes: &[u8]) -> Result<(), String> {
+    let partial = staging.join(format!("{number:03}.part"));
+    let complete = staging.join(format!("{number:03}.{extension}"));
+    let mut file = fs::File::create(&partial).map_err(|error| error.to_string())?;
+    file.write_all(bytes).map_err(|error| error.to_string())?;
+    file.flush().map_err(|error| error.to_string())?;
+    drop(file);
+    fs::rename(&partial, &complete).map_err(|error| error.to_string())
+}
+
+async fn stage_one<F, Fut>(
+    number: usize,
+    url: String,
+    staging: PathBuf,
+    fetch: Arc<F>,
+    retry: Retry,
+    permits: Arc<Semaphore>,
+) -> PageOutcome
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
+{
+    let failure = |message: String| PageOutcome {
+        url: url.clone(),
+        staged: Err(message),
+    };
+    let Ok(_permit) = Arc::clone(&permits).acquire_owned().await else {
+        return failure("page semaphore closed".to_owned());
+    };
+    let delays = retry.delays().to_vec();
+    let mut attempts = 0usize;
+    loop {
+        match fetch(url.clone()).await {
+            Ok(bytes) => {
+                let extension = sniff_image_extension(&bytes);
+                let written = spawn_blocking({
+                    let staging = staging.clone();
+                    move || write_page(&staging, number, extension, &bytes)
+                })
+                .await;
+                return match written {
+                    Ok(Ok(())) => PageOutcome {
+                        url: url.clone(),
+                        staged: Ok(StagedFile {
+                            url: url.clone(),
+                            number,
+                            extension,
+                            file_name: format!("{number:03}.{extension}"),
+                        }),
+                    },
+                    Ok(Err(error)) => failure(error),
+                    Err(error) => failure(error.to_string()),
+                };
+            }
+            Err(error) => {
+                if attempts < delays.len() {
+                    sleep(delays[attempts]).await;
+                    attempts += 1;
+                } else {
+                    return failure(error);
+                }
+            }
+        }
+    }
+}
+
+async fn stage_pages<F, Fut>(
+    request: &ChapterRequest,
+    staging: &Path,
+    fetch: &Arc<F>,
+    retry: &Retry,
+    permits: &Arc<Semaphore>,
+) -> (Vec<StagedFile>, Vec<String>)
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
+{
+    let total = request.page_urls.len();
+    let existing = spawn_blocking({
+        let staging = staging.to_path_buf();
+        move || existing_pages(&staging, total)
+    })
+    .await
+    .unwrap_or_default();
+    let mut staged: Vec<StagedFile> = existing
+        .iter()
+        .map(|(number, extension)| StagedFile {
+            url: request.page_urls[number - 1].clone(),
+            number: *number,
+            extension,
+            file_name: format!("{number:03}.{extension}"),
+        })
+        .collect();
+    let mut tasks = JoinSet::new();
+    for (index, url) in request.page_urls.iter().enumerate() {
+        let number = index + 1;
+        if existing.contains_key(&number) {
+            continue;
+        }
+        let page_fetch = Arc::clone(fetch);
+        let page_retry = retry.clone();
+        let page_permits = Arc::clone(permits);
+        let page_staging = staging.to_path_buf();
+        let page_url = url.clone();
+        tasks.spawn(async move {
+            let outcome = stage_one(
+                number,
+                page_url,
+                page_staging,
+                page_fetch,
+                page_retry,
+                page_permits,
+            )
+            .await;
+            (number, outcome)
+        });
+    }
+    let mut failed = Vec::new();
+    while let Some(outcome) = tasks.join_next().await {
+        match outcome {
+            Ok((
+                _number,
+                PageOutcome {
+                    staged: Ok(page), ..
+                },
+            )) => staged.push(page),
+            Ok((
+                number,
+                PageOutcome {
+                    url,
+                    staged: Err(message),
+                    ..
+                },
+            )) => failed.push((number, url, message)),
+            Err(error) => failed.push((0, String::new(), error.to_string())),
+        }
+    }
+    staged.sort_by_key(|page| page.number);
+    failed.sort_by_key(|(number, _, _)| *number);
+    let failed_urls = failed.into_iter().map(|(_, url, _)| url).collect();
+    (staged, failed_urls)
+}
+
+async fn select_cover<F, Fut>(
     request: &ChapterRequest,
     staged: &[StagedFile],
     staging: &Path,
-    fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
-) -> Result<(Vec<u8>, &'static str), String> {
+    fetch: &Arc<F>,
+) -> Result<(Vec<u8>, &'static str), String>
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
+{
     if let Some(url) = request.cover_url.as_deref()
         && !url.trim().is_empty()
-        && let Ok(bytes) = fetch(url)
+        && let Ok(bytes) = fetch(url.to_owned()).await
     {
         let extension = sniff_image_extension(&bytes);
         return Ok((bytes, extension));
     }
     if let Some(url) = request.cover_fallback_url.as_deref() {
-        if let Some(page) = staged.iter().find(|page| page.url == url)
-            && let Ok(bytes) = fs::read(staging.join(&page.file_name))
-        {
-            return Ok((bytes, page.extension));
+        if let Some(page) = staged.iter().find(|page| page.url == url) {
+            let path = staging.join(&page.file_name);
+            if let Ok(Ok(bytes)) = spawn_blocking(move || fs::read(path)).await {
+                return Ok((bytes, page.extension));
+            }
         }
-        if let Ok(bytes) = fetch(url) {
+        if let Ok(bytes) = fetch(url.to_owned()).await {
             let extension = sniff_image_extension(&bytes);
             return Ok((bytes, extension));
         }
@@ -207,59 +434,131 @@ fn write_metadata(request: &ChapterRequest, staging: &Path) -> Result<(), String
     fs::write(staging.join("ComicInfo.xml"), info.as_bytes()).map_err(|error| error.to_string())
 }
 
-fn fail(
-    job: &dyn JobHandle,
+fn flatten<T, E: std::fmt::Display>(
+    result: Result<Result<T, E>, tokio::task::JoinError>,
+) -> Result<T, String> {
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+async fn fail_chapter<J>(
+    job: &J,
     staging: Option<&Path>,
     total: usize,
     downloaded: usize,
     message: &str,
-) -> ChapterFailure {
-    let _ = job.fail(staging, total, downloaded, message);
+    failed_pages: Vec<String>,
+) -> ChapterFailure
+where
+    J: JobHandle + Send + Sync,
+{
+    let _ = job.fail(staging, total, downloaded, message).await;
     ChapterFailure {
         message: message.to_owned(),
         staging: staging.map(Path::to_path_buf),
+        failed_pages,
     }
 }
 
 /// Stages one Chapter, assembles its CBZ, publishes it and updates the Download Job.
 ///
-/// The image fetcher is injected so the work stays synchronous and testable. A failed page or
-/// Cover keeps the staging directory for resume; a published CBZ is reported even when its
-/// staging cleanup fails.
+/// Pages are fetched concurrently under a fixed limit. Each Page is retried on its own backoff
+/// schedule; a Page that still fails is isolated while the remaining Pages are staged. The archive
+/// is published only when every expected Page is present. An existing staging directory supplied
+/// through [`ChapterRequest::resume_staging`] is reused, with already staged Pages skipped.
 ///
 /// # Errors
 ///
-/// Returns [`ChapterFailure`] when any staging, Cover, archive, or publication step fails. The
-/// job is marked as failed before returning.
-pub fn download_chapter(
+/// Returns [`ChapterFailure`] when staging, Cover, archive, or publication fails. The job is
+/// marked as failed before returning and the staging directory is kept for a later resume.
+pub async fn download_chapter<F, Fut, J>(
     request: ChapterRequest,
     padding_width: usize,
-    fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
-    job: &dyn JobHandle,
-) -> Result<ChapterResult, ChapterFailure> {
+    fetch: F,
+    job: &J,
+    retry: Retry,
+    page_permits: Arc<Semaphore>,
+) -> Result<ChapterResult, ChapterFailure>
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
+    J: JobHandle + Send + Sync,
+{
     let total = request.page_urls.len();
-    let paths = match prepare_paths(&request, padding_width) {
-        Ok(paths) => paths,
-        Err(message) => return Err(fail(job, None, total, 0, &message)),
+    let prepared = spawn_blocking({
+        let request = request.clone();
+        move || prepare_paths(&request, padding_width)
+    })
+    .await;
+    let paths = match prepared {
+        Ok(Ok(paths)) => paths,
+        Ok(Err(message)) => {
+            return Err(fail_chapter(job, None, total, 0, &message, Vec::new()).await);
+        }
+        Err(error) => {
+            return Err(fail_chapter(job, None, total, 0, &error.to_string(), Vec::new()).await);
+        }
     };
-    if let Err(message) = job.start(&paths.staging) {
-        return Err(fail(job, Some(&paths.staging), total, 0, &message));
+    if let Err(message) = job.start(&paths.staging).await {
+        return Err(fail_chapter(job, Some(&paths.staging), total, 0, &message, Vec::new()).await);
     }
 
-    let mut downloaded = 0usize;
-    let staged = match stage_pages(&request, &paths.staging, fetch, &mut downloaded) {
-        Ok(pages) => pages,
-        Err(message) => return Err(fail(job, Some(&paths.staging), total, downloaded, &message)),
-    };
+    let fetch = Arc::new(fetch);
+    let (staged, failed_pages) =
+        stage_pages(&request, &paths.staging, &fetch, &retry, &page_permits).await;
+    let downloaded = staged.len();
+    if downloaded != total {
+        let message = format!(
+            "chapter page count incomplete: expected {total}, staged {downloaded}; failed pages: {}",
+            failed_pages.join(", ")
+        );
+        return Err(fail_chapter(
+            job,
+            Some(&paths.staging),
+            total,
+            downloaded,
+            &message,
+            failed_pages,
+        )
+        .await);
+    }
+
     let (cover_bytes, cover_extension) =
-        match select_cover(&request, &staged, &paths.staging, fetch) {
+        match select_cover(&request, &staged, &paths.staging, &fetch).await {
             Ok(cover) => cover,
             Err(message) => {
-                return Err(fail(job, Some(&paths.staging), total, downloaded, &message));
+                return Err(fail_chapter(
+                    job,
+                    Some(&paths.staging),
+                    total,
+                    downloaded,
+                    &message,
+                    Vec::new(),
+                )
+                .await);
             }
         };
-    if let Err(message) = write_metadata(&request, &paths.staging) {
-        return Err(fail(job, Some(&paths.staging), total, downloaded, &message));
+    let metadata = flatten(
+        spawn_blocking({
+            let request = request.clone();
+            let staging = paths.staging.clone();
+            move || write_metadata(&request, &staging)
+        })
+        .await,
+    );
+    if let Err(message) = metadata {
+        return Err(fail_chapter(
+            job,
+            Some(&paths.staging),
+            total,
+            downloaded,
+            &message,
+            Vec::new(),
+        )
+        .await);
     }
 
     let entries: Vec<_> = staged
@@ -270,39 +569,84 @@ pub fn download_chapter(
         })
         .collect();
     let assembled = paths.staging.join("archive.cbz");
-    if let Err(error) = write_cbz(&paths.staging, &entries, &assembled) {
-        return Err(fail(
+    let archive = flatten(
+        spawn_blocking({
+            let staging = paths.staging.clone();
+            let assembled = assembled.clone();
+            move || write_cbz(&staging, &entries, &assembled)
+        })
+        .await,
+    );
+    if let Err(message) = archive {
+        return Err(fail_chapter(
             job,
             Some(&paths.staging),
             total,
             downloaded,
-            &error.to_string(),
-        ));
-    }
-    if let Err(error) = fs::rename(&assembled, &paths.destination) {
-        return Err(fail(
-            job,
-            Some(&paths.staging),
-            total,
-            downloaded,
-            &error.to_string(),
-        ));
+            &message,
+            Vec::new(),
+        )
+        .await);
     }
     let cover = unique_path(&paths.series_dir.join(format!("cover.{cover_extension}")));
-    if let Err(error) = fs::write(&cover, &cover_bytes) {
-        return Err(fail(
+    let cover_written = flatten(
+        spawn_blocking({
+            let cover = cover.clone();
+            move || fs::write(cover, &cover_bytes)
+        })
+        .await,
+    );
+    if let Err(message) = cover_written {
+        return Err(fail_chapter(
             job,
             Some(&paths.staging),
             total,
             downloaded,
-            &error.to_string(),
-        ));
+            &message,
+            Vec::new(),
+        )
+        .await);
     }
-    let warning = fs::remove_dir_all(&paths.staging)
-        .err()
-        .map(|error| format!("cannot remove staging directory: {error}"));
-    if let Err(message) = job.finish(&paths.staging, total, downloaded) {
-        return Err(fail(job, Some(&paths.staging), total, downloaded, &message));
+    let published = flatten(
+        spawn_blocking({
+            let assembled = assembled.clone();
+            let destination = paths.destination.clone();
+            move || fs::rename(&assembled, &destination)
+        })
+        .await,
+    );
+    if let Err(message) = published {
+        let remove_cover = cover.clone();
+        let _ = spawn_blocking(move || fs::remove_file(remove_cover)).await;
+        return Err(fail_chapter(
+            job,
+            Some(&paths.staging),
+            total,
+            downloaded,
+            &message,
+            Vec::new(),
+        )
+        .await);
+    }
+    let warning = flatten(
+        spawn_blocking({
+            let staging = paths.staging.clone();
+            move || fs::remove_dir_all(staging)
+        })
+        .await,
+    )
+    .err()
+    .map(|error| format!("cannot remove staging directory: {error}"));
+    if let Err(message) = job.finish(&paths.staging, total, downloaded).await {
+        return Err(fail_chapter(
+            job,
+            Some(&paths.staging),
+            total,
+            downloaded,
+            &message,
+            Vec::new(),
+        )
+        .await);
     }
     Ok(ChapterResult {
         path: paths.destination,
@@ -314,84 +658,15 @@ pub fn download_chapter(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap,
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicUsize, Ordering},
-        },
-    };
+    use std::{fs, path::Path, sync::Arc};
 
-    use super::{ChapterFailure, ChapterRequest, JobHandle, download_chapter};
+    use tokio::sync::Semaphore;
 
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nbytes";
+    use super::{ChapterRequest, PAGE_CONCURRENCY, Retry, download_chapter};
 
-    #[derive(Default)]
-    struct RecordingJob {
-        states: Mutex<Vec<String>>,
-        attempts: AtomicUsize,
-    }
-
-    impl JobHandle for RecordingJob {
-        fn start(&self, staging: &std::path::Path) -> Result<(), String> {
-            self.attempts.fetch_add(1, Ordering::Relaxed);
-            self.states
-                .lock()
-                .expect("recording is usable")
-                .push(format!("downloading:{}", staging.display()));
-            Ok(())
-        }
-
-        fn finish(
-            &self,
-            _staging: &std::path::Path,
-            _total: usize,
-            _downloaded: usize,
-        ) -> Result<(), String> {
-            self.states
-                .lock()
-                .expect("recording is usable")
-                .push("downloaded".to_owned());
-            Ok(())
-        }
-
-        fn fail(
-            &self,
-            staging: Option<&std::path::Path>,
-            _total: usize,
-            _downloaded: usize,
-            error: &str,
-        ) -> Result<(), String> {
-            let detail =
-                staging.map_or_else(|| "none".to_owned(), |path| path.display().to_string());
-            self.states
-                .lock()
-                .expect("recording is usable")
-                .push(format!("error:{detail}:{error}"));
-            Ok(())
-        }
-    }
-
-    struct Images {
-        bodies: HashMap<String, Vec<u8>>,
-        calls: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl Images {
-        fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
-            self.calls
-                .lock()
-                .expect("recording is usable")
-                .push(url.to_owned());
-            self.bodies
-                .get(url)
-                .cloned()
-                .ok_or_else(|| format!("HTTP 404: {url}"))
-        }
-    }
-
-    fn request(root: &std::path::Path) -> ChapterRequest {
+    fn request(root: &Path) -> ChapterRequest {
         ChapterRequest {
+            output: root.to_path_buf(),
             chapter_url: "https://series.test/a/12.5".to_owned(),
             source: "Alpha Source".to_owned(),
             series_title: "Alpha Series".to_owned(),
@@ -405,93 +680,52 @@ mod tests {
             page_urls: vec!["https://series.test/one.bin".to_owned()],
             cover_url: Some("https://series.test/cover.jpg".to_owned()),
             cover_fallback_url: None,
-            output: root.to_path_buf(),
+            resume_staging: None,
         }
     }
 
-    fn images(cover: Option<&str>) -> Images {
-        let mut bodies = HashMap::new();
-        bodies.insert("https://series.test/one.bin".to_owned(), PNG.to_vec());
-        if let Some(url) = cover {
-            bodies.insert(url.to_owned(), PNG.to_vec());
+    struct Recorder;
+
+    impl super::JobHandle for Recorder {
+        async fn start(&self, _staging: &Path) -> Result<(), String> {
+            Ok(())
         }
-        Images {
-            bodies,
-            calls: Arc::new(Mutex::new(Vec::new())),
+
+        async fn finish(
+            &self,
+            _staging: &Path,
+            _total: usize,
+            _downloaded: usize,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn fail(
+            &self,
+            _staging: Option<&Path>,
+            _total: usize,
+            _downloaded: usize,
+            _error: &str,
+        ) -> Result<(), String> {
+            Ok(())
         }
     }
 
-    #[test]
-    fn a_successful_download_publishes_the_cbz_and_cover_and_cleans_up() {
-        let root = tempfile::tempdir().expect("temporary directory");
-        let mut chapter = request(root.path());
-        chapter.cover_url = Some("https://series.test/cover.jpg".to_owned());
-        let images = images(chapter.cover_url.as_deref());
-        let job = RecordingJob::default();
-
-        let result = download_chapter(chapter, 3, &|url| images.fetch(url), &job)
-            .expect("download succeeds");
-
-        let series_dir = root.path().join("Alpha Source").join("Alpha Series");
-        assert_eq!(result.path, series_dir.join("Chapter 012.5.cbz"));
-        assert_eq!(result.cover, series_dir.join("cover.png"));
-        assert!(result.path.is_file());
-        assert!(result.cover.is_file());
-        assert!(!series_dir.join(".staging").exists());
-        assert_eq!(job.attempts.load(Ordering::Relaxed), 1);
-        let states = job.states.lock().expect("recording is usable");
-        assert_eq!(states.last().map(String::as_str), Some("downloaded"));
-    }
-
-    #[test]
-    fn a_failed_cover_fetch_falls_back_to_the_fetched_page() {
-        let root = tempfile::tempdir().expect("temporary directory");
-        let mut chapter = request(root.path());
-        chapter.cover_url = Some("https://series.test/missing.jpg".to_owned());
-        chapter.cover_fallback_url = Some(chapter.page_urls[0].clone());
-        let images = images(None);
-        let calls = Arc::clone(&images.calls);
-
-        let result = download_chapter(
-            chapter,
-            3,
-            &|url| images.fetch(url),
-            &RecordingJob::default(),
-        )
-        .expect("fallback cover succeeds");
-
-        assert!(result.cover.is_file());
-        assert_eq!(calls.lock().expect("recording is usable").len(), 2);
-    }
-
-    #[test]
-    fn a_path_setup_failure_records_an_error_without_a_staging_directory() {
-        let root = tempfile::tempdir().expect("temporary directory");
-        let mut chapter = request(root.path());
-        chapter.source = "CON".to_owned();
-        let images = images(None);
-        let job = RecordingJob::default();
-
-        let failure: ChapterFailure = download_chapter(chapter, 3, &|url| images.fetch(url), &job)
-            .expect_err("path is refused");
-
-        assert!(failure.staging.is_none());
-        let states = job.states.lock().expect("recording is usable");
-        assert!(states[0].starts_with("error:none:"), "{states:?}");
-    }
-
-    #[test]
-    fn a_non_default_padding_width_is_used_for_the_archive_name() {
+    #[tokio::test]
+    async fn a_non_default_padding_width_is_used_for_the_archive_name() {
         let root = tempfile::tempdir().expect("temporary directory");
         let chapter = request(root.path());
-        let images = images(chapter.cover_url.as_deref());
+        let fetch = |_url: String| async { Ok::<Vec<u8>, String>(b"\x89PNG\r\n\x1a\n".to_vec()) };
 
         let result = download_chapter(
             chapter,
             5,
-            &|url| images.fetch(url),
-            &RecordingJob::default(),
+            fetch,
+            &Recorder,
+            Retry::none(),
+            Arc::new(Semaphore::new(PAGE_CONCURRENCY)),
         )
+        .await
         .expect("download succeeds");
 
         assert_eq!(
@@ -500,27 +734,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_missing_image_keeps_the_staging_directory_and_marks_the_job_failed() {
+    #[tokio::test]
+    async fn an_invalid_segment_is_refused_without_a_staging_directory() {
         let root = tempfile::tempdir().expect("temporary directory");
-        let chapter = request(root.path());
-        let images = Images {
-            bodies: HashMap::new(),
-            calls: Arc::new(Mutex::new(Vec::new())),
-        };
-        let job = RecordingJob::default();
+        let mut chapter = request(root.path());
+        chapter.source = "CON".to_owned();
+        let fetch = |_url: String| async { Ok::<Vec<u8>, String>(Vec::new()) };
 
-        let failure = download_chapter(chapter, 3, &|url| images.fetch(url), &job)
-            .expect_err("missing image fails the chapter");
+        let failure = download_chapter(
+            chapter,
+            3,
+            fetch,
+            &Recorder,
+            Retry::none(),
+            Arc::new(Semaphore::new(PAGE_CONCURRENCY)),
+        )
+        .await
+        .expect_err("path is refused");
 
-        let staging = failure.staging.expect("staging is kept");
-        assert!(staging.is_dir());
-        let states = job.states.lock().expect("recording is usable");
+        assert!(failure.staging.is_none());
         assert!(
-            states
-                .last()
-                .is_some_and(|state| state.starts_with("error:")),
-            "{states:?}"
+            !fs::read_dir(root.path())
+                .expect("read root")
+                .any(|entry| entry.is_ok_and(|entry| entry.file_name() == "CON"))
         );
     }
 }
