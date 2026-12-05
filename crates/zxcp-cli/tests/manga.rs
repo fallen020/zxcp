@@ -132,6 +132,11 @@ fn info(package: &str, data_dir: &Path) -> Cli {
         json: true,
         yes: false,
         data_dir: Some(data_dir.to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
         command: Command::Ext {
             action: ExtCommand::Info {
                 package: package.to_owned(),
@@ -145,6 +150,11 @@ fn manga(url: &str, source: Option<&str>, data_dir: &Path) -> Cli {
         json: true,
         yes: false,
         data_dir: Some(data_dir.to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
         command: Command::Manga {
             url: url.to_owned(),
             source: source.map(str::to_owned),

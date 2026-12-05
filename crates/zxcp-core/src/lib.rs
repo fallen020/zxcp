@@ -29,6 +29,12 @@ pub fn library_version_supported(version: &str) -> bool {
     major == 1 && SUPPORTED_EXTENSION_LIB_VERSIONS.contains(&minor)
 }
 
+/// Exit code returned when a command completes successfully.
+pub const EXIT_SUCCESS: i32 = 0;
+
+/// Exit code returned when a command fails without a more specific code.
+pub const EXIT_ERROR: i32 = 1;
+
 /// Exit code returned when at least one Chapter succeeded and at least one failed.
 pub const EXIT_PARTIAL_DOWNLOAD: i32 = 3;
 
@@ -58,6 +64,12 @@ mod tests {
     #[test]
     fn protocol_version_is_nonzero() {
         assert_ne!(PROTOCOL_VERSION, 0);
+    }
+
+    #[test]
+    fn success_and_error_exit_codes_are_zero_and_one() {
+        assert_eq!(EXIT_SUCCESS, 0);
+        assert_eq!(EXIT_ERROR, 1);
     }
 
     #[test]

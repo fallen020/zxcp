@@ -305,6 +305,11 @@ fn download_with_width(
         json: true,
         yes: false,
         data_dir: Some(data_dir.to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
         command: Command::Download {
             url: Some(url.to_owned()),
             source: source.map(str::to_owned),

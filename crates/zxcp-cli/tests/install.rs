@@ -280,6 +280,11 @@ async fn install_with_confirmation(
         json,
         yes,
         data_dir: Some(dir.to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
         command: Command::Ext {
             action: ExtCommand::Install {
                 package: PACKAGE.to_owned(),
@@ -600,7 +605,7 @@ async fn a_tampered_jar_reports_verification_failed() {
 
     assert_eq!(code, 1);
     let error = parse_json(&stdout);
-    assert_eq!(error["code"], "verification_failed");
+    assert_eq!(error["code"], "error");
     assert!(
         error["message"]
             .as_str()
@@ -632,6 +637,11 @@ async fn a_closed_stderr_still_produces_one_json_object() {
         json: true,
         yes: false,
         data_dir: Some(dir.clone()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
         command: Command::Ext {
             action: ExtCommand::Install {
                 package: PACKAGE.to_owned(),

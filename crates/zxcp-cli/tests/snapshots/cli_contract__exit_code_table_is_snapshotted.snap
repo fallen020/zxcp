@@ -1,0 +1,30 @@
+---
+source: crates/zxcp-cli/tests/cli_contract.rs
+expression: EXIT_CODE_TABLE
+---
+[
+    (
+        0,
+        "success",
+    ),
+    (
+        1,
+        "general error",
+    ),
+    (
+        2,
+        "usage error",
+    ),
+    (
+        3,
+        "partial download",
+    ),
+    (
+        4,
+        "confirmation required",
+    ),
+    (
+        5,
+        "bridge unavailable or incompatible",
+    ),
+]

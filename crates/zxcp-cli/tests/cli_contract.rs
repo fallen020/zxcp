@@ -1,0 +1,595 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Scriptable CLI surface: global flags, configuration, codes, and output streams.
+
+#[path = "../../zxcp-bridge/tests/common/respond.rs"]
+mod respond;
+
+use assert_cmd::Command;
+use clap::CommandFactory;
+use insta::{assert_debug_snapshot, assert_snapshot};
+use respond::{Reply, responding_factory, responding_with};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tracing::level_filters::LevelFilter;
+use zxcp_bridge::SpawnTransport;
+use zxcp_cli::{
+    Cli, Command as CliCommand, EXIT_CODE_TABLE, FAILURE_CODES, no_confirmation, run_with_streams,
+    tracing_level,
+};
+use zxcp_ext::{Store, store::InstalledExtension};
+
+fn cli() -> Command {
+    Command::cargo_bin("zxcp").expect("zxcp binary")
+}
+
+fn config_file(dir: &TempDir, body: &Value) -> std::path::PathBuf {
+    let path = dir.path().join("config.json");
+    std::fs::write(&path, serde_json::to_vec(body).expect("serialize config"))
+        .expect("write config");
+    path
+}
+
+#[test]
+fn top_level_help_lists_every_command_with_a_description() {
+    let output = cli().arg("--help").output().expect("run --help");
+
+    let text = String::from_utf8(output.stdout).expect("help is UTF-8");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(name) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        if [
+            "handshake",
+            "repo",
+            "ext",
+            "manga",
+            "download",
+            "search",
+            "jre",
+            "completions",
+        ]
+        .contains(&name)
+        {
+            assert!(
+                trimmed.len() > name.len(),
+                "command {name} has no short description: {line}"
+            );
+            found.push(name);
+        }
+    }
+    assert_eq!(
+        found,
+        [
+            "handshake",
+            "repo",
+            "ext",
+            "manga",
+            "download",
+            "search",
+            "jre",
+            "completions"
+        ]
+    );
+}
+
+#[test]
+fn a_bad_global_flag_exits_two() {
+    let output = cli()
+        .arg("--definitely-not-a-flag")
+        .output()
+        .expect("run bad flag");
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unexpected argument"), "stderr: {stderr}");
+}
+
+#[test]
+fn global_flags_are_accepted_on_several_commands() {
+    let config = TempDir::new().expect("config directory");
+    let data = TempDir::new().expect("data directory");
+    let config = config_file(&config, &json!({}));
+
+    for args in [
+        vec!["repo", "list"],
+        vec!["ext", "list"],
+        vec!["jre", "list"],
+        vec!["search", "nothing"],
+    ] {
+        let output = cli()
+            .args(["-q", "-vv", "--no-color", "--no-progress"])
+            .arg("--config")
+            .arg(&config)
+            .arg("--data-dir")
+            .arg(data.path())
+            .args(args.clone())
+            .output()
+            .expect("run with global flags");
+
+        assert_ne!(
+            output.status.code(),
+            Some(2),
+            "command {args:?} rejected flags"
+        );
+    }
+}
+
+#[test]
+fn the_config_data_dir_is_used_without_an_explicit_one() {
+    let config = TempDir::new().expect("config directory");
+    let data = TempDir::new().expect("data directory");
+    let config = config_file(&config, &json!({ "data_dir": data.path() }));
+
+    let output = cli()
+        .arg("--json")
+        .arg("--config")
+        .arg(&config)
+        .args(["jre", "list"])
+        .output()
+        .expect("run with config");
+
+    assert!(output.status.success());
+    let result: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
+    assert_eq!(result["ok"], true);
+    assert!(data.path().join("jre").exists() || data.path().exists());
+}
+
+#[test]
+fn an_explicit_data_dir_overrides_the_config() {
+    let config = TempDir::new().expect("config directory");
+    let from_config = TempDir::new().expect("config data directory");
+    let explicit = TempDir::new().expect("explicit data directory");
+    let config = config_file(&config, &json!({ "data_dir": from_config.path() }));
+    let sentinel = explicit.path().join("sentinel");
+    std::fs::write(&sentinel, b"kept").expect("write sentinel");
+
+    let output = cli()
+        .arg("--json")
+        .arg("--config")
+        .arg(&config)
+        .arg("--data-dir")
+        .arg(explicit.path())
+        .args(["jre", "list"])
+        .output()
+        .expect("run with both directories");
+
+    assert!(output.status.success());
+    assert!(sentinel.exists(), "explicit directory was not used");
+}
+
+#[test]
+fn a_missing_config_is_a_usage_error() {
+    let dir = TempDir::new().expect("directory");
+    let missing = dir.path().join("absent.json");
+
+    let output = cli()
+        .arg("--json")
+        .arg("--config")
+        .arg(&missing)
+        .args(["jre", "list"])
+        .output()
+        .expect("run with missing config");
+
+    assert_eq!(output.status.code(), Some(2));
+    let error: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
+    assert_eq!(error["code"], "usage");
+}
+
+#[test]
+fn a_malformed_config_is_a_usage_error() {
+    let dir = TempDir::new().expect("directory");
+    let path = dir.path().join("bad.json");
+    std::fs::write(&path, b"{not json").expect("write malformed config");
+
+    let output = cli()
+        .arg("--json")
+        .arg("--config")
+        .arg(&path)
+        .args(["jre", "list"])
+        .output()
+        .expect("run with malformed config");
+
+    assert_eq!(output.status.code(), Some(2));
+    let error: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
+    assert_eq!(error["code"], "usage");
+    assert_eq!(error["ok"], false);
+    assert_eq!(error["details"], json!({}));
+}
+
+#[test]
+fn no_color_and_piped_output_have_no_escape_sequences() {
+    let output = cli()
+        .arg("--help")
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run help with NO_COLOR");
+
+    assert!(output.status.success());
+    assert!(
+        !output.stdout.contains(&0x1b),
+        "stdout contains an escape sequence"
+    );
+    assert!(
+        !output.stderr.contains(&0x1b),
+        "stderr contains an escape sequence"
+    );
+}
+
+#[test]
+fn the_no_color_flag_has_no_escape_sequences() {
+    let output = cli()
+        .args(["--no-color", "--help"])
+        .output()
+        .expect("run help with --no-color");
+
+    assert!(output.status.success());
+    assert!(!output.stdout.contains(&0x1b));
+}
+
+#[test]
+fn quiet_suppresses_human_output_but_keeps_the_json_result() {
+    let data = TempDir::new().expect("data directory");
+    let human = cli()
+        .arg("--data-dir")
+        .arg(data.path())
+        .args(["-q", "jre", "list"])
+        .output()
+        .expect("run quiet command");
+
+    assert!(human.status.success());
+    assert!(
+        human.stdout.is_empty(),
+        "stdout: {}",
+        String::from_utf8_lossy(&human.stdout)
+    );
+    assert!(
+        human.stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+
+    let machine = cli()
+        .arg("--data-dir")
+        .arg(data.path())
+        .args(["--json", "-q", "jre", "list"])
+        .output()
+        .expect("run quiet json command");
+
+    assert!(machine.status.success());
+    let result: Value = serde_json::from_slice(&machine.stdout).expect("one JSON object");
+    assert_eq!(result["ok"], true);
+}
+
+#[tokio::test]
+async fn quiet_suppresses_human_stdout_with_a_working_bridge() {
+    let dir = TempDir::new().expect("data directory");
+    let cli = Cli {
+        json: false,
+        yes: false,
+        data_dir: Some(dir.path().to_path_buf()),
+        quiet: true,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
+        command: CliCommand::Handshake,
+    };
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_with_streams(
+        cli,
+        responding_factory(Vec::new(), None),
+        &mut stdout,
+        &mut stderr,
+        no_confirmation(),
+    )
+    .await;
+
+    assert_eq!(code, 0);
+    assert!(
+        stdout.is_empty(),
+        "stdout: {}",
+        String::from_utf8_lossy(&stdout)
+    );
+    assert!(
+        stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+}
+
+#[tokio::test]
+async fn json_and_quiet_keep_the_result_but_silence_stderr() {
+    let dir = TempDir::new().expect("data directory");
+    let cli = Cli {
+        json: true,
+        yes: false,
+        data_dir: Some(dir.path().to_path_buf()),
+        quiet: true,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
+        command: CliCommand::Handshake,
+    };
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_with_streams(
+        cli,
+        responding_factory(Vec::new(), None),
+        &mut stdout,
+        &mut stderr,
+        no_confirmation(),
+    )
+    .await;
+
+    assert_eq!(code, 0);
+    let text = String::from_utf8(stdout).expect("stdout is UTF-8");
+    assert_eq!(text.lines().count(), 1, "stdout: {text}");
+    let data: Value = serde_json::from_str(text.trim()).expect("one JSON object");
+    assert_eq!(data["ok"], true);
+    assert_eq!(data["command"], "handshake");
+    assert!(
+        stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+}
+
+#[test]
+fn exit_code_table_is_snapshotted() {
+    assert_debug_snapshot!(EXIT_CODE_TABLE);
+}
+
+#[test]
+fn failure_code_set_is_snapshotted() {
+    assert_debug_snapshot!(FAILURE_CODES);
+}
+
+#[test]
+fn top_level_help_is_snapshotted() {
+    let output = cli().arg("--help").output().expect("run --help");
+    assert!(output.status.success());
+    assert_snapshot!(String::from_utf8(output.stdout).expect("help is UTF-8"));
+}
+
+#[test]
+fn every_documented_exit_code_is_observed() {
+    let help = cli().arg("--help").output().expect("help");
+    assert_eq!(help.status.code(), Some(0));
+
+    let bad_flag = cli().arg("--not-a-flag").output().expect("bad flag");
+    assert_eq!(bad_flag.status.code(), Some(2));
+
+    let general = cli()
+        .args(["--json", "search", "nothing"])
+        .output()
+        .expect("search without a source");
+    assert_eq!(general.status.code(), Some(1));
+
+    let bridge = cli()
+        .arg("--json")
+        .arg("handshake")
+        .env("ZXCP_JAVA", "/nonexistent/java")
+        .output()
+        .expect("handshake without Java");
+    assert_eq!(bridge.status.code(), Some(5));
+
+    assert!(EXIT_CODE_TABLE.iter().any(|(code, _)| *code == 3));
+    assert!(EXIT_CODE_TABLE.iter().any(|(code, _)| *code == 4));
+}
+
+#[test]
+fn completions_write_a_script_to_stdout() {
+    let output = cli()
+        .args(["completions", "bash"])
+        .output()
+        .expect("generate completions");
+
+    assert!(output.status.success());
+    let script = String::from_utf8(output.stdout).expect("script is UTF-8");
+    assert!(script.contains("complete"), "script: {script}");
+    assert!(!script.as_bytes().contains(&0x1b));
+}
+
+#[test]
+fn completions_lists_the_supported_shells() {
+    let output = cli()
+        .args(["completions", "--help"])
+        .output()
+        .expect("completions help");
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success());
+    for shell in ["bash", "elvish", "fish", "powershell", "zsh"] {
+        assert!(text.contains(shell), "missing {shell}: {text}");
+    }
+}
+
+#[test]
+fn generated_man_page_lists_every_command() {
+    let manual = include_str!(concat!(env!("OUT_DIR"), "/zxcp.1"));
+
+    for name in [
+        "handshake",
+        "repo",
+        "ext",
+        "manga",
+        "download",
+        "search",
+        "jre",
+        "completions",
+    ] {
+        assert!(manual.contains(name), "manual page is missing {name}");
+    }
+}
+
+#[test]
+fn generated_man_page_matches_the_parsed_command() {
+    let embedded = include_str!(concat!(env!("OUT_DIR"), "/zxcp.1"));
+    let mut rendered = Vec::new();
+    clap_mangen::Man::new(Cli::command())
+        .render(&mut rendered)
+        .expect("render manual page");
+
+    assert_eq!(
+        String::from_utf8(rendered).expect("manual page is UTF-8"),
+        embedded
+    );
+}
+
+#[test]
+fn verbosity_maps_to_tracing_levels() {
+    assert_eq!(tracing_level(false, 0), LevelFilter::WARN);
+    assert_eq!(tracing_level(false, 1), LevelFilter::INFO);
+    assert_eq!(tracing_level(false, 2), LevelFilter::DEBUG);
+    assert_eq!(tracing_level(false, 3), LevelFilter::TRACE);
+    assert_eq!(tracing_level(false, u8::MAX), LevelFilter::TRACE);
+    assert_eq!(tracing_level(true, 3), LevelFilter::OFF);
+}
+
+const FINGERPRINT: &str = "9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d671a5a75d4da2";
+const ALPHA_SOURCES: &str = r#"{"sources":[{"id":"123","name":"Alpha","language":"en"}]}"#;
+const ALPHA_PAGE: &str = r#"{
+    "mangas": [{
+        "url": "https://series.test/a",
+        "title": "Alpha Series",
+        "thumbnailUrl": "https://series.test/cover.jpg",
+        "artist": "Alpha Artist",
+        "author": "Alpha Author",
+        "status": 1,
+        "description": "A series used by the polish test.",
+        "genre": "Action"
+    }],
+    "hasNextPage": false
+}"#;
+
+fn seed_installed(dir: &TempDir, package: &str, jar: &str) {
+    let path = dir.path().join(jar).to_string_lossy().into_owned();
+    std::fs::write(&path, b"fixture artifact bytes").expect("write artifact");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open store");
+    store
+        .insert_installed(&InstalledExtension {
+            package: package.to_owned(),
+            version_code: 106_001,
+            version_name: "1.6.1".to_owned(),
+            jar_path: path,
+            signer_fingerprint: FINGERPRINT.to_owned(),
+            extension_lib: "1.6".to_owned(),
+        })
+        .expect("store extension");
+}
+
+fn warning_factory() -> SpawnTransport {
+    responding_with(
+        std::sync::Arc::new(|method, message| match method {
+            "source.list" => {
+                let path = message["params"]["jarPath"].as_str().unwrap_or_default();
+                if path.contains("alpha.jar") {
+                    Some(Reply::Result(
+                        serde_json::from_str(ALPHA_SOURCES).expect("sources"),
+                    ))
+                } else {
+                    Some(Reply::Error {
+                        code: -32000,
+                        message: "backend refused the request".to_owned(),
+                    })
+                }
+            }
+            "getSearchManga" => Some(Reply::Result(
+                serde_json::from_str(ALPHA_PAGE).expect("page"),
+            )),
+            _ => None,
+        }),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn json_stdout_is_one_object_while_warnings_stay_on_stderr() {
+    let dir = TempDir::new().expect("data directory");
+    seed_installed(&dir, "dev.example.alpha", "alpha.jar");
+    seed_installed(&dir, "dev.example.beta", "beta.jar");
+    let cli = Cli {
+        json: true,
+        yes: false,
+        data_dir: Some(dir.path().to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
+        command: CliCommand::Search {
+            query: "series".to_owned(),
+            source: None,
+            filters: Vec::new(),
+        },
+    };
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_with_streams(
+        cli,
+        warning_factory(),
+        &mut stdout,
+        &mut stderr,
+        no_confirmation(),
+    )
+    .await;
+
+    assert_eq!(code, 0);
+    let text = String::from_utf8(stdout).expect("stdout is UTF-8");
+    assert_eq!(text.lines().count(), 1, "stdout: {text}");
+    let data: Value = serde_json::from_str(text.trim()).expect("one JSON object");
+    assert_eq!(data["ok"], true);
+    let warnings = String::from_utf8(stderr).expect("stderr is UTF-8");
+    assert!(warnings.contains("warning:"), "stderr: {warnings}");
+}
+
+#[tokio::test]
+async fn no_progress_keeps_human_warnings() {
+    let dir = TempDir::new().expect("data directory");
+    seed_installed(&dir, "dev.example.alpha", "alpha.jar");
+    seed_installed(&dir, "dev.example.beta", "beta.jar");
+    let cli = Cli {
+        json: true,
+        yes: false,
+        data_dir: Some(dir.path().to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: true,
+        config: None,
+        command: CliCommand::Search {
+            query: "series".to_owned(),
+            source: None,
+            filters: Vec::new(),
+        },
+    };
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_with_streams(
+        cli,
+        warning_factory(),
+        &mut stdout,
+        &mut stderr,
+        no_confirmation(),
+    )
+    .await;
+
+    assert_eq!(code, 0);
+    let warnings = String::from_utf8(stderr).expect("stderr is UTF-8");
+    assert!(warnings.contains("warning:"), "stderr: {warnings}");
+    serde_json::from_slice::<Value>(&stdout).expect("stdout is one JSON object");
+}

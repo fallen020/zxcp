@@ -234,6 +234,11 @@ fn queue_run(data_dir: &Path, output: &Path) -> Cli {
         json: true,
         yes: false,
         data_dir: Some(data_dir.to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
         command: Command::Download {
             url: None,
             source: None,
@@ -1105,6 +1110,11 @@ fn url_run(data_dir: &Path, output: &Path, url: &str, source: &str) -> Cli {
         json: true,
         yes: false,
         data_dir: Some(data_dir.to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
         command: Command::Download {
             url: Some(url.to_owned()),
             source: Some(source.to_owned()),

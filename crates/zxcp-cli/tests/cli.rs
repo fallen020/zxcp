@@ -65,6 +65,11 @@ async fn missing_bridge_jar_exits_five() {
         json: false,
         yes: false,
         data_dir: None,
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
         command: Command::Handshake,
     };
 
@@ -130,6 +135,11 @@ async fn handshake_mismatch_exits_five() {
         json: false,
         yes: false,
         data_dir: None,
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
         command: Command::Handshake,
     };
 
@@ -145,6 +155,11 @@ async fn unrecoverable_bridge_failure_exits_five() {
         json: false,
         yes: false,
         data_dir: None,
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
         command: Command::Handshake,
     };
 
@@ -232,6 +247,25 @@ fn json_jre_list_emits_one_data_object_without_a_runtime() {
     assert_eq!(data["ok"], true);
     assert_eq!(data["command"], "jre list");
     assert!(data["installed"].is_null());
+}
+
+#[test]
+fn json_jre_list_sends_the_human_message_to_stderr() {
+    let data_dir = TempDir::new().expect("data directory");
+    let output = cli()
+        .arg("--json")
+        .arg("--data-dir")
+        .arg(data_dir.path())
+        .args(["jre", "list"])
+        .output()
+        .expect("run jre list");
+
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no managed runtime installed"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]
@@ -360,6 +394,7 @@ fn install_failure_exits_nonzero_without_a_manifest() {
         data_dir.path(),
         &RejectingFetcher,
         false,
+        false,
     );
 
     assert_ne!(code, 0);
@@ -398,7 +433,13 @@ fn checksum_mismatch_exits_nonzero() {
     .expect("serialize response");
     let fetcher = BadChecksumFetcher { link, response };
 
-    let code = run_jre_with(&JreCommand::Install, data_dir.path(), &fetcher, false);
+    let code = run_jre_with(
+        &JreCommand::Install,
+        data_dir.path(),
+        &fetcher,
+        false,
+        false,
+    );
 
     assert_ne!(code, 0);
     assert!(!data_dir.path().join("jre/manifest.json").exists());

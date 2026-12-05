@@ -4,6 +4,10 @@
 //!
 //! `main.rs` owns the terminal and process exit code. This module holds the command dispatch so
 //! integration tests can exercise it with an injected fake bridge or a fake asset fetcher.
+//!
+//! The exit codes in [`EXIT_CODE_TABLE`] and the failure strings in [`FAILURE_CODES`] are
+//! append-only. A published value is never renamed, reused, or removed, because scripts match on
+//! it. New values are added at the end.
 
 #![deny(missing_docs)]
 
@@ -18,17 +22,20 @@ use std::{
 
 use std::fmt::Write as _;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::aot::{Shell, generate};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{sync::Semaphore, sync::mpsc, task::JoinSet};
+use tracing::level_filters::LevelFilter;
 use zxcp_bridge::{
     AssetFetcher, BridgeClient, BridgeError, BridgeSession, Chapter, CommandProbe, Handshake,
     HttpFetcher, JavaSources, Notification, Page, SearchFilter, SeriesUpdate, SourceInfo,
     SpawnTransport, install_jre, list_jre, remove_jre, resolve_java, spawn_bridge,
 };
 use zxcp_core::{
-    EXIT_BRIDGE_UNAVAILABLE, EXIT_PARTIAL_DOWNLOAD, EXIT_TRUST_CONFIRMATION_REQUIRED,
-    library_version_supported,
+    EXIT_BRIDGE_UNAVAILABLE, EXIT_ERROR, EXIT_PARTIAL_DOWNLOAD, EXIT_SUCCESS,
+    EXIT_TRUST_CONFIRMATION_REQUIRED, library_version_supported,
 };
 use zxcp_download::{
     ChapterFailure, ChapterRequest, ChapterResult, JobHandle, PAGE_CONCURRENCY, Retry,
@@ -39,6 +46,28 @@ use zxcp_ext::{
     install, load_repository, resolve_index_url,
     store::{DownloadJob, InstalledExtension},
 };
+
+/// Exit codes published for scripting, in numeric order. Append-only.
+pub const EXIT_CODE_TABLE: &[(i32, &str)] = &[
+    (EXIT_SUCCESS, "success"),
+    (EXIT_ERROR, "general error"),
+    (EXIT_USAGE, "usage error"),
+    (EXIT_PARTIAL_DOWNLOAD, "partial download"),
+    (EXIT_TRUST_CONFIRMATION_REQUIRED, "confirmation required"),
+    (
+        EXIT_BRIDGE_UNAVAILABLE,
+        "bridge unavailable or incompatible",
+    ),
+];
+
+/// JSON failure code strings published for scripting. Append-only.
+pub const FAILURE_CODES: &[&str] = &[
+    "error",
+    "usage",
+    "partial_download",
+    "trust_confirmation_required",
+    "bridge_unavailable",
+];
 
 const DATABASE_FILE: &str = "zxcp.sqlite3";
 const EXIT_USAGE: i32 = 2;
@@ -74,7 +103,7 @@ pub fn no_confirmation() -> Confirmation {
 #[derive(Debug, Parser)]
 #[command(name = "zxcp", version, about = "CLI downloader for comics")]
 pub struct Cli {
-    /// Print one machine-readable result on stdout.
+    /// Print results as JSON.
     #[arg(long, global = true)]
     pub json: bool,
 
@@ -82,9 +111,29 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "DIR")]
     pub data_dir: Option<PathBuf>,
 
-    /// Confirm identity changes without prompting.
+    /// Approve all prompts without asking.
     #[arg(long, global = true)]
     pub yes: bool,
+
+    /// Print only essential messages.
+    #[arg(short = 'q', long, global = true)]
+    pub quiet: bool,
+
+    /// Increase tracing verbosity; repeat up to three times.
+    #[arg(short = 'v', long, global = true, action = clap::ArgAction::Count)]
+    pub verbose: u8,
+
+    /// Disable colored output.
+    #[arg(long, global = true)]
+    pub no_color: bool,
+
+    /// Suppress progress notices.
+    #[arg(long, global = true)]
+    pub no_progress: bool,
+
+    /// Read settings from this JSON file.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub config: Option<PathBuf>,
 
     /// The command to run.
     #[command(subcommand)]
@@ -94,7 +143,7 @@ pub struct Cli {
 /// Commands available in this build.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Initialize the JVM bridge and print the negotiated protocol version.
+    /// Check that the source runtime is available.
     Handshake,
 
     /// Manage configured repositories.
@@ -156,6 +205,13 @@ pub enum Command {
         #[command(subcommand)]
         command: JreCommand,
     },
+
+    /// Generate a shell completion script.
+    Completions {
+        /// Shell to generate a completion script for.
+        #[arg(value_enum)]
+        shell: Shell,
+    },
 }
 
 /// Repository operations available in this build.
@@ -173,7 +229,7 @@ pub enum RepoCommand {
     /// Refetch the index of every configured repository.
     Update,
 
-    /// Remove a configured repository by name.
+    /// Remove a configured repository.
     Remove {
         /// Name of the repository to remove.
         name: String,
@@ -218,7 +274,7 @@ pub enum ExtCommand {
 /// Actions available under `jre`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum JreCommand {
-    /// Download and install a Java 21 runtime.
+    /// Download and install a managed Java runtime.
     Install,
     /// Show the installed managed runtime.
     List,
@@ -240,17 +296,144 @@ fn prepare_data_dir(directory: &Path) -> std::io::Result<PathBuf> {
     fs::canonicalize(directory)
 }
 
+#[derive(Deserialize)]
+struct ConfigFile {
+    data_dir: Option<PathBuf>,
+}
+
+/// Resolves the data directory from the explicit flag, the config file, then the default.
+///
+/// # Errors
+///
+/// Returns a usage message when the requested config file cannot be read or parsed.
+fn resolve_data_dir(explicit: Option<&Path>, config: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(directory) = explicit {
+        return Ok(directory.to_path_buf());
+    }
+    let Some(path) = config else {
+        return Ok(default_data_dir());
+    };
+    let contents = fs::read_to_string(path)
+        .map_err(|error| format!("cannot read config {}: {error}", path.display()))?;
+    let parsed: ConfigFile = serde_json::from_str(&contents)
+        .map_err(|error| format!("invalid config {}: {error}", path.display()))?;
+    Ok(parsed.data_dir.unwrap_or_else(default_data_dir))
+}
+
+/// Resolves the data directory on a blocking worker.
+async fn resolved_data_dir(cli: &Cli) -> Result<PathBuf, (i32, &'static str, String)> {
+    let explicit = cli.data_dir.clone();
+    let config = cli.config.clone();
+    match tokio::task::spawn_blocking(move || {
+        resolve_data_dir(explicit.as_deref(), config.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(directory)) => Ok(directory),
+        Ok(Err(message)) => Err((EXIT_USAGE, "usage", message)),
+        Err(error) => Err((1, "error", error.to_string())),
+    }
+}
+
+/// Maps the quiet and repeatable verbose flags to a tracing level.
+#[must_use]
+pub fn tracing_level(quiet: bool, verbose: u8) -> LevelFilter {
+    if quiet {
+        LevelFilter::OFF
+    } else {
+        match verbose {
+            0 => LevelFilter::WARN,
+            1 => LevelFilter::INFO,
+            2 => LevelFilter::DEBUG,
+            _ => LevelFilter::TRACE,
+        }
+    }
+}
+
+struct MutedWrite<'a> {
+    inner: &'a mut dyn Write,
+    muted: bool,
+}
+
+impl Write for MutedWrite<'_> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        if self.muted {
+            Ok(buffer.len())
+        } else {
+            self.inner.write(buffer)
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn generate_completions(shell: Shell, output: &mut dyn Write) -> i32 {
+    let mut command = Cli::command();
+    let name = command.get_name().to_owned();
+    generate(shell, &mut command, name, output);
+    0
+}
+
+async fn completions_to_process_stdout(shell: Shell) -> i32 {
+    match tokio::task::spawn_blocking(move || {
+        let mut stdout = std::io::stdout().lock();
+        generate_completions(shell, &mut stdout)
+    })
+    .await
+    {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("zxcp: cannot generate completions: {error}");
+            1
+        }
+    }
+}
+
+async fn completions_to_stream(shell: Shell, stdout: &mut dyn Write) -> i32 {
+    let bytes = match tokio::task::spawn_blocking(move || {
+        let mut buffer = Vec::new();
+        generate_completions(shell, &mut buffer);
+        buffer
+    })
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("zxcp: cannot generate completions: {error}");
+            return 1;
+        }
+    };
+    match stdout.write_all(&bytes) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("zxcp: cannot write completions: {error}");
+            1
+        }
+    }
+}
+
 /// Runs the selected command and returns its process exit code.
 ///
 /// Bridge failures are reported on stderr and mapped to exit code 5.
 pub async fn run(cli: Cli) -> i32 {
+    if let Command::Completions { shell } = &cli.command {
+        return completions_to_process_stdout(*shell).await;
+    }
     let json = cli.json;
-    let requested_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
+    let quiet = cli.quiet;
+    let requested_dir = match resolved_data_dir(&cli).await {
+        Ok(directory) => directory,
+        Err((code, error_code, message)) => {
+            return report(&message, json, quiet, code, error_code);
+        }
+    };
     let data_dir = match tokio::task::spawn_blocking(move || prepare_data_dir(&requested_dir)).await
     {
         Ok(Ok(directory)) => directory,
-        Ok(Err(error)) => return report(&error.to_string(), json, 1, "error"),
-        Err(error) => return report(&error.to_string(), json, 1, "error"),
+        Ok(Err(error)) => return report(&error.to_string(), json, quiet, 1, "error"),
+        Err(error) => return report(&error.to_string(), json, quiet, 1, "error"),
     };
     let mut cli = cli;
     cli.data_dir = Some(data_dir.clone());
@@ -261,6 +444,9 @@ pub async fn run(cli: Cli) -> i32 {
 ///
 /// Bridge failures are reported on stderr and mapped to exit code 5.
 pub async fn run_with(cli: Cli, factory: SpawnTransport) -> i32 {
+    if let Command::Completions { shell } = &cli.command {
+        return completions_to_process_stdout(*shell).await;
+    }
     if matches!(
         &cli.command,
         Command::Handshake
@@ -314,15 +500,42 @@ pub async fn run_with_streams(
 ) -> i32 {
     let json = cli.json;
     let yes = cli.yes;
-    let requested_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
+    let quiet = cli.quiet;
+    let no_progress = cli.no_progress;
+    if let Command::Completions { shell } = &cli.command {
+        return completions_to_stream(*shell, stdout).await;
+    }
+    let mut muted_stderr = MutedWrite {
+        inner: stderr,
+        muted: quiet,
+    };
+    let stderr = &mut muted_stderr;
+    let mut muted_stdout = MutedWrite {
+        inner: stdout,
+        muted: quiet && !json,
+    };
+    let stdout = &mut muted_stdout;
+    let requested_dir = match resolved_data_dir(&cli).await {
+        Ok(directory) => directory,
+        Err((code, error_code, message)) => {
+            return report_to(stdout, stderr, &message, json, code, error_code);
+        }
+    };
     let prepare_dir = requested_dir.clone();
     let data_dir = match tokio::task::spawn_blocking(move || prepare_data_dir(&prepare_dir)).await {
         Ok(Ok(directory)) => directory,
         Ok(Err(error)) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
         Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
     };
+    let confirmation = if quiet && !yes {
+        no_confirmation()
+    } else {
+        confirmation
+    };
     let confirmation = Arc::new(confirmation);
     match cli.command {
+        // Completions returned above, before any data directory work.
+        Command::Completions { .. } => 0,
         Command::Handshake => run_handshake_with(factory, json, stdout, stderr).await,
         Command::Repo { action } => match action {
             RepoCommand::Update => {
@@ -333,10 +546,11 @@ pub async fn run_with_streams(
             }
             other => {
                 let outcome =
-                    tokio::task::spawn_blocking(move || run_repo(other, json, &data_dir)).await;
+                    tokio::task::spawn_blocking(move || run_repo(other, json, quiet, &data_dir))
+                        .await;
                 match outcome {
                     Ok(code) => code,
-                    Err(error) => report(&error.to_string(), json, 1, "error"),
+                    Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
                 }
             }
         },
@@ -382,10 +596,11 @@ pub async fn run_with_streams(
             }
             other => {
                 let outcome =
-                    tokio::task::spawn_blocking(move || run_ext(&other, json, &data_dir)).await;
+                    tokio::task::spawn_blocking(move || run_ext(&other, json, quiet, &data_dir))
+                        .await;
                 match outcome {
                     Ok(code) => code,
-                    Err(error) => report(&error.to_string(), json, 1, "error"),
+                    Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
                 }
             }
         },
@@ -420,6 +635,7 @@ pub async fn run_with_streams(
                     data_dir: &data_dir,
                     factory,
                     json,
+                    no_progress,
                 },
                 stdout,
                 stderr,
@@ -447,12 +663,12 @@ pub async fn run_with_streams(
         }
         Command::Jre { command } => {
             let outcome = tokio::task::spawn_blocking(move || {
-                run_jre_with(&command, &data_dir, &HttpFetcher, json)
+                run_jre_with(&command, &data_dir, &HttpFetcher, json, quiet)
             })
             .await;
             match outcome {
                 Ok(code) => code,
-                Err(error) => report(&error.to_string(), json, 1, "error"),
+                Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
             }
         }
     }
@@ -512,6 +728,7 @@ pub fn run_jre_with(
     data_dir: &Path,
     fetcher: &dyn AssetFetcher,
     json: bool,
+    quiet: bool,
 ) -> i32 {
     let outcome: Result<(Value, String), String> = match command {
         JreCommand::Install => install_jre(data_dir, fetcher)
@@ -576,10 +793,14 @@ pub fn run_jre_with(
     };
     match outcome {
         Ok((data, human)) => {
-            let message = if json { data.to_string() } else { human };
-            emit_output(&message, json)
+            let (message, display_human) = if json {
+                (data.to_string(), Some(human.as_str()))
+            } else {
+                (human, None)
+            };
+            emit_output(&message, display_human, json, quiet)
         }
-        Err(message) => report(&message, json, 1, "error"),
+        Err(message) => report(&message, json, quiet, 1, "error"),
     }
 }
 
@@ -1344,15 +1565,22 @@ fn enqueue_job(
         .map_err(|error| error.to_string())
 }
 
-fn write_notification(notice: &Notification, stderr: &mut dyn Write) {
+fn write_notification(notice: &Notification, stderr: &mut dyn Write, no_progress: bool) {
+    if no_progress {
+        return;
+    }
     let line = json!({ "method": notice.method, "params": notice.params });
     let _ = writeln!(stderr, "{line}");
     let _ = stderr.flush();
 }
 
-fn drain_notifications(receiver: &mut mpsc::Receiver<Notification>, stderr: &mut dyn Write) {
+fn drain_notifications(
+    receiver: &mut mpsc::Receiver<Notification>,
+    stderr: &mut dyn Write,
+    no_progress: bool,
+) {
     while let Ok(notice) = receiver.try_recv() {
-        write_notification(&notice, stderr);
+        write_notification(&notice, stderr, no_progress);
     }
 }
 
@@ -1928,6 +2156,8 @@ struct DownloadOptions<'a> {
     factory: SpawnTransport,
     /// Whether stdout carries exactly one JSON object.
     json: bool,
+    /// Whether to suppress NDJSON progress notices.
+    no_progress: bool,
 }
 
 async fn run_download(
@@ -1944,6 +2174,7 @@ async fn run_download(
         data_dir,
         factory,
         json,
+        no_progress,
     } = options;
     if padding_width == 0 {
         return report_to(
@@ -1989,7 +2220,7 @@ async fn run_download(
         match connect_client(factory, declared.first().map(String::as_str), Some(sink)).await {
             Ok(client) => Arc::new(client),
             Err(error) => {
-                drain_notifications(&mut receiver, stderr);
+                drain_notifications(&mut receiver, stderr, no_progress);
                 return report_to(
                     stdout,
                     stderr,
@@ -2007,7 +2238,7 @@ async fn run_download(
         loop {
             tokio::select! {
                 notice = receiver.recv(), if !closed => match notice {
-                    Some(notice) => write_notification(&notice, stderr),
+                    Some(notice) => write_notification(&notice, stderr, no_progress),
                     None => closed = true,
                 },
                 result = &mut catalog_task => break result,
@@ -2017,7 +2248,7 @@ async fn run_download(
     let (catalog, warnings) = match catalog_result {
         Ok(catalog) => catalog,
         Err(error) => {
-            drain_notifications(&mut receiver, stderr);
+            drain_notifications(&mut receiver, stderr, no_progress);
             return report_to(
                 stdout,
                 stderr,
@@ -2050,7 +2281,7 @@ async fn run_download(
                 .iter()
                 .map(|candidate| format!("{} ({})", candidate.source.name, candidate.source.id))
                 .collect();
-            drain_notifications(&mut receiver, stderr);
+            drain_notifications(&mut receiver, stderr, no_progress);
             return report_to(
                 stdout,
                 stderr,
@@ -2072,7 +2303,7 @@ async fn run_download(
                 Some(_) => (EXIT_USAGE, "usage"),
                 None => (1, "error"),
             };
-            drain_notifications(&mut receiver, stderr);
+            drain_notifications(&mut receiver, stderr, no_progress);
             return report_to(stdout, stderr, &message, json, code, error_code);
         };
         let manga_url = series_url_candidate(url);
@@ -2086,11 +2317,11 @@ async fn run_download(
         match enqueued {
             Ok(Ok(_)) => {}
             Ok(Err(message)) => {
-                drain_notifications(&mut receiver, stderr);
+                drain_notifications(&mut receiver, stderr, no_progress);
                 return report_to(stdout, stderr, &message, json, 1, "error");
             }
             Err(error) => {
-                drain_notifications(&mut receiver, stderr);
+                drain_notifications(&mut receiver, stderr, no_progress);
                 return report_to(stdout, stderr, &error.to_string(), json, 1, "error");
             }
         }
@@ -2186,7 +2417,7 @@ async fn run_download(
     while !tasks.is_empty() {
         tokio::select! {
             notice = receiver.recv(), if !closed => match notice {
-                Some(notice) => write_notification(&notice, stderr),
+                Some(notice) => write_notification(&notice, stderr, no_progress),
                 None => closed = true,
             },
             result = tasks.join_next(), if !tasks.is_empty() => match result {
@@ -2197,7 +2428,7 @@ async fn run_download(
             },
         }
     }
-    drain_notifications(&mut receiver, stderr);
+    drain_notifications(&mut receiver, stderr, no_progress);
     if let Some(error) = fatal {
         return report_to(
             stdout,
@@ -2210,9 +2441,9 @@ async fn run_download(
     }
     emit_download_summary(outcomes, json, stdout, stderr)
 }
-fn run_repo(action: RepoCommand, json: bool, data_dir: &Path) -> i32 {
+fn run_repo(action: RepoCommand, json: bool, quiet: bool, data_dir: &Path) -> i32 {
     if let Err(error) = fs::create_dir_all(data_dir) {
-        return report(&error.to_string(), json, 1, "error");
+        return report(&error.to_string(), json, quiet, 1, "error");
     }
     let database = data_dir.join(DATABASE_FILE);
     match action {
@@ -2236,9 +2467,9 @@ fn run_repo(action: RepoCommand, json: bool, data_dir: &Path) -> i32 {
                         added.source_count
                     )
                 };
-                emit_output(&message, json)
+                emit_output(&message, None, json, quiet)
             }
-            Err(error) => report_index_error(&error, json),
+            Err(error) => report_index_error(&error, json, quiet),
         },
         RepoCommand::List => {
             match Store::open(&database).and_then(|store| store.list_repositories()) {
@@ -2261,14 +2492,15 @@ fn run_repo(action: RepoCommand, json: bool, data_dir: &Path) -> i32 {
                         }
                         lines.join("\n")
                     };
-                    emit_output(&message, json)
+                    emit_output(&message, None, json, quiet)
                 }
-                Err(error) => report(&error.to_string(), json, 1, "error"),
+                Err(error) => report(&error.to_string(), json, quiet, 1, "error"),
             }
         }
         _ => report(
             "repository operation is not available here",
             json,
+            quiet,
             1,
             "error",
         ),
@@ -2610,9 +2842,9 @@ async fn run_repo_remove(
     }
 }
 
-fn run_ext(action: &ExtCommand, json: bool, data_dir: &Path) -> i32 {
+fn run_ext(action: &ExtCommand, json: bool, quiet: bool, data_dir: &Path) -> i32 {
     if let Err(error) = fs::create_dir_all(data_dir) {
-        return report(&error.to_string(), json, 1, "error");
+        return report(&error.to_string(), json, quiet, 1, "error");
     }
     let database = data_dir.join(DATABASE_FILE);
     let outcome = Store::open(&database).and_then(|store| match action {
@@ -2634,9 +2866,9 @@ fn run_ext(action: &ExtCommand, json: bool, data_dir: &Path) -> i32 {
             };
             let data = browse_json(command, query, &rows);
             let human = browse_human(&rows);
-            emit_browse(&data, &human, json)
+            emit_browse(&data, &human, json, quiet)
         }
-        Err(error) => report(&error.to_string(), json, 1, "error"),
+        Err(error) => report(&error.to_string(), json, quiet, 1, "error"),
     }
 }
 
@@ -2683,7 +2915,7 @@ async fn run_install(
             discard_pending(pending).await;
             return match error {
                 BridgeError::Rejected { message, .. } => {
-                    report_to(stdout, stderr, &message, json, 1, "verification_failed")
+                    report_to(stdout, stderr, &message, json, 1, "error")
                 }
                 other => report_to(
                     stdout,
@@ -2986,6 +3218,21 @@ async fn run_ext_update(
     let all_succeeded = outcomes.iter().all(|outcome| outcome.ok);
     let rows: Vec<Value> = outcomes.iter().map(UpdateOutcome::json).collect();
     let human: Vec<String> = outcomes.iter().map(UpdateOutcome::human).collect();
+    if json && !all_succeeded {
+        for line in &human {
+            let _ = writeln!(stderr, "{line}");
+        }
+        let failed = outcomes.iter().filter(|outcome| !outcome.ok).count();
+        return report_with_details(
+            stdout,
+            stderr,
+            &format!("{failed} extension update(s) failed"),
+            json,
+            1,
+            "error",
+            &json!({ "results": rows }),
+        );
+    }
     let data = json!({
         "ok": all_succeeded,
         "command": "ext update",
@@ -3314,12 +3561,16 @@ fn browse_human(rows: &[BrowseExtension]) -> String {
     lines.join("\n")
 }
 
-fn emit_browse(data: &Value, human: &str, json: bool) -> i32 {
+fn emit_browse(data: &Value, human: &str, json: bool, quiet: bool) -> i32 {
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
     let written = if json {
-        let _ = writeln!(stderr, "{human}");
+        if !quiet {
+            let _ = writeln!(stderr, "{human}");
+        }
         writeln!(stdout, "{data}")
+    } else if quiet {
+        Ok(())
     } else {
         writeln!(stdout, "{human}")
     };
@@ -3369,9 +3620,12 @@ fn repository_json(repository: &zxcp_ext::Repository) -> Value {
     })
 }
 
-fn report(message: &str, json: bool, exit_code: i32, error_code: &str) -> i32 {
+fn report(message: &str, json: bool, quiet: bool, exit_code: i32, error_code: &str) -> i32 {
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
+    if quiet && !json {
+        return exit_code;
+    }
     report_to(
         &mut stdout,
         &mut stderr,
@@ -3410,6 +3664,10 @@ fn report_with_details(
     error_code: &str,
     details: &Value,
 ) -> i32 {
+    debug_assert!(
+        FAILURE_CODES.contains(&error_code),
+        "unpublished failure code: {error_code}"
+    );
     if json {
         let _ = writeln!(
             stdout,
@@ -3427,9 +3685,18 @@ fn report_with_details(
     exit_code
 }
 
-fn emit_output(message: &str, json: bool) -> i32 {
+fn emit_output(message: &str, human: Option<&str>, json: bool, quiet: bool) -> i32 {
+    if quiet && !json {
+        return 0;
+    }
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
+    if json
+        && !quiet
+        && let Some(text) = human
+    {
+        let _ = writeln!(stderr, "{text}");
+    }
     match writeln!(stdout, "{message}") {
         Ok(()) => 0,
         Err(error) => report_to(
@@ -3443,16 +3710,17 @@ fn emit_output(message: &str, json: bool) -> i32 {
     }
 }
 
-fn report_index_error(error: &zxcp_ext::Error, json: bool) -> i32 {
+fn report_index_error(error: &zxcp_ext::Error, json: bool, quiet: bool) -> i32 {
     if is_trust_error(error) {
         report(
             &error.to_string(),
             json,
+            quiet,
             EXIT_TRUST_CONFIRMATION_REQUIRED,
             "trust_confirmation_required",
         )
     } else {
-        report(&error.to_string(), json, 1, "error")
+        report(&error.to_string(), json, quiet, 1, "error")
     }
 }
 
@@ -3467,4 +3735,70 @@ fn jvm_factory(data_dir: PathBuf) -> SpawnTransport {
             spawn_bridge(&java).await
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Notification, write_notification};
+
+    #[test]
+    fn progress_notices_are_written_only_when_enabled() {
+        let notice = Notification {
+            method: "progress".to_owned(),
+            params: json!({ "percent": 10 }),
+        };
+
+        let mut shown = Vec::new();
+        write_notification(&notice, &mut shown, false);
+        assert!(
+            String::from_utf8_lossy(&shown).contains("progress"),
+            "notice was not written"
+        );
+
+        let mut hidden = Vec::new();
+        write_notification(&notice, &mut hidden, true);
+        assert!(hidden.is_empty(), "notice leaked with --no-progress");
+    }
+
+    #[test]
+    fn every_published_failure_code_renders_as_a_conforming_object() {
+        for code in super::FAILURE_CODES {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let exit = super::report_with_details(
+                &mut stdout,
+                &mut stderr,
+                "a failure",
+                true,
+                1,
+                code,
+                &json!({}),
+            );
+            let value: serde_json::Value =
+                serde_json::from_slice(&stdout).expect("stdout is one JSON object");
+            assert_eq!(exit, 1);
+            assert_eq!(value["ok"], false);
+            assert_eq!(value["code"], *code);
+            assert_eq!(value["message"], "a failure");
+            assert_eq!(value["details"], json!({}));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "unpublished failure code")]
+    fn an_unpublished_failure_code_is_rejected() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        super::report_with_details(
+            &mut stdout,
+            &mut stderr,
+            "a failure",
+            true,
+            1,
+            "not_published",
+            &json!({}),
+        );
+    }
 }

@@ -154,6 +154,11 @@ fn search(query: &str, source: Option<&str>, filters: &[&str], dir: &Path) -> Cl
         json: true,
         yes: false,
         data_dir: Some(dir.to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
         command: Command::Search {
             query: query.to_owned(),
             source: source.map(str::to_owned),

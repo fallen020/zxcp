@@ -218,6 +218,11 @@ async fn add_repo(dir: &Path, url: &str) -> i32 {
         json: false,
         yes: false,
         data_dir: Some(dir.to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
         command: Command::Repo {
             action: RepoCommand::Add {
                 url: url.to_owned(),
@@ -269,6 +274,11 @@ fn repo_update(dir: &Path, json: bool, yes: bool) -> Cli {
         json,
         yes,
         data_dir: Some(dir.to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
         command: Command::Repo {
             action: RepoCommand::Update,
         },
@@ -280,6 +290,11 @@ fn repo_remove(dir: &Path, name: &str, json: bool, yes: bool) -> Cli {
         json,
         yes,
         data_dir: Some(dir.to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
         command: Command::Repo {
             action: RepoCommand::Remove {
                 name: name.to_owned(),
@@ -613,6 +628,61 @@ fn a_repository_removal_without_a_tty_fails_instead_of_hanging() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_interactive_removal_declines_without_asking() {
+    let dir = test_dir("quiet-declines");
+    let jar = dir.join("extensions/alpha.jar");
+    fs::create_dir_all(jar.parent().expect("artifact directory")).expect("create directory");
+    fs::write(&jar, b"artifact").expect("write artifact");
+    {
+        let mut store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        store
+            .add_repository_with_extensions(
+                &repository("http://127.0.0.1:1/index.pb"),
+                &[],
+                &[extension(
+                    "dev.example.alpha",
+                    1,
+                    "1.6",
+                    Some("http://files.test/a.jar"),
+                )],
+            )
+            .expect("seed repository");
+        store
+            .insert_installed(&InstalledExtension {
+                package: "dev.example.alpha".to_owned(),
+                version_code: 1,
+                version_name: "1.6.1".to_owned(),
+                jar_path: jar.to_string_lossy().into_owned(),
+                signer_fingerprint: FINGERPRINT.to_owned(),
+                extension_lib: "1.6".to_owned(),
+            })
+            .expect("seed installed extension");
+    }
+    let mut cli = repo_remove(&dir, "Comic Repository", true, false);
+    cli.quiet = true;
+    let called = Arc::new(AtomicUsize::new(0));
+    let observer = Arc::clone(&called);
+    let confirmation: Confirmation = Box::new(move |_| {
+        observer.fetch_add(1, Ordering::SeqCst);
+        true
+    });
+
+    let (code, stdout, stderr) = dispatch(cli, confirmation).await;
+
+    assert_eq!(code, 1, "stderr: {stderr}");
+    assert_eq!(
+        called.load(Ordering::SeqCst),
+        0,
+        "quiet run asked for confirmation"
+    );
+    let error = parse_json(&stdout);
+    assert_eq!(error["ok"], false);
+    assert_eq!(error["code"], "error");
+    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    assert_eq!(store.list_repositories().expect("list").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn removing_a_repository_keeps_installed_extensions_after_confirmation() {
     let dir = test_dir("remove-confirmed");
     let jar = dir.join("extensions/alpha.jar");
@@ -720,6 +790,11 @@ fn ext_update(dir: &Path, package: Option<&str>, all: bool, json: bool, yes: boo
         json,
         yes,
         data_dir: Some(dir.to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
         command: Command::Ext {
             action: ExtCommand::Update {
                 package: package.map(str::to_owned),
@@ -734,6 +809,11 @@ fn ext_remove(dir: &Path, package: &str, json: bool, yes: bool) -> Cli {
         json,
         yes,
         data_dir: Some(dir.to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
         command: Command::Ext {
             action: ExtCommand::Remove {
                 package: package.to_owned(),
@@ -836,9 +916,10 @@ async fn a_lower_version_code_is_refused_without_touching_the_installed_row() {
 
     assert_eq!(code, 1, "stderr: {stderr}");
     let data = parse_json(&stdout);
-    assert_eq!(data["results"][0]["ok"], false);
+    assert_eq!(data["code"], "error");
+    assert_eq!(data["details"]["results"][0]["ok"], false);
     assert!(
-        data["results"][0]["message"]
+        data["details"]["results"][0]["message"]
             .as_str()
             .is_some_and(|message| message.contains("no newer version"))
     );
@@ -869,7 +950,9 @@ async fn an_equal_code_with_a_lower_library_version_is_refused() {
     server.abort();
 
     assert_eq!(code, 1, "stderr: {stderr}");
-    assert_eq!(parse_json(&stdout)["results"][0]["ok"], false);
+    let data = parse_json(&stdout);
+    assert_eq!(data["code"], "error");
+    assert_eq!(data["details"]["results"][0]["ok"], false);
     assert_eq!(
         installed_row(&dir, "dev.example.alpha").extension_lib,
         "1.6"
@@ -897,8 +980,9 @@ async fn a_malformed_library_version_is_refused_at_an_equal_code() {
 
     assert_eq!(code, 1, "stderr: {stderr}");
     let data = parse_json(&stdout);
+    assert_eq!(data["code"], "error");
     assert!(
-        data["results"][0]["message"]
+        data["details"]["results"][0]["message"]
             .as_str()
             .is_some_and(|message| message.contains("invalid extension library version"))
     );
@@ -929,9 +1013,10 @@ async fn a_different_signer_is_refused_even_with_yes() {
 
     assert_eq!(code, 1, "stderr: {stderr}");
     let data = parse_json(&stdout);
-    assert_eq!(data["results"][0]["ok"], false);
+    assert_eq!(data["code"], "error");
+    assert_eq!(data["details"]["results"][0]["ok"], false);
     assert!(
-        data["results"][0]["message"]
+        data["details"]["results"][0]["message"]
             .as_str()
             .is_some_and(|message| message.contains("signer"))
     );
@@ -976,11 +1061,21 @@ async fn updating_all_reports_each_outcome_and_exits_one_when_any_fails() {
 
     assert_eq!(code, 1, "stderr: {stderr}");
     let data = parse_json(&stdout);
-    assert_eq!(data["results"].as_array().expect("results").len(), 2);
-    assert_eq!(data["results"][0]["package"], "dev.example.alpha");
-    assert_eq!(data["results"][0]["ok"], true);
-    assert_eq!(data["results"][1]["package"], "dev.example.beta");
-    assert_eq!(data["results"][1]["ok"], false);
+    assert_eq!(data["code"], "error");
+    assert_eq!(
+        data["details"]["results"]
+            .as_array()
+            .expect("results")
+            .len(),
+        2
+    );
+    assert_eq!(
+        data["details"]["results"][0]["package"],
+        "dev.example.alpha"
+    );
+    assert_eq!(data["details"]["results"][0]["ok"], true);
+    assert_eq!(data["details"]["results"][1]["package"], "dev.example.beta");
+    assert_eq!(data["details"]["results"][1]["ok"], false);
     assert_eq!(
         installed_row(&dir, "dev.example.alpha").version_code,
         106_002
@@ -1234,6 +1329,11 @@ async fn install_with_a_relative_data_dir_stores_an_absolute_jar_path() {
         json: true,
         yes: false,
         data_dir: Some(relative.clone()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
         command: Command::Ext {
             action: ExtCommand::Install {
                 package: "dev.example.alpha".to_owned(),
