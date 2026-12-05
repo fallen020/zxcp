@@ -8,7 +8,7 @@
 #![deny(missing_docs)]
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::{IsTerminal, Write},
     path::{Path, PathBuf},
@@ -35,7 +35,8 @@ use zxcp_download::{
     download_chapter,
 };
 use zxcp_ext::{
-    BrowseExtension, ExtensionRecord, Store, install, load_repository, resolve_index_url,
+    BrowseExtension, ExtensionRecord, ExtensionSummary, LoadedRepository, Store, can_update,
+    install, load_repository, resolve_index_url,
     store::{DownloadJob, InstalledExtension},
 };
 
@@ -47,8 +48,8 @@ const NOTIFICATION_QUEUE: usize = 64;
 const MAX_ACTIVE_SOURCES: usize = 3;
 const DEFAULT_RETRY_DELAYS: &str = "2,4,8";
 
-/// Callback that answers a trust confirmation prompt on a blocking worker.
-pub type Confirmation = Box<dyn FnOnce(&str) -> bool + Send>;
+/// Callback that answers a confirmation prompt on a blocking worker.
+pub type Confirmation = Box<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Returns a callback that reads the answer from a terminal, or declines without one.
 pub fn terminal_confirmation() -> Confirmation {
@@ -168,6 +169,15 @@ pub enum RepoCommand {
 
     /// List configured repositories.
     List,
+
+    /// Refetch the index of every configured repository.
+    Update,
+
+    /// Remove a configured repository by name.
+    Remove {
+        /// Name of the repository to remove.
+        name: String,
+    },
 }
 
 /// Extension browse operations available in this build.
@@ -187,6 +197,19 @@ pub enum ExtCommand {
     },
     /// List the Sources provided by an installed Extension.
     Info {
+        /// Package identifier of the installed Extension.
+        package: String,
+    },
+    /// Replace an installed Extension with its published version.
+    Update {
+        /// Package identifier to update; omitted with `--all`.
+        package: Option<String>,
+        /// Update every installed Extension.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Remove an installed Extension and its JAR artifact.
+    Remove {
         /// Package identifier of the installed Extension.
         package: String,
     },
@@ -212,11 +235,25 @@ pub fn default_data_dir() -> PathBuf {
     )
 }
 
+fn prepare_data_dir(directory: &Path) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(directory)?;
+    fs::canonicalize(directory)
+}
+
 /// Runs the selected command and returns its process exit code.
 ///
 /// Bridge failures are reported on stderr and mapped to exit code 5.
 pub async fn run(cli: Cli) -> i32 {
-    let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
+    let json = cli.json;
+    let requested_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
+    let data_dir = match tokio::task::spawn_blocking(move || prepare_data_dir(&requested_dir)).await
+    {
+        Ok(Ok(directory)) => directory,
+        Ok(Err(error)) => return report(&error.to_string(), json, 1, "error"),
+        Err(error) => return report(&error.to_string(), json, 1, "error"),
+    };
+    let mut cli = cli;
+    cli.data_dir = Some(data_dir.clone());
     run_with(cli, jvm_factory(data_dir)).await
 }
 
@@ -230,8 +267,14 @@ pub async fn run_with(cli: Cli, factory: SpawnTransport) -> i32 {
             | Command::Manga { .. }
             | Command::Download { .. }
             | Command::Search { .. }
+            | Command::Repo {
+                action: RepoCommand::Update | RepoCommand::Remove { .. },
+            }
             | Command::Ext {
-                action: ExtCommand::Install { .. } | ExtCommand::Info { .. },
+                action: ExtCommand::Install { .. }
+                    | ExtCommand::Info { .. }
+                    | ExtCommand::Update { .. }
+                    | ExtCommand::Remove { .. },
             }
     ) {
         let mut stdout = std::io::stdout().lock();
@@ -271,17 +314,32 @@ pub async fn run_with_streams(
 ) -> i32 {
     let json = cli.json;
     let yes = cli.yes;
-    let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
+    let requested_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
+    let prepare_dir = requested_dir.clone();
+    let data_dir = match tokio::task::spawn_blocking(move || prepare_data_dir(&prepare_dir)).await {
+        Ok(Ok(directory)) => directory,
+        Ok(Err(error)) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    };
+    let confirmation = Arc::new(confirmation);
     match cli.command {
         Command::Handshake => run_handshake_with(factory, json, stdout, stderr).await,
-        Command::Repo { action } => {
-            let outcome =
-                tokio::task::spawn_blocking(move || run_repo(action, json, &data_dir)).await;
-            match outcome {
-                Ok(code) => code,
-                Err(error) => report(&error.to_string(), json, 1, "error"),
+        Command::Repo { action } => match action {
+            RepoCommand::Update => {
+                run_repo_update(json, yes, &data_dir, stdout, stderr, &confirmation).await
             }
-        }
+            RepoCommand::Remove { name } => {
+                run_repo_remove(&name, json, yes, &data_dir, stdout, stderr, &confirmation).await
+            }
+            other => {
+                let outcome =
+                    tokio::task::spawn_blocking(move || run_repo(other, json, &data_dir)).await;
+                match outcome {
+                    Ok(code) => code,
+                    Err(error) => report(&error.to_string(), json, 1, "error"),
+                }
+            }
+        },
         Command::Ext { action } => match action {
             ExtCommand::Install { package } => {
                 run_install(
@@ -291,12 +349,36 @@ pub async fn run_with_streams(
                     &data_dir,
                     stdout,
                     stderr,
-                    confirmation,
+                    &confirmation,
                 )
                 .await
             }
             ExtCommand::Info { package } => {
                 run_ext_info(&package, json, factory, &data_dir, stdout, stderr).await
+            }
+            ExtCommand::Update { package, all } => {
+                run_ext_update(
+                    package.as_deref(),
+                    all,
+                    json,
+                    factory,
+                    &data_dir,
+                    stdout,
+                    stderr,
+                )
+                .await
+            }
+            ExtCommand::Remove { package } => {
+                run_ext_remove(
+                    &package,
+                    json,
+                    yes,
+                    &data_dir,
+                    stdout,
+                    stderr,
+                    &confirmation,
+                )
+                .await
             }
             other => {
                 let outcome =
@@ -2184,6 +2266,347 @@ fn run_repo(action: RepoCommand, json: bool, data_dir: &Path) -> i32 {
                 Err(error) => report(&error.to_string(), json, 1, "error"),
             }
         }
+        _ => report(
+            "repository operation is not available here",
+            json,
+            1,
+            "error",
+        ),
+    }
+}
+
+struct RepositoryDiff {
+    name: String,
+    index_url: String,
+    added: Vec<String>,
+    removed: Vec<String>,
+    changed: Vec<String>,
+    signing_key_accepted: bool,
+}
+
+fn index_diff(
+    repository: &zxcp_ext::Repository,
+    old: &[ExtensionRecord],
+    new: &[ExtensionSummary],
+    signing_key_accepted: bool,
+) -> RepositoryDiff {
+    let before: BTreeMap<String, ExtensionRecord> = old
+        .iter()
+        .cloned()
+        .map(|row| (row.package.clone(), row))
+        .collect();
+    let after: BTreeMap<String, ExtensionRecord> = new
+        .iter()
+        .map(ExtensionRecord::from)
+        .map(|row| (row.package.clone(), row))
+        .collect();
+    RepositoryDiff {
+        name: repository.name.clone(),
+        index_url: repository.index_url.clone(),
+        added: after
+            .keys()
+            .filter(|package| !before.contains_key(*package))
+            .cloned()
+            .collect(),
+        removed: before
+            .keys()
+            .filter(|package| !after.contains_key(*package))
+            .cloned()
+            .collect(),
+        changed: after
+            .iter()
+            .filter(|(package, row)| before.get(*package).is_some_and(|old| old != *row))
+            .map(|(package, _)| package.clone())
+            .collect(),
+        signing_key_accepted,
+    }
+}
+
+enum RefreshResult {
+    Updated(RepositoryDiff),
+    KeyChanged {
+        loaded: LoadedRepository,
+        diff: RepositoryDiff,
+    },
+}
+
+fn refresh_repository(
+    database: &Path,
+    repository: &zxcp_ext::Repository,
+) -> Result<RefreshResult, zxcp_ext::Error> {
+    let mut store = Store::open(database)?;
+    let old = store.list_indexed_by_repository(&repository.index_url)?;
+    let loaded = load_repository(&repository.index_url, None)?;
+    let diff = index_diff(repository, &old, &loaded.extensions, false);
+    if loaded.repository.signing_key != repository.signing_key {
+        return Ok(RefreshResult::KeyChanged { loaded, diff });
+    }
+    let sources = loaded.sources();
+    let records: Vec<ExtensionRecord> = loaded.extensions.iter().map(Into::into).collect();
+    store.add_repository_with_extensions(&loaded.repository, &sources, &records)?;
+    Ok(RefreshResult::Updated(diff))
+}
+
+fn accept_repository(
+    database: &Path,
+    loaded: &LoadedRepository,
+    mut diff: RepositoryDiff,
+) -> Result<RepositoryDiff, zxcp_ext::Error> {
+    let mut store = Store::open(database)?;
+    let sources = loaded.sources();
+    let records: Vec<ExtensionRecord> = loaded.extensions.iter().map(Into::into).collect();
+    diff.signing_key_accepted = true;
+    store.confirm_key_and_store(
+        &loaded.repository,
+        &sources,
+        &records,
+        &loaded.repository.signing_key,
+    )?;
+    Ok(diff)
+}
+
+fn repository_diff_json(diff: &RepositoryDiff) -> Value {
+    json!({
+        "name": diff.name,
+        "indexUrl": diff.index_url,
+        "added": diff.added,
+        "removed": diff.removed,
+        "changed": diff.changed,
+        "signingKeyAccepted": diff.signing_key_accepted,
+    })
+}
+
+fn repository_diff_human(diff: &RepositoryDiff) -> String {
+    format!(
+        "{}: added {} removed {} changed {}",
+        diff.name,
+        diff.added.len(),
+        diff.removed.len(),
+        diff.changed.len()
+    )
+}
+
+async fn run_repo_update(
+    json: bool,
+    yes: bool,
+    data_dir: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    confirmation: &Arc<Confirmation>,
+) -> i32 {
+    if let Err(error) = tokio::fs::create_dir_all(data_dir).await {
+        return report_to(stdout, stderr, &error.to_string(), json, 1, "error");
+    }
+    let database = data_dir.join(DATABASE_FILE);
+    let fetch_database = database.clone();
+    let repositories = match tokio::task::spawn_blocking(move || {
+        let store = Store::open(&fetch_database)?;
+        store.list_repositories()
+    })
+    .await
+    {
+        Ok(Ok(repositories)) => repositories,
+        Ok(Err(error)) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    };
+
+    let mut results = Vec::new();
+    let mut human = Vec::new();
+    let mut failure: Option<(String, &'static str, Value, i32)> = None;
+
+    for repository in repositories {
+        let refresh_database = database.clone();
+        let refreshed_repository = repository.clone();
+        let refreshed = tokio::task::spawn_blocking(move || {
+            refresh_repository(&refresh_database, &refreshed_repository)
+        })
+        .await;
+        match refreshed {
+            Ok(Ok(RefreshResult::Updated(diff))) => {
+                human.push(repository_diff_human(&diff));
+                results.push(repository_diff_json(&diff));
+            }
+            Ok(Ok(RefreshResult::KeyChanged { loaded, diff })) => {
+                let error = zxcp_ext::Error::FingerprintChanged {
+                    pinned: repository.signing_key.clone(),
+                    actual: loaded.repository.signing_key.clone(),
+                };
+                let details = trust_details(&error);
+                let accepted = identity_confirmed(&error, yes, stderr, confirmation).await;
+                if accepted {
+                    let accept_database = database.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        accept_repository(&accept_database, &loaded, diff)
+                    })
+                    .await
+                    {
+                        Ok(Ok(diff)) => {
+                            human.push(repository_diff_human(&diff));
+                            results.push(repository_diff_json(&diff));
+                        }
+                        Ok(Err(error)) => {
+                            human.push(format!("{}: {error}", repository.name));
+                            if failure.is_none() {
+                                failure = Some((error.to_string(), "error", json!({}), 1));
+                            }
+                        }
+                        Err(error) => {
+                            human.push(format!("{}: {error}", repository.name));
+                            if failure.is_none() {
+                                failure = Some((error.to_string(), "error", json!({}), 1));
+                            }
+                        }
+                    }
+                } else {
+                    let mut details = details;
+                    if let Value::Object(map) = &mut details {
+                        map.insert("repositories".to_owned(), json!(results));
+                    }
+                    failure = Some((
+                        error.to_string(),
+                        "trust_confirmation_required",
+                        details,
+                        EXIT_TRUST_CONFIRMATION_REQUIRED,
+                    ));
+                    human.push(format!("{}: confirmation required", repository.name));
+                    break;
+                }
+            }
+            Ok(Err(error)) => {
+                human.push(format!("{}: {error}", repository.name));
+                if failure.is_none() {
+                    failure = Some((error.to_string(), "error", json!({}), 1));
+                }
+            }
+            Err(error) => {
+                human.push(format!("{}: {error}", repository.name));
+                if failure.is_none() {
+                    failure = Some((error.to_string(), "error", json!({}), 1));
+                }
+            }
+        }
+    }
+
+    if let Some((message, code, mut details, exit_code)) = failure {
+        if let Value::Object(map) = &mut details {
+            map.entry("repositories".to_owned())
+                .or_insert_with(|| json!(results));
+        }
+        for line in &human {
+            let _ = writeln!(stderr, "{line}");
+        }
+        return report_with_details(stdout, stderr, &message, json, exit_code, code, &details);
+    }
+
+    let data = json!({
+        "ok": true,
+        "command": "repo update",
+        "repositories": results,
+    });
+    let written = if json {
+        for line in &human {
+            let _ = writeln!(stderr, "{line}");
+        }
+        writeln!(stdout, "{data}")
+    } else {
+        for line in &human {
+            let _ = writeln!(stdout, "{line}");
+        }
+        Ok(())
+    };
+    match written {
+        Ok(()) => 0,
+        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    }
+}
+
+async fn run_repo_remove(
+    name: &str,
+    json: bool,
+    yes: bool,
+    data_dir: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    confirmation: &Arc<Confirmation>,
+) -> i32 {
+    if let Err(error) = tokio::fs::create_dir_all(data_dir).await {
+        return report_to(stdout, stderr, &error.to_string(), json, 1, "error");
+    }
+    let database = data_dir.join(DATABASE_FILE);
+    let inspect_database = database.clone();
+    let inspected_name = name.to_owned();
+    let inspection = match tokio::task::spawn_blocking(move || {
+        let store = Store::open(&inspect_database)?;
+        let matches = store.repositories_by_name(&inspected_name)?;
+        let count = store.installed_count_for_repository(&inspected_name)?;
+        Ok::<_, zxcp_ext::Error>((matches, count))
+    })
+    .await
+    {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    };
+    let (matches, installed_count) = inspection;
+    if matches.is_empty() {
+        let error = zxcp_ext::Error::RepositoryNotFound {
+            url: name.to_owned(),
+        };
+        return report_to(stdout, stderr, &error.to_string(), json, 1, "error");
+    }
+    if matches.len() > 1 {
+        let error = zxcp_ext::Error::AmbiguousRepositoryName {
+            name: name.to_owned(),
+        };
+        return report_to(stdout, stderr, &error.to_string(), json, 1, "error");
+    }
+    if installed_count > 0 && !yes {
+        let prompt = format!(
+            "repository {name} has {installed_count} installed extension(s); remove it? [y/N]"
+        );
+        let accepted = confirm_prompt(&prompt, yes, stderr, confirmation).await;
+        if !accepted {
+            return report_with_details(
+                stdout,
+                stderr,
+                "removal needs confirmation because installed extensions came from this repository",
+                json,
+                1,
+                "error",
+                &json!({ "installedExtensions": installed_count }),
+            );
+        }
+    }
+    let remove_database = database.clone();
+    let removed_name = name.to_owned();
+    match tokio::task::spawn_blocking(move || {
+        let store = Store::open(&remove_database)?;
+        store.remove_repository(&removed_name)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    }
+    let data = json!({
+        "ok": true,
+        "command": "repo remove",
+        "name": name,
+        "removedInstalledExtensions": installed_count,
+    });
+    let human = format!(
+        "removed repository {name} with {installed_count} installed extension(s) unchanged"
+    );
+    let written = if json {
+        let _ = writeln!(stderr, "{human}");
+        writeln!(stdout, "{data}")
+    } else {
+        writeln!(stdout, "{human}")
+    };
+    match written {
+        Ok(()) => 0,
+        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
     }
 }
 
@@ -2195,11 +2618,9 @@ fn run_ext(action: &ExtCommand, json: bool, data_dir: &Path) -> i32 {
     let outcome = Store::open(&database).and_then(|store| match action {
         ExtCommand::List => store.list_browse_extensions(None),
         ExtCommand::Search { query } => store.list_browse_extensions(Some(query)),
-        ExtCommand::Install { .. } | ExtCommand::Info { .. } => {
-            Err(zxcp_ext::Error::InvalidIndex {
-                detail: "this operation is handled before browse".to_owned(),
-            })
-        }
+        _ => Err(zxcp_ext::Error::InvalidIndex {
+            detail: "operation is not available here".to_owned(),
+        }),
     });
     match outcome {
         Ok(rows) => {
@@ -2208,6 +2629,8 @@ fn run_ext(action: &ExtCommand, json: bool, data_dir: &Path) -> i32 {
                 ExtCommand::Search { query } => ("ext search", Some(query.as_str())),
                 ExtCommand::Install { .. } => ("ext install", None),
                 ExtCommand::Info { .. } => ("ext info", None),
+                ExtCommand::Update { .. } => ("ext update", None),
+                ExtCommand::Remove { .. } => ("ext remove", None),
             };
             let data = browse_json(command, query, &rows);
             let human = browse_human(&rows);
@@ -2229,7 +2652,7 @@ async fn run_install(
     data_dir: &Path,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
-    confirmation: Confirmation,
+    confirmation: &Arc<Confirmation>,
 ) -> i32 {
     let json = options.json;
     let yes = options.yes;
@@ -2308,6 +2731,378 @@ async fn run_install(
     }
 }
 
+struct UpdateTarget {
+    installed: InstalledExtension,
+    indexed: Option<ExtensionRecord>,
+}
+
+struct UpdateOutcome {
+    package: String,
+    ok: bool,
+    version_code: Option<i64>,
+    version_name: Option<String>,
+    signer_fingerprint: Option<String>,
+    message: Option<String>,
+}
+
+impl UpdateOutcome {
+    fn success(installed: &install::InstallOutcome) -> Self {
+        Self {
+            package: installed.package.clone(),
+            ok: true,
+            version_code: Some(installed.version_code),
+            version_name: Some(installed.version_name.clone()),
+            signer_fingerprint: Some(installed.signer_fingerprint.clone()),
+            message: None,
+        }
+    }
+
+    fn failure(package: &str, message: String) -> Self {
+        Self {
+            package: package.to_owned(),
+            ok: false,
+            version_code: None,
+            version_name: None,
+            signer_fingerprint: None,
+            message: Some(message),
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "package": self.package,
+            "ok": self.ok,
+            "versionCode": self.version_code,
+            "versionName": self.version_name,
+            "signerFingerprint": self.signer_fingerprint,
+            "message": self.message,
+        })
+    }
+
+    fn human(&self) -> String {
+        match &self.message {
+            Some(message) => format!("{}: {message}", self.package),
+            None => format!(
+                "{}: updated to version {} with signer fingerprint {}",
+                self.package,
+                self.version_name.as_deref().unwrap_or_default(),
+                self.signer_fingerprint.as_deref().unwrap_or_default()
+            ),
+        }
+    }
+}
+
+fn update_targets(
+    database: &Path,
+    package: Option<&str>,
+    all: bool,
+) -> Result<Vec<UpdateTarget>, zxcp_ext::Error> {
+    let store = Store::open(database)?;
+    let installed = if all {
+        store.list_installed()?
+    } else {
+        let requested = package.unwrap_or_default();
+        match store.find_installed(requested)? {
+            Some(row) => vec![row],
+            None => {
+                return Err(zxcp_ext::Error::NotFound {
+                    package: requested.to_owned(),
+                });
+            }
+        }
+    };
+    installed
+        .into_iter()
+        .map(|row| {
+            let indexed = store
+                .find_extension(&row.package)?
+                .map(|entry| entry.extension);
+            Ok(UpdateTarget {
+                installed: row,
+                indexed,
+            })
+        })
+        .collect()
+}
+
+struct PreparedUpdate {
+    installed: InstalledExtension,
+    database: PathBuf,
+    pending: install::PendingInstall,
+}
+
+async fn prepare_update(
+    target: UpdateTarget,
+    database: PathBuf,
+    data_dir: PathBuf,
+) -> Result<PreparedUpdate, UpdateOutcome> {
+    let package = target.installed.package.clone();
+    let Some(indexed) = target.indexed else {
+        return Err(UpdateOutcome::failure(
+            &package,
+            format!("no index entry for package {package}"),
+        ));
+    };
+    match can_update(&target.installed, &indexed) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(UpdateOutcome::failure(
+                &package,
+                format!(
+                    "no newer version is available for {package}: installed version code {}, published {}",
+                    target.installed.version_code, indexed.version_code
+                ),
+            ));
+        }
+        Err(error) => return Err(UpdateOutcome::failure(&package, error.to_string())),
+    }
+
+    let prepare_database = database.clone();
+    let prepare_dir = data_dir.clone();
+    let prepare_package = package.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        install::prepare(&prepare_dir, &prepare_database, &prepare_package)
+    })
+    .await;
+    let pending = match prepared {
+        Ok(Ok(install::Preparation::Install(pending))) => pending,
+        Ok(Ok(install::Preparation::AlreadyInstalled(_))) => {
+            return Err(UpdateOutcome::failure(
+                &package,
+                format!("no newer version is available for {package}"),
+            ));
+        }
+        Ok(Err(error)) => return Err(UpdateOutcome::failure(&package, error.to_string())),
+        Err(error) => return Err(UpdateOutcome::failure(&package, error.to_string())),
+    };
+    Ok(PreparedUpdate {
+        installed: target.installed,
+        database,
+        pending,
+    })
+}
+
+async fn finish_update(prepared: PreparedUpdate, client: &BridgeClient) -> UpdateOutcome {
+    let package = prepared.installed.package.clone();
+    let pending = prepared.pending;
+    let digests = match client.verify_jar(&pending.staging_path).await {
+        Ok(digests) => digests,
+        Err(error) => {
+            discard_pending(pending).await;
+            return UpdateOutcome::failure(&package, error.to_string());
+        }
+    };
+    let fingerprint = match install::select_signer(&prepared.installed.signer_fingerprint, &digests)
+    {
+        Ok(fingerprint) => fingerprint,
+        Err(zxcp_ext::Error::FingerprintChanged { pinned, actual }) => {
+            discard_pending(pending).await;
+            return UpdateOutcome::failure(
+                &package,
+                format!("update refused for {package}: signer changed from {pinned} to {actual}"),
+            );
+        }
+        Err(error) => {
+            discard_pending(pending).await;
+            return UpdateOutcome::failure(
+                &package,
+                format!("update refused for {package}: {error}"),
+            );
+        }
+    };
+
+    let database = prepared.database;
+    let cleanup = pending.clone();
+    match tokio::task::spawn_blocking(move || install::finish(&database, pending, &fingerprint))
+        .await
+    {
+        Ok(Ok(installed)) => UpdateOutcome::success(&installed),
+        Ok(Err(error)) => UpdateOutcome::failure(&package, error.to_string()),
+        Err(error) => {
+            discard_pending(cleanup).await;
+            UpdateOutcome::failure(&package, error.to_string())
+        }
+    }
+}
+
+async fn run_ext_update(
+    package: Option<&str>,
+    all: bool,
+    json: bool,
+    factory: SpawnTransport,
+    data_dir: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    if let Err(error) = tokio::fs::create_dir_all(data_dir).await {
+        return report_to(stdout, stderr, &error.to_string(), json, 1, "error");
+    }
+    let database = data_dir.join(DATABASE_FILE);
+    let targets_database = database.clone();
+    let targets_package = package.map(str::to_owned);
+    let targets = match tokio::task::spawn_blocking(move || {
+        update_targets(&targets_database, targets_package.as_deref(), all)
+    })
+    .await
+    {
+        Ok(Ok(targets)) => targets,
+        Ok(Err(error)) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    };
+
+    let mut outcomes: Vec<Option<UpdateOutcome>> = Vec::new();
+    let mut ready: Vec<(usize, PreparedUpdate)> = Vec::new();
+    for target in targets {
+        let slot = outcomes.len();
+        outcomes.push(None);
+        match prepare_update(target, database.clone(), data_dir.to_path_buf()).await {
+            Ok(prepared) => ready.push((slot, prepared)),
+            Err(outcome) => outcomes[slot] = Some(outcome),
+        }
+    }
+    if !ready.is_empty() {
+        let mut session = BridgeSession::new(factory);
+        let (client, _handshake) = match session.connect().await {
+            Ok(connected) => connected,
+            Err(error) => {
+                for (_, prepared) in ready {
+                    discard_pending(prepared.pending).await;
+                }
+                return report_to(
+                    stdout,
+                    stderr,
+                    &error.to_string(),
+                    json,
+                    EXIT_BRIDGE_UNAVAILABLE,
+                    "bridge_unavailable",
+                );
+            }
+        };
+        for (slot, prepared) in ready {
+            outcomes[slot] = Some(finish_update(prepared, &client).await);
+        }
+    }
+    let outcomes: Vec<UpdateOutcome> = outcomes.into_iter().flatten().collect();
+    let all_succeeded = outcomes.iter().all(|outcome| outcome.ok);
+    let rows: Vec<Value> = outcomes.iter().map(UpdateOutcome::json).collect();
+    let human: Vec<String> = outcomes.iter().map(UpdateOutcome::human).collect();
+    let data = json!({
+        "ok": all_succeeded,
+        "command": "ext update",
+        "results": rows,
+    });
+    let written = if json {
+        for line in &human {
+            let _ = writeln!(stderr, "{line}");
+        }
+        writeln!(stdout, "{data}")
+    } else {
+        for line in &human {
+            let _ = writeln!(stdout, "{line}");
+        }
+        Ok(())
+    };
+    match written {
+        Ok(()) => i32::from(!all_succeeded),
+        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    }
+}
+
+fn jar_under_data_dir(data_dir: &Path, jar_path: &str) -> Option<PathBuf> {
+    let root = fs::canonicalize(data_dir).ok()?;
+    let path = Path::new(jar_path);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let resolved = fs::canonicalize(path).ok()?;
+    resolved.starts_with(&root).then_some(resolved)
+}
+
+async fn run_ext_remove(
+    package: &str,
+    json: bool,
+    yes: bool,
+    data_dir: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    confirmation: &Arc<Confirmation>,
+) -> i32 {
+    if let Err(error) = tokio::fs::create_dir_all(data_dir).await {
+        return report_to(stdout, stderr, &error.to_string(), json, 1, "error");
+    }
+    let database = data_dir.join(DATABASE_FILE);
+    let remove_database = database.clone();
+    let requested = package.to_owned();
+    let installed = match tokio::task::spawn_blocking(move || {
+        let store = Store::open(&remove_database)?;
+        store
+            .find_installed(&requested)?
+            .ok_or_else(|| zxcp_ext::Error::NotFound {
+                package: requested.clone(),
+            })
+    })
+    .await
+    {
+        Ok(Ok(installed)) => installed,
+        Ok(Err(error)) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    };
+    let prompt = format!("remove installed extension {package}? [y/N]");
+    if !confirm_prompt(&prompt, yes, stderr, confirmation).await {
+        return report_with_details(
+            stdout,
+            stderr,
+            "removal needs confirmation",
+            json,
+            1,
+            "error",
+            &json!({ "package": package }),
+        );
+    }
+    let remove_database = database.clone();
+    let remove_dir = data_dir.to_path_buf();
+    let requested = package.to_owned();
+    let removed = tokio::task::spawn_blocking(move || {
+        let store = Store::open(&remove_database)?;
+        let jar = jar_under_data_dir(&remove_dir, &installed.jar_path).ok_or_else(|| {
+            zxcp_ext::Error::InstallIo {
+                detail: "JAR path is outside the data directory".to_owned(),
+            }
+        })?;
+        if jar.exists() {
+            fs::remove_file(&jar).map_err(|error| zxcp_ext::Error::InstallIo {
+                detail: error.to_string(),
+            })?;
+        }
+        store.remove_installed(&requested)?;
+        Ok::<_, zxcp_ext::Error>(installed)
+    })
+    .await;
+    let installed = match removed {
+        Ok(Ok(installed)) => installed,
+        Ok(Err(error)) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    };
+    let data = json!({
+        "ok": true,
+        "command": "ext remove",
+        "package": installed.package,
+    });
+    let human = format!("removed extension {}", installed.package);
+    let written = if json {
+        let _ = writeln!(stderr, "{human}");
+        writeln!(stdout, "{data}")
+    } else {
+        writeln!(stdout, "{human}")
+    };
+    match written {
+        Ok(()) => 0,
+        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    }
+}
+
 /// Verifies the signers of a staged artifact through a bridge started by `factory`.
 ///
 /// # Errors
@@ -2330,15 +3125,25 @@ async fn identity_confirmed(
     error: &zxcp_ext::Error,
     yes: bool,
     stderr: &mut dyn Write,
-    confirmation: Confirmation,
+    confirmation: &Arc<Confirmation>,
+) -> bool {
+    confirm_prompt(&trust_prompt(error), yes, stderr, confirmation).await
+}
+
+async fn confirm_prompt(
+    prompt: &str,
+    yes: bool,
+    stderr: &mut dyn Write,
+    confirmation: &Arc<Confirmation>,
 ) -> bool {
     if yes {
         return true;
     }
-    let prompt = trust_prompt(error);
+    let prompt = prompt.to_owned();
     let _ = writeln!(stderr, "{prompt}");
     let _ = stderr.flush();
-    tokio::task::spawn_blocking(move || confirmation(&prompt))
+    let callback = Arc::clone(confirmation);
+    tokio::task::spawn_blocking(move || callback(&prompt))
         .await
         .unwrap_or(false)
 }

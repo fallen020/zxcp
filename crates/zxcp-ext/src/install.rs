@@ -92,6 +92,7 @@ pub fn prepare(data_dir: &Path, database: &Path, package: &str) -> Result<Prepar
         .ok_or(Error::NoJarPublished)?;
     if let Some(existing) = store.find_installed(package)?
         && existing.version_code == indexed.extension.version_code
+        && existing.extension_lib == indexed.extension.extension_lib
     {
         return Ok(Preparation::AlreadyInstalled(existing));
     }
@@ -227,6 +228,7 @@ fn publish(database: &Path, pending: &PendingInstall, fingerprint: &str) -> Resu
     let store = Store::open(database)?;
     if let Some(existing) = store.find_installed(&pending.extension.package)?
         && existing.version_code == pending.extension.version_code
+        && existing.extension_lib == pending.extension.extension_lib
     {
         discard(pending);
         return Ok(outcome(&existing, true));
@@ -237,6 +239,7 @@ fn publish(database: &Path, pending: &PendingInstall, fingerprint: &str) -> Resu
         version_name: pending.extension.version_name.clone(),
         jar_path: pending.final_path.to_string_lossy().into_owned(),
         signer_fingerprint: fingerprint.to_owned(),
+        extension_lib: pending.extension.extension_lib.clone(),
     };
     store.insert_installed(&installed)?;
     if let Err(error) = publish_artifact(pending) {

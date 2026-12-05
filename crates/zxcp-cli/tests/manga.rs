@@ -63,6 +63,7 @@ fn seed_installed(dir: &Path, package: &str, jar: &str) -> String {
             version_name: "1.6.1".to_owned(),
             jar_path: path.clone(),
             signer_fingerprint: FINGERPRINT.to_owned(),
+            extension_lib: "1.6".to_owned(),
         })
         .expect("store installed extension");
     drop(store);

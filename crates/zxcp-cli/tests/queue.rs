@@ -85,6 +85,7 @@ fn seed(dir: &Path, specs: &[Spec]) {
                 version_name: "1.6.1".to_owned(),
                 jar_path: jar.to_string_lossy().into_owned(),
                 signer_fingerprint: FINGERPRINT.to_owned(),
+                extension_lib: "1.6".to_owned(),
             })
             .expect("store installed extension");
         let repository = Repository {

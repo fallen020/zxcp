@@ -95,6 +95,13 @@ pub enum Error {
         url: String,
     },
 
+    /// Several repositories share the name used to select one for removal.
+    #[error("multiple repositories are named {name}; use a unique name")]
+    AmbiguousRepositoryName {
+        /// The name that matched more than one repository.
+        name: String,
+    },
+
     /// The index publishes no JAR artifact for the extension.
     #[error("no JAR published, unsupported in v1")]
     NoJarPublished,
@@ -103,6 +110,13 @@ pub enum Error {
     #[error("extension library version {version} is not supported")]
     UnsupportedLibraryVersion {
         /// The version declared by the index.
+        version: String,
+    },
+
+    /// An extension library version is not a numeric `major.minor` pair.
+    #[error("invalid extension library version: {version}")]
+    InvalidLibraryVersion {
+        /// The value that could not be parsed.
         version: String,
     },
 

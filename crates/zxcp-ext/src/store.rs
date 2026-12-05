@@ -79,6 +79,7 @@ const MIGRATIONS_SLICE: &[M<'static>] = &[
         "ALTER TABLE queue ADD COLUMN source_id TEXT;
          ALTER TABLE queue ADD COLUMN jar_path TEXT;",
     ),
+    M::up("ALTER TABLE installed_extensions ADD COLUMN extension_lib TEXT;"),
 ];
 const MIGRATIONS: Migrations<'static> = Migrations::from_slice(MIGRATIONS_SLICE);
 const LOWER_FUNCTION: &str = "zxcp_lower";
@@ -157,6 +158,8 @@ pub struct InstalledExtension {
     pub jar_path: String,
     /// Signer fingerprint accepted during installation.
     pub signer_fingerprint: String,
+    /// Extension library version recorded at install time.
+    pub extension_lib: String,
 }
 
 /// One Chapter requested for download, with its latest persisted state.
@@ -335,42 +338,61 @@ impl Store {
             }
         };
 
-        for source in sources {
-            transaction.execute(
-                "INSERT INTO sources (repo_id, package, source_id, name, language, base_url)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    repo_id,
-                    source.package,
-                    source.source_id,
-                    source.name,
-                    source.language,
-                    source.base_url
-                ],
-            )?;
-        }
-        if let Some(extensions) = extensions {
-            transaction.execute(
-                "DELETE FROM index_extensions WHERE repo_id = ?1",
-                params![repo_id],
-            )?;
-            for extension in extensions {
+        write_index_rows(&transaction, repo_id, sources, extensions)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Confirms a new signing fingerprint and replaces the repository's index rows together.
+    ///
+    /// The pin and the source and extension rows change in one transaction, so a failed write
+    /// leaves the old pin and the old index intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidIndex`] or [`Error::TrustConfirmationRequired`] for an unusable
+    /// fingerprint, [`Error::RepositoryNotFound`] for an unknown index URL, or [`Error::Database`]
+    /// when a statement fails.
+    pub fn confirm_key_and_store(
+        &mut self,
+        repository: &Repository,
+        sources: &[SourceRecord],
+        extensions: &[ExtensionRecord],
+        fingerprint: &str,
+    ) -> Result<()> {
+        validate_signing_key(fingerprint)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<i64> = transaction
+            .query_row(
+                "SELECT id FROM repos WHERE index_url = ?1",
+                params![repository.index_url],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let repo_id = match existing {
+            Some(id) => {
                 transaction.execute(
-                    "INSERT INTO index_extensions
-                        (repo_id, package, name, version_code, version_name, extension_lib, jar_url)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "UPDATE repos SET name = ?2, badge = ?3, website = ?4, signing_key = ?5
+                     WHERE id = ?1",
                     params![
-                        repo_id,
-                        extension.package,
-                        extension.name,
-                        extension.version_code,
-                        extension.version_name,
-                        extension.extension_lib,
-                        extension.jar_url
+                        id,
+                        repository.name,
+                        repository.badge,
+                        repository.website,
+                        fingerprint
                     ],
                 )?;
+                id
             }
-        }
+            None => {
+                return Err(Error::RepositoryNotFound {
+                    url: repository.index_url.clone(),
+                });
+            }
+        };
+        write_index_rows(&transaction, repo_id, sources, Some(extensions))?;
         transaction.commit()?;
         Ok(())
     }
@@ -404,6 +426,89 @@ impl Store {
             )
             .optional()
             .map_err(Error::from)
+    }
+
+    /// Lists every repository stored under a name, ordered by index URL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the query fails.
+    pub fn repositories_by_name(&self, name: &str) -> Result<Vec<Repository>> {
+        let mut statement = self.connection.prepare(
+            "SELECT name, index_url, badge, website, signing_key FROM repos
+             WHERE name = ?1 ORDER BY index_url",
+        )?;
+        let rows = statement.query_map(params![name], repository_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Error::from)
+    }
+
+    /// Lists the stored index extensions of one repository, ordered by package.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the query fails.
+    pub fn list_indexed_by_repository(&self, index_url: &str) -> Result<Vec<ExtensionRecord>> {
+        let mut statement = self.connection.prepare(
+            "SELECT e.package, e.name, e.version_code, e.version_name, e.extension_lib, e.jar_url
+             FROM index_extensions e JOIN repos r ON r.id = e.repo_id
+             WHERE r.index_url = ?1 ORDER BY e.package",
+        )?;
+        let rows = statement.query_map(params![index_url], |row| {
+            Ok(ExtensionRecord {
+                package: row.get(0)?,
+                name: row.get(1)?,
+                version_code: row.get(2)?,
+                version_name: row.get(3)?,
+                extension_lib: row.get(4)?,
+                jar_url: row.get(5)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Error::from)
+    }
+
+    /// Counts installed extensions that come from the repository with `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the query fails.
+    pub fn installed_count_for_repository(&self, name: &str) -> Result<usize> {
+        let count: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM installed_extensions i
+             JOIN index_extensions e ON e.package = i.package
+             JOIN repos r ON r.id = e.repo_id
+             WHERE r.name = ?1",
+            params![name],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or_default())
+    }
+
+    /// Removes a repository by name. Its source and index rows are removed by foreign keys.
+    ///
+    /// Installed extensions are stored separately and keep their rows and fingerprints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::RepositoryNotFound`] when no repository has that name,
+    /// [`Error::AmbiguousRepositoryName`] when several do, or [`Error::Database`] when a statement
+    /// fails.
+    pub fn remove_repository(&self, name: &str) -> Result<()> {
+        let matches = self.repositories_by_name(name)?;
+        if matches.is_empty() {
+            return Err(Error::RepositoryNotFound {
+                url: name.to_owned(),
+            });
+        }
+        if matches.len() > 1 {
+            return Err(Error::AmbiguousRepositoryName {
+                name: name.to_owned(),
+            });
+        }
+        self.connection
+            .execute("DELETE FROM repos WHERE name = ?1", params![name])?;
+        Ok(())
     }
 
     /// Lists the sources stored for an index URL.
@@ -507,7 +612,8 @@ impl Store {
     pub fn find_installed(&self, package: &str) -> Result<Option<InstalledExtension>> {
         self.connection
             .query_row(
-                "SELECT package, version_code, version_name, jar_path, signer_fingerprint
+                "SELECT package, version_code, version_name, jar_path, signer_fingerprint,
+                        extension_lib
                  FROM installed_extensions WHERE package = ?1",
                 params![package],
                 installed_from_row,
@@ -545,14 +651,15 @@ impl Store {
         validate_signing_key(&installed.signer_fingerprint)?;
         self.connection.execute(
             "INSERT OR REPLACE INTO installed_extensions
-                (package, version_code, version_name, jar_path, signer_fingerprint)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+                (package, version_code, version_name, jar_path, signer_fingerprint, extension_lib)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 installed.package,
                 installed.version_code,
                 installed.version_name,
                 installed.jar_path,
-                installed.signer_fingerprint
+                installed.signer_fingerprint,
+                installed.extension_lib
             ],
         )?;
         Ok(())
@@ -599,7 +706,7 @@ impl Store {
     /// Returns [`Error::Database`] when the query fails.
     pub fn list_installed(&self) -> Result<Vec<InstalledExtension>> {
         let mut statement = self.connection.prepare(
-            "SELECT package, version_code, version_name, jar_path, signer_fingerprint
+            "SELECT package, version_code, version_name, jar_path, signer_fingerprint, extension_lib
              FROM installed_extensions ORDER BY package",
         )?;
         let rows = statement.query_map([], installed_from_row)?;
@@ -920,7 +1027,54 @@ fn installed_from_row(row: &Row<'_>) -> rusqlite::Result<InstalledExtension> {
         version_name: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
         jar_path: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
         signer_fingerprint: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+        extension_lib: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
     })
+}
+
+fn write_index_rows(
+    connection: &Connection,
+    repo_id: i64,
+    sources: &[SourceRecord],
+    extensions: Option<&[ExtensionRecord]>,
+) -> Result<()> {
+    connection.execute("DELETE FROM sources WHERE repo_id = ?1", params![repo_id])?;
+    for source in sources {
+        connection.execute(
+            "INSERT INTO sources (repo_id, package, source_id, name, language, base_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                repo_id,
+                source.package,
+                source.source_id,
+                source.name,
+                source.language,
+                source.base_url
+            ],
+        )?;
+    }
+    if let Some(extensions) = extensions {
+        connection.execute(
+            "DELETE FROM index_extensions WHERE repo_id = ?1",
+            params![repo_id],
+        )?;
+        for extension in extensions {
+            connection.execute(
+                "INSERT INTO index_extensions
+                    (repo_id, package, name, version_code, version_name, extension_lib, jar_url)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    repo_id,
+                    extension.package,
+                    extension.name,
+                    extension.version_code,
+                    extension.version_name,
+                    extension.extension_lib,
+                    extension.jar_url
+                ],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn repository_from_row(row: &Row<'_>) -> rusqlite::Result<Repository> {

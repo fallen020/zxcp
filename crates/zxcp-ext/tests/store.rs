@@ -382,3 +382,237 @@ fn a_job_records_its_source_identity_and_finished_staging_path() {
             .is_none()
     );
 }
+
+fn extension(package: &str, code: i64) -> zxcp_ext::ExtensionRecord {
+    zxcp_ext::ExtensionRecord {
+        package: package.to_owned(),
+        name: "Extension".to_owned(),
+        version_code: code,
+        version_name: format!("1.6.{code}"),
+        extension_lib: "1.6".to_owned(),
+        jar_url: Some(format!("https://files.test/{package}.jar")),
+    }
+}
+
+#[test]
+fn indexed_rows_are_listed_per_repository_in_package_order() {
+    let path = temp_db("indexed-rows");
+    let mut store = Store::open(&path).expect("open database");
+    store
+        .add_repository_with_extensions(
+            &repository(INDEX_URL, FINGERPRINT),
+            &[],
+            &[
+                extension("dev.example.beta", 2),
+                extension("dev.example.alpha", 1),
+            ],
+        )
+        .expect("store first repository");
+    let other = "https://other.example.test/index.pb";
+    store
+        .add_repository_with_extensions(
+            &repository(other, FINGERPRINT),
+            &[],
+            &[extension("dev.example.gamma", 3)],
+        )
+        .expect("store other repository");
+
+    let rows = store
+        .list_indexed_by_repository(INDEX_URL)
+        .expect("list indexed rows");
+
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.package.as_str())
+            .collect::<Vec<_>>(),
+        ["dev.example.alpha", "dev.example.beta"]
+    );
+}
+
+#[test]
+fn installed_count_only_counts_packages_from_the_named_repository() {
+    let path = temp_db("installed-count");
+    let dir = path.parent().expect("test directory");
+    let jar = dir.join("alpha.jar");
+    fs::write(&jar, b"artifact").expect("write artifact");
+    let mut store = Store::open(&path).expect("open database");
+    store
+        .add_repository_with_extensions(
+            &repository(INDEX_URL, FINGERPRINT),
+            &[],
+            &[extension("dev.example.alpha", 1)],
+        )
+        .expect("store repository");
+    store
+        .insert_installed(&zxcp_ext::store::InstalledExtension {
+            package: "dev.example.alpha".to_owned(),
+            version_code: 1,
+            version_name: "1.6.1".to_owned(),
+            jar_path: jar.to_string_lossy().into_owned(),
+            signer_fingerprint: FINGERPRINT.to_owned(),
+            extension_lib: "1.6".to_owned(),
+        })
+        .expect("record installation");
+
+    assert_eq!(
+        store
+            .installed_count_for_repository("Comic Repository")
+            .expect("count installed"),
+        1
+    );
+    assert_eq!(
+        store
+            .installed_count_for_repository("Unknown Repository")
+            .expect("count installed"),
+        0
+    );
+}
+
+#[test]
+fn removing_a_repository_keeps_installed_rows_and_their_fingerprints() {
+    let path = temp_db("remove-repository");
+    let dir = path.parent().expect("test directory");
+    let jar = dir.join("kept.jar");
+    fs::write(&jar, b"artifact").expect("write artifact");
+    let mut store = Store::open(&path).expect("open database");
+    store
+        .add_repository_with_extensions(
+            &repository(INDEX_URL, FINGERPRINT),
+            &sources(),
+            &[extension("dev.example.alpha", 1)],
+        )
+        .expect("store repository");
+    store
+        .insert_installed(&zxcp_ext::store::InstalledExtension {
+            package: "dev.example.alpha".to_owned(),
+            version_code: 1,
+            version_name: "1.6.1".to_owned(),
+            jar_path: jar.to_string_lossy().into_owned(),
+            signer_fingerprint: FINGERPRINT.to_owned(),
+            extension_lib: "1.6".to_owned(),
+        })
+        .expect("record installation");
+
+    store
+        .remove_repository("Comic Repository")
+        .expect("remove repository");
+
+    assert!(store.list_repositories().expect("list").is_empty());
+    assert!(store.list_sources(INDEX_URL).expect("sources").is_empty());
+    assert!(
+        store
+            .list_indexed_by_repository(INDEX_URL)
+            .expect("index rows")
+            .is_empty()
+    );
+    let installed = store
+        .find_installed("dev.example.alpha")
+        .expect("find installed")
+        .expect("installed row survives");
+    assert_eq!(installed.signer_fingerprint, FINGERPRINT);
+    assert!(jar.exists());
+}
+
+#[test]
+fn removing_an_unknown_repository_reports_the_name() {
+    let path = temp_db("remove-unknown");
+    let store = Store::open(&path).expect("open database");
+
+    let error = store
+        .remove_repository("Missing Repository")
+        .expect_err("unknown name is refused");
+
+    assert!(matches!(error, Error::RepositoryNotFound { .. }));
+    assert!(error.to_string().contains("Missing Repository"));
+}
+
+#[test]
+fn a_repository_can_be_found_by_name() {
+    let path = temp_db("find-by-name");
+    let mut store = Store::open(&path).expect("open database");
+    store
+        .add_repository(&repository(INDEX_URL, FINGERPRINT), &[])
+        .expect("store repository");
+
+    let found = store
+        .repositories_by_name("Comic Repository")
+        .expect("find by name");
+
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].index_url, INDEX_URL);
+}
+
+#[test]
+fn a_name_shared_by_two_repositories_refuses_removal() {
+    let path = temp_db("ambiguous-name");
+    let mut store = Store::open(&path).expect("open database");
+    let mirror = "https://mirror.example.test/index.pb";
+    store
+        .add_repository(&repository(INDEX_URL, FINGERPRINT), &[])
+        .expect("store first repository");
+    store
+        .add_repository(&repository(mirror, FINGERPRINT), &[])
+        .expect("store second repository");
+
+    let error = store
+        .remove_repository("Comic Repository")
+        .expect_err("ambiguous name is refused");
+
+    assert!(matches!(error, Error::AmbiguousRepositoryName { .. }));
+    assert_eq!(
+        store
+            .repositories_by_name("Comic Repository")
+            .expect("list")
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn confirming_a_new_key_updates_the_pin_and_index_rows_together() {
+    let path = temp_db("atomic-key");
+    let changed = "1111111111111111111111111111111111111111111111111111111111111111";
+    let mut store = Store::open(&path).expect("open database");
+    store
+        .add_repository_with_extensions(
+            &repository(INDEX_URL, FINGERPRINT),
+            &[],
+            &[extension("dev.example.alpha", 1)],
+        )
+        .expect("store repository");
+    let mut replacement = repository(INDEX_URL, changed);
+    replacement.name = "Renamed Repository".to_owned();
+
+    store
+        .confirm_key_and_store(
+            &replacement,
+            &[],
+            &[extension("dev.example.beta", 2)],
+            changed,
+        )
+        .expect("confirm new key");
+
+    let stored = store
+        .find_repository(INDEX_URL)
+        .expect("find repository")
+        .expect("repository exists");
+    assert_eq!(stored.signing_key, changed);
+    assert_eq!(stored.name, "Renamed Repository");
+    let rows = store
+        .list_indexed_by_repository(INDEX_URL)
+        .expect("index rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].package, "dev.example.beta");
+}
+
+#[test]
+fn confirming_an_unknown_repository_is_refused() {
+    let path = temp_db("confirm-unknown");
+    let mut store = Store::open(&path).expect("open database");
+
+    let error = store
+        .confirm_key_and_store(&repository(INDEX_URL, FINGERPRINT), &[], &[], FINGERPRINT)
+        .expect_err("unknown repository is refused");
+
+    assert!(matches!(error, Error::RepositoryNotFound { .. }));
+}

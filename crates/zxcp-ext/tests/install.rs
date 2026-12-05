@@ -200,6 +200,7 @@ fn a_row_pointing_at_a_missing_artifact_is_removed_on_open() {
                     version_name: "1.6.1".to_owned(),
                     jar_path: missing,
                     signer_fingerprint: FINGERPRINT.to_owned(),
+                    extension_lib: "1.6".to_owned(),
                 },
                 &repo.index_url,
             )
@@ -330,6 +331,7 @@ fn an_installed_row_records_every_field_and_survives_a_reopen() {
         version_name: "1.6.1".to_owned(),
         jar_path: jar.to_string_lossy().into_owned(),
         signer_fingerprint: FINGERPRINT.to_owned(),
+        extension_lib: "1.6".to_owned(),
     };
     {
         let mut store = Store::open(&database).expect("open database");
