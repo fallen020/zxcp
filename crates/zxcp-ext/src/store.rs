@@ -999,7 +999,7 @@ impl Store {
             )
             .optional()
             .map_err(Error::from)
-            .map(|value| value.flatten())
+            .map(std::option::Option::flatten)
     }
 }
 

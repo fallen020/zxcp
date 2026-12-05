@@ -497,13 +497,19 @@ fn removing_a_repository_keeps_installed_rows_and_their_fingerprints() {
         .remove_repository("Comic Repository")
         .expect("remove repository");
 
-    assert!(store.list_repositories().expect("list").is_empty());
-    assert!(store.list_sources(INDEX_URL).expect("sources").is_empty());
-    assert!(
+    assert_eq!(
+        store.list_repositories().expect("list"),
+        [] as [zxcp_ext::Repository; 0]
+    );
+    assert_eq!(
+        store.list_sources(INDEX_URL).expect("sources"),
+        [] as [zxcp_ext::SourceRecord; 0]
+    );
+    assert_eq!(
         store
             .list_indexed_by_repository(INDEX_URL)
-            .expect("index rows")
-            .is_empty()
+            .expect("index rows"),
+        [] as [zxcp_ext::ExtensionRecord; 0]
     );
     let installed = store
         .find_installed("dev.example.alpha")

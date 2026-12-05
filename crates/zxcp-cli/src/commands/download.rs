@@ -1,0 +1,1038 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Download queue setup, chapter resolution, page fetching, and CBZ summary output.
+
+use std::{
+    collections::HashMap,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+use tokio::{
+    sync::{Semaphore, mpsc},
+    task::JoinSet,
+};
+use zxcp_bridge::{
+    AssetFetcher, BridgeClient, BridgeError, Chapter, HttpFetcher, Page, SeriesUpdate, SourceInfo,
+    SpawnTransport,
+};
+use zxcp_core::{EXIT_BRIDGE_UNAVAILABLE, EXIT_PARTIAL_DOWNLOAD, library_version_supported};
+use zxcp_download::{
+    ChapterFailure, ChapterRequest, ChapterResult, JobHandle, PAGE_CONCURRENCY, Retry,
+    download_chapter,
+};
+use zxcp_ext::{
+    Store,
+    store::{DownloadJob, InstalledExtension},
+};
+
+use crate::{
+    bridge::{connect_client, drain_notifications, sources_for_installed, write_notification},
+    config::DATABASE_FILE,
+    output::{EXIT_USAGE, report_to},
+};
+
+const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const NOTIFICATION_QUEUE: usize = 64;
+const MAX_ACTIVE_SOURCES: usize = 3;
+
+/// Handle that writes job state from a blocking worker.
+struct StoredJob {
+    store: Arc<Mutex<Store>>,
+    id: i64,
+}
+
+fn blocking_result<T>(
+    result: Result<Result<T, String>, tokio::task::JoinError>,
+) -> Result<T, String> {
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(message)) => Err(message),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+impl JobHandle for StoredJob {
+    fn start(
+        &self,
+        staging: &Path,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        let store = Arc::clone(&self.store);
+        let id = self.id;
+        let staging = staging.to_string_lossy().into_owned();
+        async move {
+            blocking_result(
+                tokio::task::spawn_blocking(move || {
+                    let store = store.lock().map_err(|error| error.to_string())?;
+                    store
+                        .mark_job_downloading(id, &staging)
+                        .map_err(|error| error.to_string())
+                })
+                .await,
+            )
+        }
+    }
+
+    fn finish(
+        &self,
+        staging: &Path,
+        total: usize,
+        downloaded: usize,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        let store = Arc::clone(&self.store);
+        let id = self.id;
+        let staging = staging.to_string_lossy().into_owned();
+        async move {
+            blocking_result(
+                tokio::task::spawn_blocking(move || {
+                    let store = store.lock().map_err(|error| error.to_string())?;
+                    store
+                        .finish_job(
+                            id,
+                            &staging,
+                            i64::try_from(total).unwrap_or(i64::MAX),
+                            i64::try_from(downloaded).unwrap_or(i64::MAX),
+                        )
+                        .map_err(|error| error.to_string())
+                })
+                .await,
+            )
+        }
+    }
+
+    fn fail(
+        &self,
+        staging: Option<&Path>,
+        total: usize,
+        downloaded: usize,
+        error: &str,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        let store = Arc::clone(&self.store);
+        let id = self.id;
+        let staging = staging.map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+        let message = error.to_owned();
+        async move {
+            blocking_result(
+                tokio::task::spawn_blocking(move || {
+                    let store = store.lock().map_err(|error| error.to_string())?;
+                    store
+                        .fail_job(
+                            id,
+                            &staging,
+                            i64::try_from(total).unwrap_or(i64::MAX),
+                            i64::try_from(downloaded).unwrap_or(i64::MAX),
+                            &message,
+                        )
+                        .map_err(|error| error.to_string())
+                })
+                .await,
+            )
+        }
+    }
+}
+
+fn prepare_download(database: &Path) -> Result<(Vec<InstalledExtension>, Vec<String>), String> {
+    let store = Store::open(database).map_err(|error| error.to_string())?;
+    let installed = store.list_installed().map_err(|error| error.to_string())?;
+    let declared = installed
+        .iter()
+        .filter_map(|row| {
+            store
+                .find_extension(&row.package)
+                .ok()
+                .flatten()
+                .map(|indexed| indexed.extension.extension_lib)
+        })
+        .collect();
+    Ok((installed, declared))
+}
+
+fn enqueue_job(
+    database: &Path,
+    chapter_url: &str,
+    manga_url: &str,
+    candidate: &SourceCandidate,
+) -> Result<i64, String> {
+    let store = Store::open(database).map_err(|error| error.to_string())?;
+    if let Some(job) = store
+        .find_unfinished_job_for(chapter_url, &candidate.source.id, &candidate.jar_path)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(job.id);
+    }
+    store
+        .insert_job_with_source(
+            chapter_url,
+            manga_url,
+            &candidate.source.name,
+            Some(&candidate.source.id),
+            Some(&candidate.jar_path),
+        )
+        .map_err(|error| error.to_string())
+}
+
+fn page_image_url(page: &Page) -> &str {
+    page.image_url.as_deref().unwrap_or(&page.url)
+}
+
+fn series_url_candidate(chapter_url: &str) -> String {
+    chapter_url
+        .rsplit_once('/')
+        .filter(|(prefix, _)| !prefix.is_empty())
+        .map_or_else(|| chapter_url.to_owned(), |(prefix, _)| prefix.to_owned())
+}
+
+/// Parses a comma-separated list of positive whole-second page retry delays.
+///
+/// # Errors
+///
+/// Returns a description when the list is empty, malformed, or contains zero.
+pub fn parse_retry_delays(input: &str) -> Result<Vec<Duration>, String> {
+    let delays: Vec<Duration> = input
+        .split(',')
+        .map(|part| {
+            let seconds: u64 = part
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid retry delay: {part}"))?;
+            if seconds == 0 {
+                return Err("retry delays must be positive".to_owned());
+            }
+            Ok(Duration::from_secs(seconds))
+        })
+        .collect::<Result<_, String>>()?;
+    if delays.is_empty() {
+        return Err("at least one retry delay is required".to_owned());
+    }
+    Ok(delays)
+}
+
+#[derive(Clone)]
+struct SourceCandidate {
+    jar_path: String,
+    source: SourceInfo,
+}
+
+struct ResolvedChapter {
+    update: SeriesUpdate,
+    chapter: Chapter,
+    pages: Vec<Page>,
+    cover_url: Option<String>,
+    cover_fallback_url: Option<String>,
+}
+
+enum PrepFailure {
+    Message(String),
+    Bridge(BridgeError),
+}
+
+struct ChapterOutcome {
+    job_id: i64,
+    chapter_url: String,
+    source: String,
+    series: String,
+    chapter_number: f32,
+    result: Result<ChapterResult, ChapterFailure>,
+}
+
+#[derive(Clone)]
+struct DownloadContext {
+    client: Arc<BridgeClient>,
+    fetcher: Arc<HttpFetcher>,
+    database: PathBuf,
+    output: PathBuf,
+    padding_width: usize,
+    source_permits: Arc<Semaphore>,
+    page_permits: Arc<Semaphore>,
+    retry: Retry,
+}
+
+async fn source_catalog(
+    client: &BridgeClient,
+    installed: &[InstalledExtension],
+) -> Result<(Vec<SourceCandidate>, Vec<String>), BridgeError> {
+    let mut candidates = Vec::new();
+    let mut warnings = Vec::new();
+    for record in installed {
+        match sources_for_installed(client, record).await {
+            Ok(sources) => {
+                for source in sources {
+                    candidates.push(SourceCandidate {
+                        jar_path: record.jar_path.clone(),
+                        source,
+                    });
+                }
+            }
+            Err(error) => warnings.push(format!(
+                "cannot list sources for {}: {error}",
+                record.package
+            )),
+        }
+    }
+    Ok((candidates, warnings))
+}
+
+async fn resolve_chapter(
+    client: &BridgeClient,
+    jar: &Path,
+    source_id: &str,
+    chapter_url: &str,
+    manga_url: &str,
+) -> Result<ResolvedChapter, PrepFailure> {
+    let derived = series_url_candidate(chapter_url);
+    let mut detail_urls = Vec::new();
+    for candidate in [manga_url.to_owned(), derived, chapter_url.to_owned()] {
+        if !candidate.trim().is_empty() && !detail_urls.contains(&candidate) {
+            detail_urls.push(candidate);
+        }
+    }
+    let mut resolved: Option<(SeriesUpdate, usize)> = None;
+    let mut last_error: Option<BridgeError> = None;
+    for detail_url in detail_urls {
+        match client.get_manga_update(jar, source_id, &detail_url).await {
+            Ok(update) => {
+                if let Some(position) = update
+                    .chapters
+                    .iter()
+                    .position(|chapter| chapter.url == chapter_url)
+                {
+                    resolved = Some((update, position));
+                    break;
+                }
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let Some((update, position)) = resolved else {
+        return Err(match last_error {
+            Some(error) => PrepFailure::Bridge(error),
+            None => {
+                PrepFailure::Message(format!("no chapter with URL {chapter_url} in this series"))
+            }
+        });
+    };
+    let chapter = update.chapters[position].clone();
+    let pages = client
+        .get_page_list(jar, source_id, &chapter.url)
+        .await
+        .map_err(PrepFailure::Bridge)?;
+    if pages.is_empty() {
+        return Err(PrepFailure::Message(format!(
+            "chapter has no pages: {chapter_url}"
+        )));
+    }
+    let cover_url =
+        (!update.manga.thumbnail_url.trim().is_empty()).then(|| update.manga.thumbnail_url.clone());
+    let cover_fallback_url = if cover_url.is_some() {
+        pages.first().map(|page| page_image_url(page).to_owned())
+    } else {
+        match update.chapters.first() {
+            Some(first) if first.url == chapter.url => {
+                pages.first().map(|page| page_image_url(page).to_owned())
+            }
+            Some(first) => client
+                .get_page_list(jar, source_id, &first.url)
+                .await
+                .map_err(PrepFailure::Bridge)?
+                .first()
+                .map(|page| page_image_url(page).to_owned()),
+            None => None,
+        }
+    };
+    if cover_url.is_none() && cover_fallback_url.is_none() {
+        return Err(PrepFailure::Message(format!(
+            "no cover is available for {chapter_url}"
+        )));
+    }
+    Ok(ResolvedChapter {
+        update,
+        chapter,
+        pages,
+        cover_url,
+        cover_fallback_url,
+    })
+}
+
+fn failure_outcome(
+    job: &DownloadJob,
+    series: String,
+    chapter_number: f32,
+    failure: ChapterFailure,
+) -> ChapterOutcome {
+    ChapterOutcome {
+        job_id: job.id,
+        chapter_url: job.chapter_url.clone(),
+        source: job.source.clone(),
+        series,
+        chapter_number,
+        result: Err(failure),
+    }
+}
+
+fn is_fatal_bridge(error: &BridgeError) -> bool {
+    !matches!(
+        error,
+        BridgeError::Rejected { .. } | BridgeError::Cancelled { .. }
+    )
+}
+
+async fn resume_directory(path: Option<&str>) -> Option<PathBuf> {
+    let raw = path.filter(|value| !value.trim().is_empty())?;
+    let candidate = PathBuf::from(raw);
+    let check = candidate.clone();
+    match tokio::task::spawn_blocking(move || check.is_dir()).await {
+        Ok(true) => Some(candidate),
+        _ => None,
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "resume lookup, chapter resolution, and page download form one source group"
+)]
+async fn run_source_group(
+    jobs: Vec<DownloadJob>,
+    candidate: SourceCandidate,
+    context: DownloadContext,
+) -> Result<Vec<ChapterOutcome>, BridgeError> {
+    let Ok(_slot) = Arc::clone(&context.source_permits).acquire_owned().await else {
+        return Ok(Vec::new());
+    };
+    let store = match tokio::task::spawn_blocking({
+        let database = context.database.clone();
+        move || Store::open(database)
+    })
+    .await
+    {
+        Ok(Ok(store)) => Arc::new(Mutex::new(store)),
+        Ok(Err(error)) => {
+            let failure = ChapterFailure {
+                message: error.to_string(),
+                staging: None,
+                failed_pages: Vec::new(),
+            };
+            return Ok(jobs
+                .iter()
+                .map(|job| failure_outcome(job, String::new(), 0.0, failure.clone()))
+                .collect());
+        }
+        Err(error) => {
+            let failure = ChapterFailure {
+                message: error.to_string(),
+                staging: None,
+                failed_pages: Vec::new(),
+            };
+            return Ok(jobs
+                .iter()
+                .map(|job| failure_outcome(job, String::new(), 0.0, failure.clone()))
+                .collect());
+        }
+    };
+    let mut outcomes = Vec::new();
+    for job in jobs {
+        let handle = StoredJob {
+            store: Arc::clone(&store),
+            id: job.id,
+        };
+        let mut resume = resume_directory(job.staging_path.as_deref()).await;
+        if resume.is_none() {
+            let chapter_url = job.chapter_url.clone();
+            let source_id = job.source_id.clone();
+            let jar_path = job.jar_path.clone();
+            let prior = tokio::task::spawn_blocking({
+                let database = context.database.clone();
+                move || {
+                    let store = Store::open(database).map_err(|error| error.to_string())?;
+                    store
+                        .find_latest_job_staging(
+                            &chapter_url,
+                            source_id.as_deref(),
+                            jar_path.as_deref(),
+                        )
+                        .map_err(|error| error.to_string())
+                }
+            })
+            .await;
+            if let Ok(Ok(path)) = prior {
+                resume = resume_directory(path.as_deref()).await;
+            }
+        }
+        let resolved = match resolve_chapter(
+            &context.client,
+            Path::new(&candidate.jar_path),
+            &candidate.source.id,
+            &job.chapter_url,
+            &job.manga_url,
+        )
+        .await
+        {
+            Ok(resolved) => resolved,
+            Err(PrepFailure::Bridge(error)) if is_fatal_bridge(&error) => return Err(error),
+            Err(PrepFailure::Bridge(error)) => {
+                let message = error.to_string();
+                let _ = handle.fail(resume.as_deref(), 0, 0, &message).await;
+                outcomes.push(failure_outcome(
+                    &job,
+                    job.manga_url.clone(),
+                    0.0,
+                    ChapterFailure {
+                        message,
+                        staging: resume,
+                        failed_pages: Vec::new(),
+                    },
+                ));
+                continue;
+            }
+            Err(PrepFailure::Message(message)) => {
+                let _ = handle.fail(resume.as_deref(), 0, 0, &message).await;
+                outcomes.push(failure_outcome(
+                    &job,
+                    job.manga_url.clone(),
+                    0.0,
+                    ChapterFailure {
+                        message,
+                        staging: resume,
+                        failed_pages: Vec::new(),
+                    },
+                ));
+                continue;
+            }
+        };
+        let request = ChapterRequest {
+            output: context.output.clone(),
+            chapter_url: job.chapter_url.clone(),
+            source: job.source.clone(),
+            series_title: resolved.update.manga.title.clone(),
+            series_author: resolved.update.manga.author.clone(),
+            series_artist: resolved.update.manga.artist.clone(),
+            series_description: resolved.update.manga.description.clone(),
+            series_genre: resolved.update.manga.genre.clone(),
+            chapter_number: resolved.chapter.chapter_number,
+            chapter_name: resolved.chapter.name.clone(),
+            chapter_scanlator: resolved.chapter.scanlator.clone(),
+            page_urls: resolved
+                .pages
+                .iter()
+                .map(|page| page_image_url(page).to_owned())
+                .collect(),
+            cover_url: resolved.cover_url,
+            cover_fallback_url: resolved.cover_fallback_url,
+            resume_staging: resume,
+        };
+        let page_fetcher = Arc::clone(&context.fetcher);
+        let fetch = move |url: String| {
+            let fetcher = Arc::clone(&page_fetcher);
+            async move {
+                let limit_url = url.clone();
+                let bytes = match tokio::task::spawn_blocking(move || {
+                    fetcher.fetch(&url).map_err(|error| error.to_string())
+                })
+                .await
+                {
+                    Ok(Ok(bytes)) => bytes,
+                    Ok(Err(message)) => return Err(message),
+                    Err(error) => return Err(error.to_string()),
+                };
+                if bytes.len() > MAX_IMAGE_BYTES {
+                    return Err(format!("image exceeds the size limit: {limit_url}"));
+                }
+                Ok(bytes)
+            }
+        };
+        let result = download_chapter(
+            request,
+            context.padding_width,
+            fetch,
+            &handle,
+            context.retry.clone(),
+            Arc::clone(&context.page_permits),
+        )
+        .await;
+        outcomes.push(ChapterOutcome {
+            job_id: job.id,
+            chapter_url: job.chapter_url.clone(),
+            source: job.source.clone(),
+            series: resolved.update.manga.title.clone(),
+            chapter_number: resolved.chapter.chapter_number,
+            result,
+        });
+    }
+    Ok(outcomes)
+}
+
+fn chapter_json(outcome: &ChapterOutcome, result: &ChapterResult) -> Value {
+    json!({
+        "source": outcome.source,
+        "series": outcome.series,
+        "chapter": outcome.chapter_number,
+        "chapterUrl": outcome.chapter_url,
+        "path": result.path,
+        "cover": result.cover,
+        "pages": result.pages,
+        "job": outcome.job_id,
+    })
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "success and failure JSON shapes are emitted in one summary"
+)]
+fn emit_download_summary(
+    outcomes: &[ChapterOutcome],
+    json: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let succeeded: Vec<_> = outcomes
+        .iter()
+        .filter(|outcome| outcome.result.is_ok())
+        .collect();
+    let failed: Vec<_> = outcomes
+        .iter()
+        .filter(|outcome| outcome.result.is_err())
+        .collect();
+    let code = if failed.is_empty() {
+        0
+    } else if succeeded.is_empty() {
+        1
+    } else {
+        EXIT_PARTIAL_DOWNLOAD
+    };
+    let mut human = Vec::new();
+    for outcome in &succeeded {
+        if let Ok(result) = &outcome.result {
+            if let Some(warning) = &result.warning {
+                human.push(format!("warning: {warning}"));
+            }
+            human.push(format!(
+                "CHAPTER={} PATH={} COVER={} PAGES={}",
+                outcome.chapter_number,
+                result.path.display(),
+                result.cover.display(),
+                result.pages
+            ));
+        }
+    }
+    for outcome in &failed {
+        if let Err(failure) = &outcome.result {
+            human.push(format!(
+                "FAILED={} MESSAGE={}",
+                outcome.chapter_url, failure.message
+            ));
+        }
+    }
+    if human.is_empty() {
+        human.push("no chapters to download".to_owned());
+    }
+    let data = if json {
+        if failed.is_empty() {
+            if succeeded.len() == 1 {
+                let outcome = succeeded[0];
+                if let Ok(result) = &outcome.result {
+                    let mut object = chapter_json(outcome, result);
+                    object["ok"] = json!(true);
+                    object["command"] = json!("download");
+                    object
+                } else {
+                    json!({ "ok": true, "command": "download", "chapters": [] })
+                }
+            } else {
+                let chapters: Vec<_> = succeeded
+                    .iter()
+                    .filter_map(|outcome| {
+                        outcome
+                            .result
+                            .as_ref()
+                            .ok()
+                            .map(|result| chapter_json(outcome, result))
+                    })
+                    .collect();
+                json!({ "ok": true, "command": "download", "chapters": chapters })
+            }
+        } else {
+            let failures: Vec<_> = failed
+                .iter()
+                .filter_map(|outcome| {
+                    outcome.result.as_ref().err().map(|failure| {
+                        let mut item = chapter_json(
+                            outcome,
+                            &ChapterResult {
+                                path: PathBuf::new(),
+                                cover: PathBuf::new(),
+                                pages: 0,
+                                warning: None,
+                            },
+                        );
+                        item["message"] = json!(failure.message);
+                        if let Some(staging) = &failure.staging {
+                            item["staging"] = json!(staging);
+                        }
+                        item["failedPages"] = json!(failure.failed_pages);
+                        item
+                    })
+                })
+                .collect();
+            let successes: Vec<_> = succeeded
+                .iter()
+                .filter_map(|outcome| {
+                    outcome
+                        .result
+                        .as_ref()
+                        .ok()
+                        .map(|result| chapter_json(outcome, result))
+                })
+                .collect();
+            let Some((first, first_failure)) = failed.iter().find_map(|outcome| {
+                outcome
+                    .result
+                    .as_ref()
+                    .err()
+                    .map(|failure| (outcome, failure))
+            }) else {
+                return report_to(stdout, stderr, "no failed chapters", json, 1, "error");
+            };
+            let mut details = json!({
+                "job": first.job_id,
+                "chapterUrl": first.chapter_url,
+                "failed": failures,
+                "succeeded": successes,
+            });
+            if let Some(staging) = &first_failure.staging {
+                details["staging"] = json!(staging);
+            }
+            if !first_failure.failed_pages.is_empty() {
+                details["failedPages"] = json!(first_failure.failed_pages);
+            }
+            let message = if code == EXIT_PARTIAL_DOWNLOAD {
+                "some chapters failed".to_owned()
+            } else {
+                first_failure.message.clone()
+            };
+            json!({
+                "ok": false,
+                "code": if code == EXIT_PARTIAL_DOWNLOAD { "partial_download" } else { "error" },
+                "message": message,
+                "details": details,
+            })
+        }
+    } else {
+        Value::Null
+    };
+    let written = if json {
+        let _ = writeln!(stderr, "{}", human.join("\n"));
+        writeln!(stdout, "{data}")
+    } else {
+        writeln!(stdout, "{}", human.join("\n"))
+    };
+    match written {
+        Ok(()) => code,
+        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    }
+}
+
+/// Arguments supplied to the download queue.
+pub(crate) struct DownloadOptions<'a> {
+    /// Chapter URL requested by the caller, when one was supplied.
+    pub(crate) url: Option<&'a str>,
+    /// Source id or name that limits resolution.
+    pub(crate) selector: Option<&'a str>,
+    /// Output directory chosen by the caller.
+    pub(crate) output: &'a Path,
+    /// Minimum digit count of the integer part of the Chapter number.
+    pub(crate) padding_width: usize,
+    /// Comma-separated page retry delays in seconds.
+    pub(crate) retry_delays: &'a str,
+    /// Directory that holds metadata.
+    pub(crate) data_dir: &'a Path,
+    /// Factory used to start the bridge.
+    pub(crate) factory: SpawnTransport,
+    /// Whether stdout carries exactly one JSON object.
+    pub(crate) json: bool,
+    /// Whether to suppress NDJSON progress notices.
+    pub(crate) no_progress: bool,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "queue setup, source grouping, and concurrent chapter runs form one download"
+)]
+pub(crate) async fn run_download(
+    options: DownloadOptions<'_>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let DownloadOptions {
+        url,
+        selector,
+        output,
+        padding_width,
+        retry_delays,
+        data_dir,
+        factory,
+        json,
+        no_progress,
+    } = options;
+    if padding_width == 0 {
+        return report_to(
+            stdout,
+            stderr,
+            "padding width must be positive",
+            json,
+            EXIT_USAGE,
+            "usage",
+        );
+    }
+    let delays = match parse_retry_delays(retry_delays) {
+        Ok(delays) => delays,
+        Err(message) => return report_to(stdout, stderr, &message, json, EXIT_USAGE, "usage"),
+    };
+    let database = data_dir.join(DATABASE_FILE);
+    let prepared = tokio::task::spawn_blocking({
+        let database = database.clone();
+        move || prepare_download(&database)
+    })
+    .await;
+    let (installed, declared) = match prepared {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(message)) => return report_to(stdout, stderr, &message, json, 1, "error"),
+        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    };
+    if let Some(version) = declared
+        .iter()
+        .find(|version| !library_version_supported(version))
+    {
+        return report_to(
+            stdout,
+            stderr,
+            &format!("extension library version {version} is not supported"),
+            json,
+            1,
+            "error",
+        );
+    }
+
+    let (sink, mut receiver) = mpsc::channel(NOTIFICATION_QUEUE);
+    let client =
+        match connect_client(factory, declared.first().map(String::as_str), Some(sink)).await {
+            Ok(client) => Arc::new(client),
+            Err(error) => {
+                drain_notifications(&mut receiver, stderr, no_progress);
+                return report_to(
+                    stdout,
+                    stderr,
+                    &error.to_string(),
+                    json,
+                    EXIT_BRIDGE_UNAVAILABLE,
+                    "bridge_unavailable",
+                );
+            }
+        };
+    let mut closed = false;
+    let catalog_result = {
+        let catalog_task = source_catalog(&client, &installed);
+        tokio::pin!(catalog_task);
+        loop {
+            tokio::select! {
+                notice = receiver.recv(), if !closed => match notice {
+                    Some(notice) => write_notification(&notice, stderr, no_progress),
+                    None => closed = true,
+                },
+                result = &mut catalog_task => break result,
+            }
+        }
+    };
+    let (catalog, warnings) = match catalog_result {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            drain_notifications(&mut receiver, stderr, no_progress);
+            return report_to(
+                stdout,
+                stderr,
+                &error.to_string(),
+                json,
+                EXIT_BRIDGE_UNAVAILABLE,
+                "bridge_unavailable",
+            );
+        }
+    };
+    for warning in warnings {
+        let _ = writeln!(stderr, "warning: {warning}");
+        let _ = stderr.flush();
+    }
+
+    if let Some(url) = url {
+        let matches: Vec<_> = catalog
+            .iter()
+            .filter(|candidate| match selector {
+                Some(value) => {
+                    candidate.source.id == value
+                        || candidate.source.name.eq_ignore_ascii_case(value)
+                }
+                None => true,
+            })
+            .cloned()
+            .collect();
+        if matches.len() > 1 {
+            let candidates: Vec<_> = matches
+                .iter()
+                .map(|candidate| format!("{} ({})", candidate.source.name, candidate.source.id))
+                .collect();
+            drain_notifications(&mut receiver, stderr, no_progress);
+            return report_to(
+                stdout,
+                stderr,
+                &format!(
+                    "source is ambiguous; pass --source with one of: {}",
+                    candidates.join(", ")
+                ),
+                json,
+                1,
+                "error",
+            );
+        }
+        let Some(candidate) = matches.into_iter().next() else {
+            let message = match selector {
+                Some(value) => format!("no source matches {value}"),
+                None => "no source is available; install an extension first".to_owned(),
+            };
+            let (code, error_code) = match selector {
+                Some(_) => (EXIT_USAGE, "usage"),
+                None => (1, "error"),
+            };
+            drain_notifications(&mut receiver, stderr, no_progress);
+            return report_to(stdout, stderr, &message, json, code, error_code);
+        };
+        let manga_url = series_url_candidate(url);
+        let enqueued = tokio::task::spawn_blocking({
+            let database = database.clone();
+            let chapter_url = url.to_owned();
+            let candidate = candidate.clone();
+            move || enqueue_job(&database, &chapter_url, &manga_url, &candidate)
+        })
+        .await;
+        match enqueued {
+            Ok(Ok(_)) => {}
+            Ok(Err(message)) => {
+                drain_notifications(&mut receiver, stderr, no_progress);
+                return report_to(stdout, stderr, &message, json, 1, "error");
+            }
+            Err(error) => {
+                drain_notifications(&mut receiver, stderr, no_progress);
+                return report_to(stdout, stderr, &error.to_string(), json, 1, "error");
+            }
+        }
+    }
+
+    let queued = tokio::task::spawn_blocking({
+        let database = database.clone();
+        move || {
+            let store = Store::open(database).map_err(|error| error.to_string())?;
+            store
+                .find_unfinished_jobs()
+                .map_err(|error| error.to_string())
+        }
+    })
+    .await;
+    let jobs = match queued {
+        Ok(Ok(jobs)) => jobs,
+        Ok(Err(message)) => return report_to(stdout, stderr, &message, json, 1, "error"),
+        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    };
+    let mut groups: HashMap<(String, String), (SourceCandidate, Vec<DownloadJob>)> = HashMap::new();
+    let mut outcomes = Vec::new();
+    for job in jobs {
+        let candidate = if let (Some(id), Some(jar)) = (&job.source_id, &job.jar_path) {
+            catalog
+                .iter()
+                .find(|candidate| candidate.source.id == *id && candidate.jar_path == *jar)
+        } else {
+            let matches: Vec<_> = catalog
+                .iter()
+                .filter(|candidate| candidate.source.name == job.source)
+                .collect();
+            (matches.len() == 1).then_some(matches[0])
+        };
+        if let Some(candidate) = candidate {
+            let key = (
+                job.source_id
+                    .clone()
+                    .unwrap_or_else(|| candidate.source.id.clone()),
+                job.jar_path
+                    .clone()
+                    .unwrap_or_else(|| candidate.jar_path.clone()),
+            );
+            let group = groups
+                .entry(key)
+                .or_insert_with(|| (candidate.clone(), Vec::new()));
+            group.1.push(job);
+        } else {
+            let message = format!("no source is available for {}", job.source);
+            let failure = ChapterFailure {
+                message: message.clone(),
+                staging: job.staging_path.as_ref().map(PathBuf::from),
+                failed_pages: Vec::new(),
+            };
+            let record = tokio::task::spawn_blocking({
+                let database = database.clone();
+                let id = job.id;
+                let staging = job.staging_path.clone().unwrap_or_default();
+                move || {
+                    let store = Store::open(database).map_err(|error| error.to_string())?;
+                    store
+                        .fail_job(id, &staging, 0, 0, &message)
+                        .map_err(|error| error.to_string())
+                }
+            })
+            .await;
+            if let Ok(Err(message)) = record {
+                let _ = writeln!(stderr, "warning: {message}");
+            }
+            outcomes.push(failure_outcome(&job, job.manga_url.clone(), 0.0, failure));
+        }
+    }
+
+    let context = DownloadContext {
+        client,
+        fetcher: Arc::new(HttpFetcher),
+        database,
+        output: output.to_path_buf(),
+        padding_width,
+        source_permits: Arc::new(Semaphore::new(MAX_ACTIVE_SOURCES)),
+        page_permits: Arc::new(Semaphore::new(PAGE_CONCURRENCY)),
+        retry: Retry::new(delays),
+    };
+    let mut tasks = JoinSet::new();
+    for (_name, (candidate, jobs)) in groups {
+        tasks.spawn(run_source_group(jobs, candidate, context.clone()));
+    }
+    let mut fatal: Option<BridgeError> = None;
+    while !tasks.is_empty() {
+        tokio::select! {
+            notice = receiver.recv(), if !closed => match notice {
+                Some(notice) => write_notification(&notice, stderr, no_progress),
+                None => closed = true,
+            },
+            result = tasks.join_next(), if !tasks.is_empty() => match result {
+                Some(Ok(Ok(mut rows))) => outcomes.append(&mut rows),
+                Some(Ok(Err(error))) => fatal = Some(error),
+                Some(Err(error)) => fatal = Some(BridgeError::Protocol(error.to_string())),
+                None => {}
+            },
+        }
+    }
+    drain_notifications(&mut receiver, stderr, no_progress);
+    if let Some(error) = fatal {
+        return report_to(
+            stdout,
+            stderr,
+            &error.to_string(),
+            json,
+            EXIT_BRIDGE_UNAVAILABLE,
+            "bridge_unavailable",
+        );
+    }
+    emit_download_summary(&outcomes, json, stdout, stderr)
+}

@@ -669,7 +669,7 @@ async fn image_server_with_counter(
 fn queue_run_with_delays(data_dir: &Path, output: &Path, delays: &str) -> Cli {
     let mut cli = queue_run(data_dir, output);
     if let Command::Download { retry_delays, .. } = &mut cli.command {
-        *retry_delays = delays.to_owned();
+        delays.clone_into(retry_delays);
     }
     cli
 }
@@ -746,7 +746,7 @@ async fn concurrency_server(
     (format!("http://{address}"), handle)
 }
 
-fn multi_page_factory(base: &str, spec: Spec, chapters: &[String]) -> SpawnTransport {
+fn multi_page_factory(base: &str, spec: &Spec, chapters: &[String]) -> SpawnTransport {
     let base = base.to_owned();
     let spec = spec.clone();
     let chapters = chapters.to_vec();
@@ -834,7 +834,7 @@ async fn two_chapters_share_one_five_page_limit() {
     let output = dir.join("out");
     let task = run(
         queue_run(&dir, &output),
-        multi_page_factory(&base, spec, &[second]),
+        multi_page_factory(&base, &spec, &[second]),
     );
     tokio::pin!(task);
     for _ in 0..5 {
@@ -941,7 +941,7 @@ async fn a_failed_rpc_keeps_the_other_chapters_in_the_same_run() {
     );
 }
 
-fn failing_fallback_factory(base: &str, spec: Spec) -> SpawnTransport {
+fn failing_fallback_factory(base: &str, spec: &Spec) -> SpawnTransport {
     let base = base.to_owned();
     let spec = spec.clone();
     respond::responding_with(
@@ -994,7 +994,7 @@ async fn a_usable_thumbnail_does_not_need_the_fallback_page_list() {
     let output = dir.join("out");
     let (code, stdout, stderr) = run(
         queue_run(&dir, &output),
-        failing_fallback_factory(&base, spec),
+        failing_fallback_factory(&base, &spec),
     )
     .await;
     server.abort();
@@ -1226,12 +1226,16 @@ async fn a_cover_failure_does_not_duplicate_the_archive_on_rerun() {
         .expect("read series directory")
         .filter_map(Result::ok)
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".cbz"))
+        .filter(|name| {
+            std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("cbz"))
+        })
         .collect();
     assert_eq!(archives, ["Chapter 002.cbz"]);
 }
 
-fn noisy_factory(base: &str, spec: Spec) -> SpawnTransport {
+fn noisy_factory(base: &str, spec: &Spec) -> SpawnTransport {
     let base = base.to_owned();
     let spec = spec.clone();
     Box::new(move || {
@@ -1312,7 +1316,7 @@ async fn notices_emitted_during_source_discovery_reach_stderr() {
             .expect("queue chapter");
     }
     let output = dir.join("out");
-    let (code, stdout, stderr) = run(queue_run(&dir, &output), noisy_factory(&base, spec)).await;
+    let (code, stdout, stderr) = run(queue_run(&dir, &output), noisy_factory(&base, &spec)).await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
@@ -1323,6 +1327,10 @@ async fn notices_emitted_during_source_discovery_reach_stderr() {
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "gated-server setup, queueing, and grouping assertions form one rename scenario"
+)]
 #[tokio::test]
 async fn a_source_rename_between_queue_and_run_keeps_one_group() {
     let dir = test_dir("renamed-source");

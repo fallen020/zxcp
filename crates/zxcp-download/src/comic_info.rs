@@ -2,6 +2,8 @@
 
 //! ComicInfo.xml metadata for a downloaded Chapter.
 
+use std::fmt::Write as _;
+
 /// Series fields carried into ComicInfo.xml.
 #[derive(Debug, Clone, Copy)]
 pub struct ComicSeries<'a> {
@@ -43,7 +45,7 @@ pub fn comic_info_xml(series: &ComicSeries<'_>, chapter: &ComicChapter<'_>) -> S
         ("Genre", series.genre),
         ("Scanlator", chapter.scanlator),
     ] {
-        xml.push_str(&format!("  <{tag}>{}</{tag}>\n", escape(value)));
+        let _ = writeln!(xml, "  <{tag}>{}</{tag}>", escape(value));
     }
     xml.push_str("</ComicInfo>\n");
     xml

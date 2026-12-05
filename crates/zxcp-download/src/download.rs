@@ -219,7 +219,10 @@ fn existing_pages(staging: &Path, total: usize) -> HashMap<usize, &'static str> 
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if name.ends_with(".part") {
+        if Path::new(&name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
+        {
             continue;
         }
         let number =
@@ -474,6 +477,10 @@ where
 ///
 /// Returns [`ChapterFailure`] when staging, Cover, archive, or publication fails. The job is
 /// marked as failed before returning and the staging directory is kept for a later resume.
+#[expect(
+    clippy::too_many_lines,
+    reason = "staging, page downloads, cover, and archive publication form one chapter download"
+)]
 pub async fn download_chapter<F, Fut, J>(
     request: ChapterRequest,
     padding_width: usize,
@@ -687,27 +694,30 @@ mod tests {
     struct Recorder;
 
     impl super::JobHandle for Recorder {
-        async fn start(&self, _staging: &Path) -> Result<(), String> {
-            Ok(())
+        fn start(
+            &self,
+            _staging: &Path,
+        ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+            std::future::ready(Ok(()))
         }
 
-        async fn finish(
+        fn finish(
             &self,
             _staging: &Path,
             _total: usize,
             _downloaded: usize,
-        ) -> Result<(), String> {
-            Ok(())
+        ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+            std::future::ready(Ok(()))
         }
 
-        async fn fail(
+        fn fail(
             &self,
             _staging: Option<&Path>,
             _total: usize,
             _downloaded: usize,
             _error: &str,
-        ) -> Result<(), String> {
-            Ok(())
+        ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+            std::future::ready(Ok(()))
         }
     }
 

@@ -578,7 +578,10 @@ fn a_repository_removal_without_installed_extensions_needs_no_confirmation() {
     let data: Value = serde_json::from_slice(&output.stdout).expect("stdout is one JSON object");
     assert_eq!(data["command"], "repo remove");
     let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
-    assert!(store.list_repositories().expect("list").is_empty());
+    assert_eq!(
+        store.list_repositories().expect("list"),
+        [] as [zxcp_ext::Repository; 0]
+    );
 }
 
 #[test]
@@ -731,7 +734,10 @@ async fn removing_a_repository_keeps_installed_extensions_after_confirmation() {
     let data = parse_json(&stdout);
     assert_eq!(data["removedInstalledExtensions"], 1);
     let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
-    assert!(store.list_repositories().expect("list").is_empty());
+    assert_eq!(
+        store.list_repositories().expect("list"),
+        [] as [zxcp_ext::Repository; 0]
+    );
     let installed = store
         .find_installed("dev.example.alpha")
         .expect("find installed")
@@ -776,7 +782,10 @@ async fn yes_bypasses_the_repository_removal_confirmation() {
 
     assert_eq!(code, 0, "stderr: {stderr}");
     let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
-    assert!(store.list_repositories().expect("list").is_empty());
+    assert_eq!(
+        store.list_repositories().expect("list"),
+        [] as [zxcp_ext::Repository; 0]
+    );
     assert!(
         store
             .find_installed("dev.example.alpha")

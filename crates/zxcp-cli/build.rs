@@ -21,7 +21,7 @@ fn main() {
         std::process::exit(1);
     }
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=src/lib.rs");
+    println!("cargo:rerun-if-changed=src");
 }
 
 fn global_args() -> [Arg; 8] {
@@ -86,155 +86,178 @@ fn command_tree() -> Command {
         .args(global_args())
         .subcommands([
             Command::new("handshake").about("Check that the source runtime is available"),
-            Command::new("repo")
-                .about("Manage configured repositories")
-                .subcommand(
-                    Command::new("add")
-                        .about("Add a repository by index URL or by base URL")
-                        .arg(
-                            Arg::new("url").value_name("URL").help(
-                                "Published index URL, or a base URL that publishes `index.pb`",
-                            ),
-                        ),
-                )
-                .subcommand(Command::new("list").about("List configured repositories"))
-                .subcommand(
-                    Command::new("update")
-                        .about("Refetch the index of every configured repository"),
-                )
-                .subcommand(
-                    Command::new("remove")
-                        .about("Remove a configured repository")
-                        .arg(
-                            Arg::new("name")
-                                .value_name("NAME")
-                                .help("Name of the repository to remove"),
-                        ),
-                ),
-            Command::new("ext")
-                .about("Browse the extensions published by stored repositories")
-                .subcommand(
-                    Command::new("list").about("List every extension from the stored indexes"),
-                )
-                .subcommand(
-                    Command::new("search")
-                        .about("Find extensions by name or source name")
-                        .arg(
-                            Arg::new("query")
-                                .value_name("QUERY")
-                                .help("Text to match, ignoring case"),
-                        ),
-                )
-                .subcommand(
-                    Command::new("install")
-                        .about("Download and verify the JAR artifact published for a package")
-                        .arg(
-                            Arg::new("package")
-                                .value_name("PACKAGE")
-                                .help("Package identifier from a stored index"),
-                        ),
-                )
-                .subcommand(
-                    Command::new("info")
-                        .about("List the Sources provided by an installed Extension")
-                        .arg(
-                            Arg::new("package")
-                                .value_name("PACKAGE")
-                                .help("Package identifier of the installed Extension"),
-                        ),
-                )
-                .subcommand(
-                    Command::new("update")
-                        .about("Replace an installed Extension with its published version")
-                        .arg(
-                            Arg::new("package")
-                                .value_name("PACKAGE")
-                                .help("Package identifier to update; omitted with `--all`"),
-                        )
-                        .arg(
-                            Arg::new("all")
-                                .long("all")
-                                .action(ArgAction::SetTrue)
-                                .help("Update every installed Extension"),
-                        ),
-                )
-                .subcommand(
-                    Command::new("remove")
-                        .about("Remove an installed Extension and its JAR artifact")
-                        .arg(
-                            Arg::new("package")
-                                .value_name("PACKAGE")
-                                .help("Package identifier of the installed Extension"),
-                        ),
-                ),
-            Command::new("manga")
-                .about("Read the details and chapters of one series")
+            repo_command(),
+            ext_command(),
+            manga_command(),
+            download_command(),
+            search_command(),
+            jre_command(),
+            completions_command(),
+        ])
+}
+
+fn repo_command() -> Command {
+    Command::new("repo")
+        .about("Manage configured repositories")
+        .subcommand(
+            Command::new("add")
+                .about("Add a repository by index URL or by base URL")
                 .arg(
                     Arg::new("url")
                         .value_name("URL")
-                        .help("Series URL published by a source"),
-                )
-                .arg(source_selector()),
-            Command::new("download")
-                .about("Download queued Chapters into CBZ archives")
-                .arg(
-                    Arg::new("url")
-                        .value_name("URL")
-                        .help("Chapter URL published by a source; omit to resume unfinished jobs"),
-                )
-                .arg(source_selector())
-                .arg(
-                    Arg::new("output")
-                        .short('o')
-                        .long("output")
-                        .value_name("DIR")
-                        .help("Directory that receives the source and series folders"),
-                )
-                .arg(
-                    Arg::new("padding_width")
-                        .long("padding-width")
-                        .value_name("N")
-                        .default_value("3")
-                        .help("Minimum digit count of the chapter number's integer part"),
-                )
-                .arg(
-                    Arg::new("retry_delays")
-                        .long("retry-delays")
-                        .value_name("S,S,S")
-                        .default_value("2,4,8")
-                        .help("Seconds to wait between page attempts, in order"),
+                        .help("Published index URL, or a base URL that publishes `index.pb`"),
                 ),
+        )
+        .subcommand(Command::new("list").about("List configured repositories"))
+        .subcommand(
+            Command::new("update").about("Refetch the index of every configured repository"),
+        )
+        .subcommand(
+            Command::new("remove")
+                .about("Remove a configured repository")
+                .arg(
+                    Arg::new("name")
+                        .value_name("NAME")
+                        .help("Name of the repository to remove"),
+                ),
+        )
+}
+
+fn ext_command() -> Command {
+    Command::new("ext")
+        .about("Browse the extensions published by stored repositories")
+        .subcommand(Command::new("list").about("List every extension from the stored indexes"))
+        .subcommand(
             Command::new("search")
-                .about("Search installed Sources for Series matching a query")
+                .about("Find extensions by name or source name")
                 .arg(
                     Arg::new("query")
                         .value_name("QUERY")
-                        .help("Text to match in Series titles"),
-                )
-                .arg(source_selector())
-                .arg(
-                    Arg::new("filters")
-                        .long("filter")
-                        .value_name("NAME=VALUE")
-                        .action(ArgAction::Append)
-                        .help("Filter as `NAME=VALUE`; repeat for several filters"),
+                        .help("Text to match, ignoring case"),
                 ),
-            Command::new("jre")
-                .about("Manage a runtime installed by the CLI")
-                .subcommand(
-                    Command::new("install").about("Download and install a managed Java runtime"),
-                )
-                .subcommand(Command::new("list").about("Show the installed managed runtime"))
-                .subcommand(Command::new("remove").about("Remove the installed managed runtime")),
-            Command::new("completions")
-                .about("Generate a shell completion script")
+        )
+        .subcommand(
+            Command::new("install")
+                .about("Download and verify the JAR artifact published for a package")
                 .arg(
-                    Arg::new("shell")
-                        .value_name("SHELL")
-                        .value_parser(["bash", "elvish", "fish", "powershell", "zsh"])
-                        .help("Shell to generate a completion script for"),
+                    Arg::new("package")
+                        .value_name("PACKAGE")
+                        .help("Package identifier from a stored index"),
                 ),
-        ])
+        )
+        .subcommand(
+            Command::new("info")
+                .about("List the Sources provided by an installed Extension")
+                .arg(
+                    Arg::new("package")
+                        .value_name("PACKAGE")
+                        .help("Package identifier of the installed Extension"),
+                ),
+        )
+        .subcommand(
+            Command::new("update")
+                .about("Replace an installed Extension with its published version")
+                .arg(
+                    Arg::new("package")
+                        .value_name("PACKAGE")
+                        .help("Package identifier to update; omitted with `--all`"),
+                )
+                .arg(
+                    Arg::new("all")
+                        .long("all")
+                        .action(ArgAction::SetTrue)
+                        .help("Update every installed Extension"),
+                ),
+        )
+        .subcommand(
+            Command::new("remove")
+                .about("Remove an installed Extension and its JAR artifact")
+                .arg(
+                    Arg::new("package")
+                        .value_name("PACKAGE")
+                        .help("Package identifier of the installed Extension"),
+                ),
+        )
+}
+
+fn manga_command() -> Command {
+    Command::new("manga")
+        .about("Read the details and chapters of one series")
+        .arg(
+            Arg::new("url")
+                .value_name("URL")
+                .help("Series URL published by a source"),
+        )
+        .arg(source_selector())
+}
+
+fn download_command() -> Command {
+    Command::new("download")
+        .about("Download queued Chapters into CBZ archives")
+        .arg(
+            Arg::new("url")
+                .value_name("URL")
+                .help("Chapter URL published by a source; omit to resume unfinished jobs"),
+        )
+        .arg(source_selector())
+        .arg(
+            Arg::new("output")
+                .short('o')
+                .long("output")
+                .value_name("DIR")
+                .help("Directory that receives the source and series folders"),
+        )
+        .arg(
+            Arg::new("padding_width")
+                .long("padding-width")
+                .value_name("N")
+                .default_value("3")
+                .help("Minimum digit count of the chapter number's integer part"),
+        )
+        .arg(
+            Arg::new("retry_delays")
+                .long("retry-delays")
+                .value_name("S,S,S")
+                .default_value("2,4,8")
+                .help("Seconds to wait between page attempts, in order"),
+        )
+}
+
+fn search_command() -> Command {
+    Command::new("search")
+        .about("Search installed Sources for Series matching a query")
+        .arg(
+            Arg::new("query")
+                .value_name("QUERY")
+                .help("Text to match in Series titles"),
+        )
+        .arg(source_selector())
+        .arg(
+            Arg::new("filters")
+                .long("filter")
+                .value_name("NAME=VALUE")
+                .action(ArgAction::Append)
+                .help("Filter as `NAME=VALUE`; repeat for several filters"),
+        )
+}
+
+fn jre_command() -> Command {
+    Command::new("jre")
+        .about("Manage a runtime installed by the CLI")
+        .subcommand(Command::new("install").about("Download and install a managed Java runtime"))
+        .subcommand(Command::new("list").about("Show the installed managed runtime"))
+        .subcommand(Command::new("remove").about("Remove the installed managed runtime"))
+}
+
+fn completions_command() -> Command {
+    Command::new("completions")
+        .about("Generate a shell completion script")
+        .arg(
+            Arg::new("shell")
+                .value_name("SHELL")
+                .value_parser(["bash", "elvish", "fish", "powershell", "zsh"])
+                .help("Shell to generate a completion script for"),
+        )
 }
 
 #[cfg(test)]

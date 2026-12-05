@@ -46,17 +46,17 @@ impl JobHandle for RecordingJob {
         }
     }
 
-    async fn finish(
+    fn finish(
         &self,
         _staging: &Path,
         _total: usize,
         _downloaded: usize,
-    ) -> Result<(), String> {
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
         self.states
             .lock()
             .expect("recording is usable")
             .push("downloaded".to_owned());
-        Ok(())
+        std::future::ready(Ok(()))
     }
 
     fn fail(
