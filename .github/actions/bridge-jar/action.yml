@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Build bridge JAR
+description: Set up Java and build the bridge JAR
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Java
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+      with:
+        distribution: temurin
+        java-version: "21"
+        cache: gradle
+    - name: Build bridge JAR
+      shell: bash
+      run: |
+        case "$(uname -s)" in
+          MINGW*|MSYS*|CYGWIN*) python scripts/build-bridge.py ;;
+          *)
+            if command -v python3 >/dev/null 2>&1; then
+              python3 scripts/build-bridge.py
+            else
+              python scripts/build-bridge.py
+            fi
+            ;;
+        esac

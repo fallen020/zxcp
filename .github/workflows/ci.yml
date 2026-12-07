@@ -1,0 +1,301 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CI
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  changes:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      rust: ${{ steps.changes.outputs.rust }}
+      python: ${{ steps.changes.outputs.python }}
+      jvm: ${{ steps.changes.outputs.jvm }}
+      ci: ${{ steps.changes.outputs.ci }}
+      rust_paths: ${{ steps.changes.outputs.rust_paths }}
+      python_paths: ${{ steps.changes.outputs.python_paths }}
+      jvm_paths: ${{ steps.changes.outputs.jvm_paths }}
+      ci_paths: ${{ steps.changes.outputs.ci_paths }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Compute changed areas
+        id: changes
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          base="${BASE_SHA:-}"
+          zero="0000000000000000000000000000000000000000"
+          rust=false
+          python=false
+          jvm=false
+          ci=false
+          rust_paths=""
+          python_paths=""
+          jvm_paths=""
+          ci_paths=""
+          if [ -z "$base" ] || [ "$base" = "$zero" ] || ! git rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
+            echo "note: base unavailable; treating all areas as changed"
+            rust=true
+            python=true
+            jvm=true
+            ci=true
+            rust_paths="(all areas; base unavailable)"$'\n'
+            python_paths="(all areas; base unavailable)"$'\n'
+            jvm_paths="(all areas; base unavailable)"$'\n'
+            ci_paths="(all areas; base unavailable)"$'\n'
+          else
+            files="$(git diff --name-only --no-renames "$base" HEAD)"
+            while IFS= read -r file; do
+              case "$file" in
+                crates/*|.cargo/*|Cargo.toml|Cargo.lock|rustfmt.toml|rust-toolchain.toml|clippy.toml|deny.toml) rust=true; rust_paths="${rust_paths}${file}"$'\n' ;;
+                scripts/build-bridge.py) python=true; jvm=true; python_paths="${python_paths}${file}"$'\n'; jvm_paths="${jvm_paths}${file}"$'\n' ;;
+                scripts/check.py) python=true; rust=true; jvm=true; python_paths="${python_paths}${file}"$'\n'; rust_paths="${rust_paths}${file}"$'\n'; jvm_paths="${jvm_paths}${file}"$'\n' ;;
+                scripts/*) python=true; python_paths="${python_paths}${file}"$'\n' ;;
+                bridge-jvm/*) jvm=true; jvm_paths="${jvm_paths}${file}"$'\n' ;;
+                .github/*|dist-workspace.toml) ci=true; ci_paths="${ci_paths}${file}"$'\n' ;;
+              esac
+            done <<< "$files"
+          fi
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "python=$python" >> "$GITHUB_OUTPUT"
+          echo "jvm=$jvm" >> "$GITHUB_OUTPUT"
+          echo "ci=$ci" >> "$GITHUB_OUTPUT"
+          delimiter="zxcp-delim-${RANDOM}-${RANDOM}-$$"
+          {
+            echo "rust_paths<<${delimiter}"
+            printf '%s' "$rust_paths"
+            echo "${delimiter}"
+            echo "python_paths<<${delimiter}"
+            printf '%s' "$python_paths"
+            echo "${delimiter}"
+            echo "jvm_paths<<${delimiter}"
+            printf '%s' "$jvm_paths"
+            echo "${delimiter}"
+            echo "ci_paths<<${delimiter}"
+            printf '%s' "$ci_paths"
+            echo "${delimiter}"
+          } >> "$GITHUB_OUTPUT"
+          echo "rust=$rust python=$python jvm=$jvm ci=$ci"
+
+  bridge:
+    name: bridge-jar
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' || needs.changes.outputs.jvm == 'true' || needs.changes.outputs.ci == 'true' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/bridge-jar
+      - name: Upload bridge JAR
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bridge-jar
+          path: bridge-jvm/build/libs/bridge.jar
+          if-no-files-found: error
+
+  bridge-windows:
+    name: bridge-jar-windows
+    needs: changes
+    if: ${{ needs.changes.outputs.jvm == 'true' || needs.changes.outputs.ci == 'true' }}
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/bridge-jar
+      - name: Verify bridge JAR
+        shell: bash
+        run: test -f bridge-jvm/build/libs/bridge.jar
+      - name: Build bridge JAR from a spaced path
+        shell: bash
+        run: |
+          spaced="$RUNNER_TEMP/zxcp spaced checkout"
+          mkdir -p "$spaced"
+          cp -R . "$spaced/"
+          cd "$spaced"
+          python scripts/build-bridge.py
+          test -f bridge-jvm/build/libs/bridge.jar
+
+  build:
+    name: ${{ matrix.target }}
+    needs:
+      - changes
+      - bridge
+    if: ${{ needs.bridge.result == 'success' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.jvm == 'true' || needs.changes.outputs.ci == 'true') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2022
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Download bridge JAR
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: bridge-jar
+          path: bridge-jvm/build/libs
+      - name: Verify bridge JAR
+        shell: bash
+        run: test -f bridge-jvm/build/libs/bridge.jar
+      - name: Add Rust target
+        shell: bash
+        run: rustup target add "${{ matrix.target }}"
+      - name: Record Rust version
+        id: rustc
+        shell: bash
+        run: echo "value=$(rustc -vV | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - name: Cache Rust build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            target/${{ matrix.target }}
+          key: cargo-build-${{ runner.os }}-${{ matrix.target }}-${{ steps.rustc.outputs.value }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'crates/**/*.rs', '.cargo/config.toml', 'rust-toolchain.toml', 'bridge-jvm/**/*.kt', 'bridge-jvm/**/*.kts', 'bridge-jvm/**/*.properties') }}
+          restore-keys: |
+            cargo-build-${{ runner.os }}-${{ matrix.target }}-${{ steps.rustc.outputs.value }}-
+      - name: Build workspace
+        run: cargo build --workspace --locked --target "${{ matrix.target }}"
+      - name: Test workspace
+        run: cargo test --workspace --locked --target "${{ matrix.target }}"
+
+  verification:
+    name: verification
+    needs:
+      - changes
+      - bridge
+    if: ${{ always() && needs.changes.result == 'success' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true' || needs.changes.outputs.jvm == 'true' || needs.changes.outputs.ci == 'true') }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate workflow YAML
+        shell: bash
+        run: ruby -ryaml -e 'ARGV.each { |f| YAML.load_file(f); puts "OK #{f}" }' .github/workflows/*.yml .github/build-setup.yml .github/actions/bridge-jar/action.yml
+      - name: Install dist
+        if: ${{ needs.changes.outputs.ci == 'true' || needs.changes.outputs.rust == 'true' }}
+        shell: bash
+        run: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh | sh"
+      - name: Check generated workflow
+        if: ${{ needs.changes.outputs.ci == 'true' || needs.changes.outputs.rust == 'true' }}
+        shell: bash
+        run: dist generate --check
+      - name: Plan release
+        if: ${{ needs.changes.outputs.ci == 'true' || needs.changes.outputs.rust == 'true' }}
+        shell: bash
+        run: dist plan
+      - name: Set up Java 21
+        if: ${{ needs.changes.outputs.jvm == 'true' }}
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+      - name: Record Rust version
+        if: ${{ needs.changes.outputs.rust == 'true' }}
+        id: rustc
+        shell: bash
+        run: echo "value=$(rustc -vV | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - name: Cache Rust build
+        if: ${{ needs.changes.outputs.rust == 'true' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            target
+          key: cargo-verify-${{ runner.os }}-x86_64-unknown-linux-gnu-${{ steps.rustc.outputs.value }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'crates/**/*.rs', '.cargo/config.toml', 'rust-toolchain.toml', 'bridge-jvm/**/*.kt', 'bridge-jvm/**/*.kts', 'bridge-jvm/**/*.properties') }}
+          restore-keys: |
+            cargo-verify-${{ runner.os }}-x86_64-unknown-linux-gnu-${{ steps.rustc.outputs.value }}-
+      - name: Set up uv
+        if: ${{ needs.changes.outputs.python == 'true' }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          enable-cache: true
+          cache-suffix: "ruff-0.17.6"
+      - name: Download bridge JAR
+        if: ${{ needs.changes.outputs.rust == 'true' || needs.changes.outputs.jvm == 'true' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: bridge-jar
+          path: bridge-jvm/build/libs
+      - name: Verify bridge JAR
+        if: ${{ needs.changes.outputs.rust == 'true' || needs.changes.outputs.jvm == 'true' }}
+        shell: bash
+        run: test -f bridge-jvm/build/libs/bridge.jar
+      - name: Run Python gates
+        if: ${{ needs.changes.outputs.python == 'true' }}
+        shell: bash
+        env:
+          ZXCP_CHECK_BASE: ${{ github.event.before }}
+        run: python3 scripts/check.py --only python
+      - name: Run Rust gates
+        if: ${{ needs.changes.outputs.rust == 'true' }}
+        shell: bash
+        run: python3 scripts/check.py --only rust
+      - name: Run JVM gates
+        if: ${{ needs.changes.outputs.jvm == 'true' }}
+        shell: bash
+        run: python3 scripts/check.py --only jvm
+      - name: Summarize scopes
+        if: always()
+        shell: bash
+        env:
+          CHANGED_RUST: ${{ needs.changes.outputs.rust }}
+          CHANGED_PYTHON: ${{ needs.changes.outputs.python }}
+          CHANGED_JVM: ${{ needs.changes.outputs.jvm }}
+          CHANGED_CI: ${{ needs.changes.outputs.ci }}
+          CHANGED_RUST_PATHS: ${{ needs.changes.outputs.rust_paths }}
+          CHANGED_PYTHON_PATHS: ${{ needs.changes.outputs.python_paths }}
+          CHANGED_JVM_PATHS: ${{ needs.changes.outputs.jvm_paths }}
+          CHANGED_CI_PATHS: ${{ needs.changes.outputs.ci_paths }}
+        run: |
+          {
+            echo "## Verification scopes"
+            echo "- python: changed=$CHANGED_PYTHON"
+            if [ -n "$CHANGED_PYTHON_PATHS" ]; then printf '%s\n' "$CHANGED_PYTHON_PATHS" | sed 's/^/  - /'; fi
+            echo "- rust: changed=$CHANGED_RUST"
+            if [ -n "$CHANGED_RUST_PATHS" ]; then printf '%s\n' "$CHANGED_RUST_PATHS" | sed 's/^/  - /'; fi
+            echo "- jvm: changed=$CHANGED_JVM"
+            if [ -n "$CHANGED_JVM_PATHS" ]; then printf '%s\n' "$CHANGED_JVM_PATHS" | sed 's/^/  - /'; fi
+            echo "- ci: changed=$CHANGED_CI (YAML check ran; dist checks ran when ci or rust changed)"
+            if [ -n "$CHANGED_CI_PATHS" ]; then printf '%s\n' "$CHANGED_CI_PATHS" | sed 's/^/  - /'; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "rust=$CHANGED_RUST python=$CHANGED_PYTHON jvm=$CHANGED_JVM ci=$CHANGED_CI"
