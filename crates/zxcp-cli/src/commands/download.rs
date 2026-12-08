@@ -16,8 +16,7 @@ use tokio::{
     task::JoinSet,
 };
 use zxcp_bridge::{
-    AssetFetcher, BridgeClient, BridgeError, Chapter, HttpFetcher, Page, SeriesUpdate, SourceInfo,
-    SpawnTransport,
+    BridgeClient, BridgeError, Chapter, HttpFetcher, Page, SeriesUpdate, SourceInfo, SpawnTransport,
 };
 use zxcp_core::{EXIT_BRIDGE_UNAVAILABLE, EXIT_PARTIAL_DOWNLOAD, library_version_supported};
 use zxcp_download::{
@@ -178,11 +177,37 @@ fn page_image_url(page: &Page) -> &str {
     page.image_url.as_deref().unwrap_or(&page.url)
 }
 
+fn choose_cover_fallback_headers(
+    page: &Page,
+    fallback: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let pairs = page.header_pairs();
+    if pairs.is_empty() { fallback } else { pairs }
+}
+
 fn series_url_candidate(chapter_url: &str) -> String {
     chapter_url
         .rsplit_once('/')
         .filter(|(prefix, _)| !prefix.is_empty())
         .map_or_else(|| chapter_url.to_owned(), |(prefix, _)| prefix.to_owned())
+}
+
+/// Returns every parent prefix of a chapter URL, longest first.
+///
+/// Sources nest chapter URLs at different depths, such as one segment below
+/// the series URL or below a chapter segment. Resolution tries the nearest
+/// parents first and stops at the first series containing the chapter.
+fn parent_prefixes(url: &str) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    let mut rest = url;
+    while let Some(index) = rest.rfind('/') {
+        rest = &rest[..index];
+        if rest.is_empty() || rest.ends_with(":/") {
+            break;
+        }
+        prefixes.push(rest.to_owned());
+    }
+    prefixes
 }
 
 /// Parses a comma-separated list of positive whole-second page retry delays.
@@ -220,8 +245,11 @@ struct ResolvedChapter {
     update: SeriesUpdate,
     chapter: Chapter,
     pages: Vec<Page>,
+    headers: Vec<(String, String)>,
     cover_url: Option<String>,
     cover_fallback_url: Option<String>,
+    cover_headers: Vec<(String, String)>,
+    cover_fallback_headers: Vec<(String, String)>,
 }
 
 enum PrepFailure {
@@ -289,6 +317,11 @@ async fn resolve_chapter(
             detail_urls.push(candidate);
         }
     }
+    for candidate in parent_prefixes(chapter_url) {
+        if !candidate.trim().is_empty() && !detail_urls.contains(&candidate) {
+            detail_urls.push(candidate);
+        }
+    }
     let mut resolved: Option<(SeriesUpdate, usize)> = None;
     let mut last_error: Option<BridgeError> = None;
     for detail_url in detail_urls {
@@ -315,10 +348,12 @@ async fn resolve_chapter(
         });
     };
     let chapter = update.chapters[position].clone();
-    let pages = client
-        .get_page_list(jar, source_id, &chapter.url)
+    let page_list = client
+        .get_page_list_with_headers(jar, source_id, &chapter.url)
         .await
         .map_err(PrepFailure::Bridge)?;
+    let headers = page_list.header_pairs();
+    let pages = page_list.pages;
     if pages.is_empty() {
         return Err(PrepFailure::Message(format!(
             "chapter has no pages: {chapter_url}"
@@ -326,19 +361,39 @@ async fn resolve_chapter(
     }
     let cover_url =
         (!update.manga.thumbnail_url.trim().is_empty()).then(|| update.manga.thumbnail_url.clone());
+    // The thumbnail is a series URL, so it gets the source headers. A fallback
+    // page image needs the headers of the chapter that supplied it.
+    let cover_headers = headers.clone();
+    let mut cover_fallback_headers = headers.clone();
     let cover_fallback_url = if cover_url.is_some() {
+        // Fallback comes from the current chapter's first page.
+        if let Some(page) = pages.first() {
+            cover_fallback_headers = choose_cover_fallback_headers(page, headers.clone());
+        }
         pages.first().map(|page| page_image_url(page).to_owned())
     } else {
         match update.chapters.first() {
             Some(first) if first.url == chapter.url => {
+                if let Some(page) = pages.first() {
+                    cover_fallback_headers = choose_cover_fallback_headers(page, headers.clone());
+                }
                 pages.first().map(|page| page_image_url(page).to_owned())
             }
-            Some(first) => client
-                .get_page_list(jar, source_id, &first.url)
-                .await
-                .map_err(PrepFailure::Bridge)?
-                .first()
-                .map(|page| page_image_url(page).to_owned()),
+            Some(first) => {
+                let first_list = client
+                    .get_page_list_with_headers(jar, source_id, &first.url)
+                    .await
+                    .map_err(PrepFailure::Bridge)?;
+                cover_fallback_headers = first_list
+                    .pages
+                    .first()
+                    .map(|page| choose_cover_fallback_headers(page, first_list.header_pairs()))
+                    .unwrap_or_else(|| first_list.header_pairs());
+                first_list
+                    .pages
+                    .first()
+                    .map(|page| page_image_url(page).to_owned())
+            }
             None => None,
         }
     };
@@ -351,8 +406,11 @@ async fn resolve_chapter(
         update,
         chapter,
         pages,
+        headers,
         cover_url,
         cover_fallback_url,
+        cover_headers,
+        cover_fallback_headers,
     })
 }
 
@@ -518,17 +576,33 @@ async fn run_source_group(
                 .iter()
                 .map(|page| page_image_url(page).to_owned())
                 .collect(),
+            page_headers: resolved
+                .pages
+                .iter()
+                .map(|page| {
+                    let pairs = page.header_pairs();
+                    if pairs.is_empty() {
+                        resolved.headers.clone()
+                    } else {
+                        pairs
+                    }
+                })
+                .collect(),
             cover_url: resolved.cover_url,
             cover_fallback_url: resolved.cover_fallback_url,
+            cover_headers: resolved.cover_headers,
+            cover_fallback_headers: resolved.cover_fallback_headers,
             resume_staging: resume,
         };
         let page_fetcher = Arc::clone(&context.fetcher);
-        let fetch = move |url: String| {
+        let fetch = move |url: String, headers: Vec<(String, String)>| {
             let fetcher = Arc::clone(&page_fetcher);
             async move {
                 let limit_url = url.clone();
                 let bytes = match tokio::task::spawn_blocking(move || {
-                    fetcher.fetch(&url).map_err(|error| error.to_string())
+                    fetcher
+                        .fetch_with_headers(&url, &headers)
+                        .map_err(|error| error.to_string())
                 })
                 .await
                 {
@@ -1035,4 +1109,81 @@ pub(crate) async fn run_download(
         );
     }
     emit_download_summary(&outcomes, json, stdout, stderr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parent_prefixes;
+
+    #[test]
+    fn prefixes_cover_chapters_nested_below_a_chapter_segment() {
+        assert_eq!(
+            parent_prefixes("/series/example/chapter/47"),
+            ["/series/example/chapter", "/series/example", "/series"]
+        );
+    }
+
+    #[test]
+    fn prefixes_cover_absolute_chapter_urls_without_the_scheme() {
+        assert_eq!(
+            parent_prefixes("https://series.test/a/chapter/1"),
+            [
+                "https://series.test/a/chapter",
+                "https://series.test/a",
+                "https://series.test"
+            ]
+        );
+        assert_eq!(parent_prefixes("https://series.test"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn prefixes_stop_at_the_first_segment_of_a_flat_chapter_url() {
+        assert_eq!(parent_prefixes("/chapter/uuid"), ["/chapter"]);
+    }
+
+    #[test]
+    fn prefixes_keep_the_full_url_before_a_trailing_slash() {
+        assert_eq!(
+            parent_prefixes("https://series.test/a/chapter/1/"),
+            [
+                "https://series.test/a/chapter/1",
+                "https://series.test/a/chapter",
+                "https://series.test/a",
+                "https://series.test"
+            ]
+        );
+    }
+
+    #[test]
+    fn prefixes_from_a_query_string_include_a_truncated_candidate_before_valid_parents() {
+        assert_eq!(
+            parent_prefixes("https://site/chapter/1?next=/series/2"),
+            [
+                "https://site/chapter/1?next=/series",
+                "https://site/chapter/1?next=",
+                "https://site/chapter",
+                "https://site"
+            ]
+        );
+    }
+
+    #[test]
+    fn prefixes_ignore_a_fragment_suffix() {
+        assert_eq!(
+            parent_prefixes("https://series.test/chapter/1#comments"),
+            ["https://series.test/chapter", "https://series.test"]
+        );
+    }
+
+    #[test]
+    fn prefixes_keep_percent_encoded_segments_intact() {
+        assert_eq!(
+            parent_prefixes("https://series.test/series%20name/chapter/1"),
+            [
+                "https://series.test/series%20name/chapter",
+                "https://series.test/series%20name",
+                "https://series.test"
+            ]
+        );
+    }
 }

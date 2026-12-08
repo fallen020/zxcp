@@ -1,0 +1,11 @@
+This bridge JAR bundles third-party libraries under their own licences.
+
+OkHttp and okhttp-brotli (including the Brotli decoder) are distributed
+under the Apache License, Version 2.0. The full licence text is published
+with the OkHttp project at https://github.com/lysine-dev/okhttp and the
+Brotli decoder at https://github.com/google/brotli.
+
+okhttp-zstd, zstd-kmp, and zstd-kmp-okio (including the bundled native zstd
+libraries) are distributed under the Apache License, Version 2.0. Copyright
+2025 Square, Inc. The full licence text is published with the zstd-kmp
+project at https://github.com/square/zstd-kmp.

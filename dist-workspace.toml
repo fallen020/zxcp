@@ -9,6 +9,8 @@ members = ["cargo:."]
 cargo-dist-version = "0.34.0"
 # CI backends to support
 ci = "github"
+# Only v-prefixed release tags trigger the release workflow
+tag-namespace = "v"
 # The installers to generate for each app
 installers = []
 # Target platforms to build apps for (Rust target-triple syntax)
@@ -25,6 +27,7 @@ github-build-setup = "../build-setup.yml"
 # opt-in preserves that step across regenerations, and CI fails loudly
 # when the JAR is missing (the upload step errors when no files match
 # and a test -f step verifies the downloaded JAR).
+# This also makes `dist generate --check` skip the generated release workflow.
 allow-dirty = ["ci"]
 
 [dist.github-action-commits]

@@ -27,11 +27,11 @@ class FilterValuesTest {
         applyFilters(list, Json.parseToJsonElement(values))
 
         assertEquals("Smith", (list[0] as Filter.Text).state)
-        assertEquals(1, (list[1] as Filter.Select).state)
+        assertEquals(1, (list[1] as Filter.Select<*>).state)
         assertEquals(true, (list[2] as Filter.CheckBox).state)
-        assertEquals(Filter.TriState.EXCLUDE, (list[3] as Filter.TriState).state)
-        assertEquals(1, (list[4] as Filter.Sort).state)
-        val group = list[7] as Filter.Group
+        assertEquals(Filter.TriState.STATE_EXCLUDE, (list[3] as Filter.TriState).state)
+        assertEquals(1, (list[4] as Filter.Sort).state.index)
+        val group = list[7] as Filter.Group<*>
         assertEquals("deep", (group.filters[0] as Filter.Text).state)
     }
 
@@ -42,10 +42,10 @@ class FilterValuesTest {
         applyFilters(list, Json.parseToJsonElement("[]"))
 
         assertEquals("", (list[0] as Filter.Text).state)
-        assertEquals(0, (list[1] as Filter.Select).state)
+        assertEquals(0, (list[1] as Filter.Select<*>).state)
         assertEquals(false, (list[2] as Filter.CheckBox).state)
-        assertEquals(Filter.TriState.IGNORE, (list[3] as Filter.TriState).state)
-        assertEquals(0, (list[4] as Filter.Sort).state)
+        assertEquals(Filter.TriState.STATE_IGNORE, (list[3] as Filter.TriState).state)
+        assertEquals(0, (list[4] as Filter.Sort).state.index)
     }
 
     @Test
@@ -85,7 +85,7 @@ class FilterValuesTest {
             }
 
         assertTrue(error.message.orEmpty().contains("Genre"), error.message)
-        assertEquals(0, (list[1] as Filter.Select).state)
+        assertEquals(0, (list[1] as Filter.Select<*>).state)
     }
 
     @Test
@@ -99,7 +99,7 @@ class FilterValuesTest {
             }
 
         assertTrue(error.message.orEmpty().contains("Order"), error.message)
-        assertEquals(0, (list[4] as Filter.Sort).state)
+        assertEquals(0, (list[4] as Filter.Sort).state.index)
     }
 
     @Test
@@ -147,8 +147,8 @@ class FilterValuesTest {
                 Filter.Text("Author", ""),
                 Filter.Select("Genre", arrayOf("All", "Action"), 0),
                 Filter.CheckBox("Ongoing", false),
-                Filter.TriState("Completed", Filter.TriState.IGNORE),
-                Filter.Sort("Order", arrayOf("Latest", "Oldest"), 0),
+                Filter.TriState("Completed", Filter.TriState.STATE_IGNORE),
+                Filter.Sort("Order", arrayOf("Latest", "Oldest")),
                 Filter.Header("Heading"),
                 Filter.Separator(),
                 Filter.Group("Group", listOf<Filter<*>>(Filter.Text("Nested", ""))),

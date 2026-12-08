@@ -20,12 +20,23 @@ use tokio::{
 };
 use zxcp_core::{PROTOCOL_VERSION, SUPPORTED_EXTENSION_LIB_VERSIONS};
 
+use serde::Deserialize;
+
 use crate::{
     error::BridgeError,
     frame::FrameReader,
     process::BoxedTransport,
-    source::{MangasPage, Page, SearchFilter, SeriesUpdate, SourceInfo},
+    source::{MangasPage, Page, PageList, SearchFilter, SeriesUpdate, SourceInfo},
 };
+
+/// Page list wire form. Older bridges return a bare array. Newer bridges
+/// return an object carrying pages and headers.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PageListWire {
+    WithHeaders(PageList),
+    Pages(Vec<Page>),
+}
 
 type Pending = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, BridgeError>>>>>;
 type PendingGuard<'a> =
@@ -351,15 +362,42 @@ impl BridgeClient {
         source_id: &str,
         url: &str,
     ) -> Result<Vec<Page>, BridgeError> {
-        self.request_typed(
-            "getPageList",
-            json!({
-                "jarPath": path.to_string_lossy(),
-                "sourceId": source_id,
-                "url": url,
-            }),
-        )
-        .await
+        Ok(self
+            .get_page_list_with_headers(path, source_id, url)
+            .await?
+            .pages)
+    }
+
+    /// Requests the Pages of one Chapter with the source request headers.
+    ///
+    /// Bridges that return a bare page array yield empty headers.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport or protocol error when the Source fails.
+    pub async fn get_page_list_with_headers(
+        &self,
+        path: &Path,
+        source_id: &str,
+        url: &str,
+    ) -> Result<PageList, BridgeError> {
+        let wire: PageListWire = self
+            .request_typed(
+                "getPageList",
+                json!({
+                    "jarPath": path.to_string_lossy(),
+                    "sourceId": source_id,
+                    "url": url,
+                }),
+            )
+            .await?;
+        Ok(match wire {
+            PageListWire::WithHeaders(list) => list,
+            PageListWire::Pages(pages) => PageList {
+                pages,
+                headers: std::collections::BTreeMap::new(),
+            },
+        })
     }
 
     async fn request_typed<T: DeserializeOwned>(

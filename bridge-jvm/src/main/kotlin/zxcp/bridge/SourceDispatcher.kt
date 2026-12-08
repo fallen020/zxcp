@@ -6,10 +6,16 @@ import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
+import eu.kanade.tachiyomi.source.online.HttpSource
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
+import eu.kanade.tachiyomi.source.model.Page as SourcePage
 
 /** Calls source methods and maps their models to the wire representation. */
 class SourceDispatcher {
@@ -62,13 +68,33 @@ class SourceDispatcher {
         return json.encodeToJsonElement(SeriesUpdateInfo.serializer(), info)
     }
 
-    /** Returns the pages of one chapter. */
+    /** Returns the pages of one chapter, with the source request headers. */
     suspend fun pageList(params: JsonObject?): JsonElement {
         val source = sourceFor(params)
         val chapter = SChapter.createChapter().apply { url = JsonParams.required(params, "url") }
         val pages =
-            source.getPageList(chapter = chapter).map { PageInfo(it.index, it.url, it.imageUrl) }
-        return json.encodeToJsonElement(ListSerializer(PageInfo.serializer()), pages)
+            source.getPageList(chapter = chapter).map { page ->
+                PageInfo(page.index, page.url, page.imageUrl, pageHeaders(source, page))
+            }
+        val headers = (source as? HttpSource)?.headers
+        return buildJsonObject {
+            put("pages", json.encodeToJsonElement(ListSerializer(PageInfo.serializer()), pages))
+            putJsonObject("headers") {
+                headers?.names()?.sorted()?.forEach { name ->
+                    putJsonArray(name) {
+                        headers.values(name).forEach { add(JsonPrimitive(it)) }
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun pageHeaders(
+        source: Source,
+        page: SourcePage,
+    ): Map<String, List<String>> {
+        val httpSource = source as? HttpSource ?: return emptyMap()
+        return httpSource.imageRequestHeaders(page).toMultimap()
     }
 
     private fun sourceFor(params: JsonObject?): Source {

@@ -2,11 +2,17 @@
 
 package zxcp.bridge
 
+import android.app.Application
+import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.SourceFactory
+import kotlinx.serialization.json.Json
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.FullTypeReference
 import java.io.File
 import java.net.URLClassLoader
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.jar.JarFile
 
 /** A failure to load or classify an extension. */
@@ -58,7 +64,10 @@ object ExtensionLoader {
         return cached
     }
 
+    private val hostServicesRegistered = AtomicBoolean(false)
+
     private fun loadOnce(jarPath: String): LoadedExtension {
+        registerHostServices()
         val manifest = readManifest(File(jarPath))
         val attributes = parseAttributes(manifest)
         val declared =
@@ -129,6 +138,16 @@ object ExtensionLoader {
             }
         }
         return result
+    }
+
+    private fun registerHostServices() {
+        if (!hostServicesRegistered.compareAndSet(false, true)) {
+            return
+        }
+        val application = Application()
+        Injekt.addSingleton(object : FullTypeReference<Application>() {}, application)
+        Injekt.addSingleton(object : FullTypeReference<NetworkHelper>() {}, NetworkHelper(application))
+        Injekt.addSingleton(object : FullTypeReference<Json>() {}, Json { ignoreUnknownKeys = true })
     }
 
     private fun fail(message: String): Nothing = throw ExtensionException(message)

@@ -9,6 +9,10 @@ repository.workspace = true
 name = "zxcp"
 path = "src/main.rs"
 
+[[test]]
+name = "e2e"
+path = "../../tests/e2e/main.rs"
+
 [dependencies]
 zxcp-core.workspace = true
 zxcp-bridge.workspace = true

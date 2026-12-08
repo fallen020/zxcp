@@ -10,14 +10,11 @@ const val PROTOCOL_VERSION = 1
 /** Version reported by this host. */
 const val BRIDGE_VERSION = "0.1.0"
 
-/** Wire codes are the minor numbers of the supported 1.x API versions. */
-const val LIBRARY_VERSION_1_4 = 4
-
 /** Wire code for the 1.6 API. */
 const val LIBRARY_VERSION_1_6 = 6
 
 /** Extension Library Versions this host can load, as minor numbers of 1.x versions. */
-val SUPPORTED_LIBRARY_VERSIONS = listOf(LIBRARY_VERSION_1_4, LIBRARY_VERSION_1_6)
+val SUPPORTED_LIBRARY_VERSIONS = listOf(LIBRARY_VERSION_1_6)
 
 /** One source offered by an extension. */
 @Serializable
@@ -70,4 +67,5 @@ data class PageInfo(
     val index: Int,
     val url: String,
     val imageUrl: String?,
+    val headers: Map<String, List<String>> = emptyMap(),
 )

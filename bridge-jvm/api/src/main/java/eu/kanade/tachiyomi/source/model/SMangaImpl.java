@@ -14,7 +14,7 @@ final class SMangaImpl implements SManga {
     private String description = "";
     private String genre = "";
     private UpdateStrategy strategy = UpdateStrategy.ALWAYS_UPDATE;
-    private JsonObject memo;
+    private JsonObject memo = new JsonObject(java.util.Map.of());
     private boolean initialized;
 
     @Override

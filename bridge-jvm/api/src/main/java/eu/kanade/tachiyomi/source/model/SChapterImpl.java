@@ -10,7 +10,7 @@ final class SChapterImpl implements SChapter {
     private float number;
     private String scanlator = "";
     private long upload;
-    private JsonObject memo;
+    private JsonObject memo = new JsonObject(java.util.Map.of());
 
     @Override
     public String getUrl() {

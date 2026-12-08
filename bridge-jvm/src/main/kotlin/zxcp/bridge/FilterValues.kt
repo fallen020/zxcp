@@ -50,11 +50,11 @@ private fun applyStructural(
     remaining: MutableMap<String, JsonPrimitive>,
 ): Boolean =
     when (filter) {
-        is Filter.Group -> {
+        is Filter.Group<*> -> {
             if (remaining.remove(filter.name) != null) {
                 fail("filter ${filter.name} is structural and takes no value")
             }
-            applyTo(FilterList(filter.filters), remaining)
+            applyTo(FilterList(filter.filters.filterIsInstance<Filter<*>>()), remaining)
             true
         }
 
@@ -83,7 +83,7 @@ private fun applyValue(
             remaining.remove(filter.name)?.let { filter.state = textValue(it, filter.name) }
         }
 
-        is Filter.Select -> {
+        is Filter.Select<*> -> {
             remaining.remove(filter.name)?.let {
                 filter.state = indexValue(it, filter.name, filter.values.size)
             }
@@ -91,7 +91,8 @@ private fun applyValue(
 
         is Filter.Sort -> {
             remaining.remove(filter.name)?.let {
-                filter.state = indexValue(it, filter.name, filter.values.size)
+                val index = indexValue(it, filter.name, filter.values.size)
+                filter.state = Filter.Sort.Selection(index, filter.state.ascending)
             }
         }
 
@@ -143,7 +144,7 @@ private fun triStateValue(
     name: String,
 ): Int {
     val state = JsonParams.int(value) ?: fail("filter $name needs 0, 1, or 2")
-    if (state !in Filter.TriState.IGNORE..Filter.TriState.EXCLUDE) {
+    if (state !in Filter.TriState.STATE_IGNORE..Filter.TriState.STATE_EXCLUDE) {
         fail("filter $name needs 0, 1, or 2")
     }
     return state

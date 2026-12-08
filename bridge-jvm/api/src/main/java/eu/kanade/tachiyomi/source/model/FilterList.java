@@ -12,6 +12,10 @@ public final class FilterList extends AbstractList<Filter<?>> {
         this.list = List.copyOf(list);
     }
 
+    public FilterList(Filter<?>... filters) {
+        this.list = List.of(filters);
+    }
+
     public List<Filter<?>> getList() {
         return list;
     }
@@ -24,5 +28,20 @@ public final class FilterList extends AbstractList<Filter<?>> {
     @Override
     public int size() {
         return list.size();
+    }
+
+    /** Returns the size through the descriptor published by the source API. */
+    public int getSize() {
+        return list.size();
+    }
+
+    /** Returns the backing list through the descriptor published by the source API. */
+    public List<Filter<?>> component1() {
+        return list;
+    }
+
+    /** Copies this list with the given filters through the published descriptor. */
+    public FilterList copy(List<? extends Filter<?>> filters) {
+        return new FilterList(filters);
     }
 }

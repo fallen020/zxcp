@@ -852,7 +852,7 @@ async fn a_higher_version_code_is_updated_and_recorded() {
     let (url, server) = serve_artifact(b"new artifact".to_vec()).await;
     seed_catalog(
         &dir,
-        &[extension("dev.example.alpha", 106_002, "1.4", Some(&url))],
+        &[extension("dev.example.alpha", 106_002, "1.6", Some(&url))],
     );
     let old_jar = dir.join("extensions/old.jar");
     seed_installed(&dir, "dev.example.alpha", 106_001, "1.6", &old_jar);
@@ -873,7 +873,7 @@ async fn a_higher_version_code_is_updated_and_recorded() {
     assert_eq!(data["results"][0]["signerFingerprint"], FINGERPRINT);
     let stored = installed_row(&dir, "dev.example.alpha");
     assert_eq!(stored.version_code, 106_002);
-    assert_eq!(stored.extension_lib, "1.4");
+    assert_eq!(stored.extension_lib, "1.6");
     assert_eq!(stored.signer_fingerprint, FINGERPRINT);
     assert!(Path::new(&stored.jar_path).exists());
 }

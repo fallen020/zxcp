@@ -213,3 +213,68 @@ async fn verify_jar_sends_the_jar_path_param_and_reads_fixed_digests() {
     assert_eq!(request["method"], "verifyJar");
     assert_eq!(request["params"]["jarPath"], "/tmp/extension.jar");
 }
+
+#[tokio::test]
+async fn page_list_with_headers_returns_pages_and_flattened_headers() {
+    let (client, _received) = client_for(vec![(
+        "getPageList",
+        Reply::Result(json!({
+            "pages": [{
+                "index": 0,
+                "url": "https://img.test/0.webp",
+                "imageUrl": null,
+            }],
+            "headers": {
+                "Referer": ["https://site.test/"],
+                "User-Agent": ["test-agent"],
+            },
+        })),
+    )])
+    .await;
+
+    let list = client
+        .get_page_list_with_headers(Path::new("/tmp/extension.jar"), "123", "/chapter/1")
+        .await
+        .expect("page list is returned");
+
+    assert_eq!(list.pages.len(), 1);
+    assert_eq!(list.pages[0].url, "https://img.test/0.webp");
+    assert_eq!(
+        list.header_pairs(),
+        vec![
+            ("Referer".to_owned(), "https://site.test/".to_owned()),
+            ("User-Agent".to_owned(), "test-agent".to_owned()),
+        ]
+    );
+
+    let pages = client
+        .get_page_list(Path::new("/tmp/extension.jar"), "123", "/chapter/1")
+        .await
+        .expect("pages are returned without headers");
+    assert_eq!(pages.len(), 1);
+}
+
+#[tokio::test]
+async fn page_list_bare_array_has_no_headers() {
+    let (client, _received) = client_for(vec![(
+        "getPageList",
+        Reply::Result(json!([{
+            "index": 0,
+            "url": "https://img.test/0.webp",
+            "imageUrl": "https://img.test/0-full.webp",
+        }])),
+    )])
+    .await;
+
+    let list = client
+        .get_page_list_with_headers(Path::new("/tmp/extension.jar"), "123", "/chapter/1")
+        .await
+        .expect("page list is returned");
+
+    assert_eq!(list.pages.len(), 1);
+    assert_eq!(
+        list.pages[0].image_url.as_deref(),
+        Some("https://img.test/0-full.webp")
+    );
+    assert_eq!(list.header_pairs(), Vec::<(String, String)>::new());
+}

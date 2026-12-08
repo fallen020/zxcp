@@ -27,6 +27,7 @@ pub const JRE_DIR: &str = "jre";
 /// Name of the manifest that records the installed runtime.
 pub const MANIFEST_FILE: &str = "manifest.json";
 
+const MAX_LINK_STEPS: usize = 128;
 const ASSET_ENDPOINT: &str = "https://api.adoptium.net/v3/assets/latest/21/hotspot";
 const MAX_ASSET_BYTES: u64 = 512 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -76,6 +77,21 @@ impl AssetFetcher for HttpFetcher {
     }
 }
 
+impl HttpFetcher {
+    /// Downloads `url` into memory with the given request headers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request or response body fails.
+    pub fn fetch_with_headers(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Result<Vec<u8>, JreError> {
+        fetch_bytes_with_headers(&ASSET_AGENT, url, headers)
+    }
+}
+
 fn build_agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_per_read(Some(timeout))
@@ -84,8 +100,19 @@ fn build_agent(timeout: Duration) -> ureq::Agent {
 }
 
 fn fetch_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, JreError> {
-    let mut response = agent
-        .get(url)
+    fetch_bytes_with_headers(agent, url, &[])
+}
+
+fn fetch_bytes_with_headers(
+    agent: &ureq::Agent,
+    url: &str,
+    headers: &[(String, String)],
+) -> Result<Vec<u8>, JreError> {
+    let mut request = agent.get(url);
+    for (name, value) in headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    let mut response = request
         .call()
         .map_err(|error| JreError::Fetch(format!("{url}: {error}")))?;
     response
@@ -250,6 +277,7 @@ fn install_jre_inner(
     fs::create_dir(&staging.path)
         .map_err(|error| JreError::Io(format!("{}: {error}", staging.path.display())))?;
     extract_archive(kind, &archive, &staging.path)?;
+    sweep_path_links(&staging.path)?;
     let RuntimeLayout {
         root: runtime_root,
         java,
@@ -463,11 +491,12 @@ fn extract_archive(kind: ArchiveKind, bytes: &[u8], stage: &Path) -> Result<(), 
                     .map_err(|error| JreError::Archive(error.to_string()))?
                     .into_owned();
                 guard_path(&path)?;
+                let hard_link = entry.header().entry_type().is_hard_link();
                 if let Some(link) = entry
                     .link_name()
                     .map_err(|error| JreError::Archive(error.to_string()))?
                 {
-                    guard_path(&link)?;
+                    guard_link(&path, &link, hard_link)?;
                 }
                 let unpacked = entry
                     .unpack_in(stage)
@@ -521,6 +550,137 @@ fn guard_path(path: &Path) -> Result<(), JreError> {
         return Err(JreError::UnsafeEntry(name));
     }
     Ok(())
+}
+
+/// Checks that a link target resolves inside the extraction directory.
+///
+/// Published archives link legal notices to sibling files. The sweep after
+/// extraction resolves full link chains, which a depth count cannot follow.
+fn guard_link(entry_path: &Path, link: &Path, hard_link: bool) -> Result<(), JreError> {
+    let name = link.to_string_lossy().into_owned();
+    if link.as_os_str().is_empty() || link.is_absolute() || name.contains('\\') {
+        return Err(JreError::UnsafeEntry(name));
+    }
+    let mut depth = if hard_link {
+        0
+    } else {
+        entry_path.parent().map_or(0, |parent| {
+            parent
+                .components()
+                .filter(|component| matches!(component, Component::Normal(_)))
+                .count()
+        })
+    };
+    for component in link.components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth == 0 {
+                    return Err(JreError::UnsafeEntry(name));
+                }
+                depth -= 1;
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(JreError::UnsafeEntry(name));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rejects any link in the staging tree whose resolved target leaves it.
+///
+/// Installation renames the runtime root into place only after this sweep
+/// passes, so a chain of links cannot point the installed runtime outside
+/// the staging directory.
+fn sweep_path_links(stage: &Path) -> Result<(), JreError> {
+    let canonical_stage = fs::canonicalize(stage)
+        .map_err(|error| JreError::Io(format!("{}: {error}", stage.display())))?;
+    let mut stack = vec![stage.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|error| JreError::Io(format!("{}: {error}", dir.display())))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|error| JreError::Io(format!("{}: {error}", dir.display())))?;
+            let file_type = entry
+                .file_type()
+                .map_err(|error| JreError::Io(format!("{}: {error}", dir.display())))?;
+            let path = entry.path();
+            if file_type.is_symlink() {
+                let resolved = resolve_link(&path)?;
+                if !resolved.starts_with(&canonical_stage) {
+                    return Err(JreError::UnsafeEntry(path.display().to_string()));
+                }
+            } else if file_type.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolves one link to the path its target chain ends at, without requiring
+/// the final target to exist.
+fn resolve_link(link_path: &Path) -> Result<PathBuf, JreError> {
+    let io_error =
+        |error: std::io::Error| JreError::Io(format!("{}: {error}", link_path.display()));
+    let target = fs::read_link(link_path).map_err(io_error)?;
+    let mut resolved = if target.is_absolute() {
+        let mut root = PathBuf::new();
+        root.push(Component::RootDir.as_os_str());
+        root
+    } else {
+        let parent = link_path
+            .parent()
+            .ok_or_else(|| JreError::UnsafeEntry(link_path.display().to_string()))?;
+        fs::canonicalize(parent).map_err(io_error)?
+    };
+    let mut queue = link_queue(&target);
+    let mut steps = 0usize;
+    while let Some(part) = queue.pop_front() {
+        steps += 1;
+        if steps > MAX_LINK_STEPS {
+            return Err(JreError::UnsafeEntry(link_path.display().to_string()));
+        }
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        if part == "." {
+            continue;
+        }
+        let candidate = resolved.join(&part);
+        let is_link = candidate.is_symlink();
+        if is_link {
+            let next = fs::read_link(&candidate).map_err(io_error)?;
+            if next.is_absolute() {
+                let mut root = PathBuf::new();
+                root.push(Component::RootDir.as_os_str());
+                resolved = root;
+            }
+            let mut spliced = link_queue(&next);
+            spliced.extend(queue);
+            queue = spliced;
+        } else {
+            resolved = candidate;
+        }
+    }
+    Ok(resolved)
+}
+
+/// Splits a link target into queue entries, keeping parent references.
+fn link_queue(target: &Path) -> std::collections::VecDeque<std::ffi::OsString> {
+    target
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_os_string()),
+            Component::ParentDir => Some(std::ffi::OsString::from("..")),
+            Component::CurDir => Some(std::ffi::OsString::from(".")),
+            Component::Prefix(_) | Component::RootDir => None,
+        })
+        .collect()
 }
 
 /// Locates the runtime root and its Java executable, including the nested bundle layout.
@@ -642,6 +802,17 @@ mod tests {
 
     use super::*;
 
+    const TEST_JRE_ROOT: &str = "jdk-21-jre";
+    const TEST_JAVA_PATH: &str = "jdk-21-jre/bin/java";
+    const TEST_LICENSE_PATH: &str = "jdk-21-jre/legal/java.base/LICENSE";
+    const TEST_MODULE_LICENSE_PATH: &str = "jdk-21-jre/legal/module/LICENSE";
+    const TEST_CHAIN_LINK_PATH: &str = "jdk-21-jre/a/b/c";
+    const TEST_EVIL_LINK_PATH: &str = "jdk-21-jre/evil";
+    const TEST_JAVA_BYTES: &[u8] = b"java executable";
+    const TEST_LICENSE_BYTES: &[u8] = b"license text";
+    const TEST_LICENSE_TARGET: &str = "../java.base/LICENSE";
+    const TEST_CHAIN_TARGET: &str = "a/b/c/../../../outside";
+
     struct StubFetcher {
         link: String,
         response: Vec<u8>,
@@ -662,14 +833,14 @@ mod tests {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         {
             let mut builder = tar::Builder::new(&mut encoder);
-            let bytes = b"java executable";
-            let name = b"jdk-21-jre/bin/java";
+            let bytes = TEST_JAVA_BYTES;
+            let name = TEST_JAVA_PATH.as_bytes();
             let mut header = tar::Header::new_gnu();
             header.set_size(bytes.len() as u64);
             header.set_mode(0o755);
             header.as_mut_bytes()[..name.len()].copy_from_slice(name);
             header.set_cksum();
-            builder.append(&header, &bytes[..]).expect("append entry");
+            builder.append(&header, bytes).expect("append entry");
             builder.finish().expect("finish archive");
         }
         let archive = encoder.finish().expect("finish gzip");
@@ -692,6 +863,267 @@ mod tests {
             response,
             archive,
         }
+    }
+
+    fn append_file<W: std::io::Write>(builder: &mut tar::Builder<W>, name: &str, bytes: &[u8]) {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_path(name).expect("set entry path");
+        header.set_cksum();
+        builder.append(&header, bytes).expect("append entry");
+    }
+
+    fn stub_fetcher_with_symlink(target: &str) -> StubFetcher {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            append_file(&mut builder, TEST_JAVA_PATH, TEST_JAVA_BYTES);
+            append_file(&mut builder, TEST_LICENSE_PATH, TEST_LICENSE_BYTES);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            builder
+                .append_link(&mut header, TEST_MODULE_LICENSE_PATH, target)
+                .expect("append symlink");
+            builder.finish().expect("finish archive");
+        }
+        let archive = encoder.finish().expect("finish gzip");
+        let link = "https://assets.example/runtime.tar.gz".to_owned();
+        let response = serde_json::to_vec(&serde_json::json!([{
+            "release_name": "jdk-21.0.13+11",
+            "binary": {
+                "os": "linux",
+                "architecture": "x64",
+                "image_type": "jre",
+                "package": {
+                    "link": link,
+                    "checksum": hex_digest(&Sha256::digest(&archive)),
+                },
+            },
+        }]))
+        .expect("serialize response");
+        StubFetcher {
+            link,
+            response,
+            archive,
+        }
+    }
+
+    #[test]
+    fn install_accepts_a_relative_symlink_that_stays_inside_the_archive() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher_with_symlink(TEST_LICENSE_TARGET);
+
+        let installed = install_jre(data_dir.path(), &fetcher).expect("install runtime");
+
+        let java = managed_java_path(data_dir.path()).expect("managed java");
+        assert!(java.is_file());
+        let relative = Path::new(TEST_MODULE_LICENSE_PATH)
+            .strip_prefix(TEST_JRE_ROOT)
+            .expect("module license path sits inside the runtime root");
+        let link = data_dir
+            .path()
+            .join(JRE_DIR)
+            .join(&installed.directory)
+            .join(relative);
+        assert!(link.is_symlink(), "runtime lost its internal symlink");
+        assert_eq!(
+            fs::read_to_string(&link).expect("read through symlink"),
+            str::from_utf8(TEST_LICENSE_BYTES).expect("license bytes are text")
+        );
+    }
+
+    fn append_symlink<W: std::io::Write>(builder: &mut tar::Builder<W>, name: &str, target: &str) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        builder
+            .append_link(&mut header, name, target)
+            .expect("append symlink");
+    }
+
+    fn stub_fetcher_with_link_chain() -> StubFetcher {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            append_file(&mut builder, TEST_JAVA_PATH, TEST_JAVA_BYTES);
+            append_symlink(&mut builder, TEST_CHAIN_LINK_PATH, "..");
+            append_symlink(&mut builder, TEST_EVIL_LINK_PATH, TEST_CHAIN_TARGET);
+            builder.finish().expect("finish archive");
+        }
+        let archive = encoder.finish().expect("finish gzip");
+        let link = "https://assets.example/runtime.tar.gz".to_owned();
+        let response = serde_json::to_vec(&serde_json::json!([{
+            "release_name": "jdk-21.0.13+11",
+            "binary": {
+                "os": "linux",
+                "architecture": "x64",
+                "image_type": "jre",
+                "package": {
+                    "link": link,
+                    "checksum": hex_digest(&Sha256::digest(&archive)),
+                },
+            },
+        }]))
+        .expect("serialize response");
+        StubFetcher {
+            link,
+            response,
+            archive,
+        }
+    }
+
+    #[test]
+    fn install_rejects_a_symlink_chain_that_leaves_the_archive() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher_with_link_chain();
+
+        let result = install_jre(data_dir.path(), &fetcher);
+
+        assert!(matches!(result, Err(JreError::UnsafeEntry(_))));
+        assert!(
+            read_manifest(data_dir.path())
+                .expect("read manifest")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn install_rejects_a_symlink_that_leaves_the_archive() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher_with_symlink("../../../../outside/LICENSE");
+
+        let result = install_jre(data_dir.path(), &fetcher);
+
+        assert!(matches!(result, Err(JreError::UnsafeEntry(_))));
+        assert!(
+            read_manifest(data_dir.path())
+                .expect("read manifest")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn guard_link_rejects_an_absolute_target() {
+        let result = guard_link(
+            Path::new("jdk-21-jre/legal/module/LICENSE"),
+            Path::new("/outside/LICENSE"),
+            false,
+        );
+
+        assert!(matches!(result, Err(JreError::UnsafeEntry(_))));
+    }
+
+    #[test]
+    fn guard_link_rejects_a_target_with_a_windows_separator() {
+        let result = guard_link(
+            Path::new("jdk-21-jre/legal/module/LICENSE"),
+            Path::new("..\\outside\\LICENSE"),
+            false,
+        );
+
+        assert!(matches!(result, Err(JreError::UnsafeEntry(_))));
+    }
+
+    #[test]
+    fn guard_link_rejects_a_hard_link_that_leaves_the_archive() {
+        let result = guard_link(
+            Path::new("jdk-21-jre/legal/module/LICENSE"),
+            Path::new("../../outside/LICENSE"),
+            true,
+        );
+
+        assert!(matches!(result, Err(JreError::UnsafeEntry(_))));
+    }
+
+    #[test]
+    fn install_rejects_an_absolute_symlink_target() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher_with_symlink("/outside/LICENSE");
+
+        let result = install_jre(data_dir.path(), &fetcher);
+
+        assert!(matches!(result, Err(JreError::UnsafeEntry(_))));
+        assert!(
+            read_manifest(data_dir.path())
+                .expect("read manifest")
+                .is_none()
+        );
+    }
+
+    fn stub_fetcher_with_hard_link(target: &str) -> StubFetcher {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            append_file(&mut builder, TEST_JAVA_PATH, TEST_JAVA_BYTES);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_size(0);
+            header.set_mode(0o644);
+            builder
+                .append_link(&mut header, TEST_MODULE_LICENSE_PATH, target)
+                .expect("append hard link");
+            builder.finish().expect("finish archive");
+        }
+        let archive = encoder.finish().expect("finish gzip");
+        let link = "https://assets.example/runtime.tar.gz".to_owned();
+        let response = serde_json::to_vec(&serde_json::json!([{
+            "release_name": "jdk-21.0.13+11",
+            "binary": {
+                "os": "linux",
+                "architecture": "x64",
+                "image_type": "jre",
+                "package": {
+                    "link": link,
+                    "checksum": hex_digest(&Sha256::digest(&archive)),
+                },
+            },
+        }]))
+        .expect("serialize response");
+        StubFetcher {
+            link,
+            response,
+            archive,
+        }
+    }
+
+    #[test]
+    fn install_rejects_a_hard_link_that_leaves_the_archive() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher_with_hard_link("../../outside/LICENSE");
+
+        let result = install_jre(data_dir.path(), &fetcher);
+
+        assert!(matches!(result, Err(JreError::UnsafeEntry(_))));
+        assert!(
+            read_manifest(data_dir.path())
+                .expect("read manifest")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn install_keeps_a_dangling_symlink_whose_target_stays_inside_the_archive() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher_with_symlink("missing.txt");
+
+        let installed = install_jre(data_dir.path(), &fetcher).expect("install runtime");
+
+        let link = data_dir
+            .path()
+            .join(JRE_DIR)
+            .join(installed.directory)
+            .join("legal/module/LICENSE");
+        assert!(link.is_symlink());
+        assert!(!link.exists());
+        assert!(
+            read_manifest(data_dir.path())
+                .expect("read manifest")
+                .is_some()
+        );
     }
 
     #[test]
@@ -739,6 +1171,43 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
         let _ = TcpStream::connect(address);
         let _ = release.send(());
+        let _ = server.join();
+    }
+
+    #[test]
+    fn fetch_with_headers_sends_the_given_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+        let address = listener.local_addr().expect("listener address");
+        let (sent, received) = mpsc::channel::<String>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set read timeout");
+            let mut head = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = stream.read(&mut buffer).expect("read request head");
+                if count == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buffer[..count]);
+            }
+            let _ = sent.send(String::from_utf8_lossy(&head).into_owned());
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        });
+
+        let headers = vec![("Referer".to_owned(), "https://site.test/".to_owned())];
+        let body = HttpFetcher
+            .fetch_with_headers(&format!("http://{address}/page.webp"), &headers)
+            .expect("fetch with headers succeeds");
+
+        assert_eq!(body, b"hello");
+        let head = received.recv().expect("server captured the request head");
+        assert!(
+            head.to_lowercase().contains("referer: https://site.test/"),
+            "request head does not carry the referer:\n{head}"
+        );
         let _ = server.join();
     }
 }

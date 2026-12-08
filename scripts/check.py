@@ -2,7 +2,7 @@
 
 """Run the project quality gates.
 
-The five gates run in a fixed order and stop at the first failure. The
+The gates run in a fixed order and stop at the first failure. The
 Python lint and format checks run only when a script under ``scripts/``
 has changed. Change detection resolves a base ref at runtime, in this
 order: the ``--base`` argument, the ``ZXCP_CHECK_BASE`` environment
@@ -17,10 +17,17 @@ with a printed note; detection never fails because no base exists.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import platform
+import shutil
+import socket
 import subprocess
 import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -30,6 +37,13 @@ RUFF_COMMANDS: list[list[str]] = [
     ["uv", "run", "--with", f"ruff=={RUFF_VERSION}", "ruff", "format", "--check", "."],
     ["uv", "run", "--with", f"ruff=={RUFF_VERSION}", "ruff", "check", "."],
 ]
+
+ACTIONLINT_VERSION = "1.7.12"
+ACTIONLINT_DOWNLOAD_TIMEOUT_SECONDS = 30
+ACTIONLINT_MAX_DOWNLOAD_BYTES = 16 * 1024 * 1024
+ACTIONLINT_SHA256: dict[tuple[str, str], str] = {
+    ("Linux", "x86_64"): "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8",
+}
 
 
 def wrapper_path(project_dir: Path) -> Path:
@@ -65,7 +79,7 @@ def wrapper_command(project_dir: Path, *args: str) -> list[str]:
     return [str(wrapper), *args]
 
 
-SCOPES: tuple[str, ...] = ("python", "rust", "jvm")
+SCOPES: tuple[str, ...] = ("python", "rust", "jvm", "workflow")
 
 
 def select_scopes(raw: str) -> tuple[str, ...]:
@@ -135,6 +149,135 @@ def jvm_commands(root: Path) -> list[tuple[list[str], Path]]:
             bridge_project,
         )
     ]
+
+
+def workflow_files(root: Path) -> list[str]:
+    """Return workflow YAML files to lint, in stable order.
+
+    Args:
+        root: Repository root directory.
+
+    Returns:
+        Repository-relative paths to workflow YAML files.
+    """
+    workflows = root / ".github" / "workflows"
+    return sorted(str(path.relative_to(root)) for path in workflows.glob("*.yml"))
+
+
+def _actionlint_archive_name() -> str:
+    """Return the pinned actionlint archive name for this platform.
+
+    Returns:
+        Archive file name for the current platform.
+
+    Raises:
+        RuntimeError: If no pinned archive is known for the platform.
+    """
+    system = platform.system()
+    machine = platform.machine()
+    key = (system, machine)
+    if key not in ACTIONLINT_SHA256:
+        supported = ", ".join(f"{name}/{arch}" for name, arch in ACTIONLINT_SHA256)
+        raise RuntimeError(
+            "no pinned actionlint archive for "
+            f"{system}/{machine}; install actionlint {ACTIONLINT_VERSION} "
+            f"or use a supported platform ({supported})"
+        )
+    suffix = {"x86_64": "amd64", "aarch64": "arm64"}[machine]
+    name = {"Linux": "linux", "Darwin": "darwin"}[system]
+    return f"actionlint_{ACTIONLINT_VERSION}_{name}_{suffix}.tar.gz"
+
+
+def resolve_actionlint() -> tuple[Path, tempfile.TemporaryDirectory[str] | None]:
+    """Return an actionlint binary path, downloading a pinned copy if needed.
+
+    Returns:
+        The binary path and a temporary directory that must stay alive while the
+        binary is used, or ``None`` when a PATH-installed binary is used.
+
+    Raises:
+        RuntimeError: If the platform is unsupported or the download is invalid.
+    """
+    found = shutil.which("actionlint")
+    if found:
+        return Path(found), None
+    archive_name = _actionlint_archive_name()
+    key = (platform.system(), platform.machine())
+    expected = ACTIONLINT_SHA256[key]
+    temp = tempfile.TemporaryDirectory()
+    try:
+        archive = Path(temp.name) / archive_name
+        url = (
+            "https://github.com/rhysd/actionlint/releases/download/"
+            f"v{ACTIONLINT_VERSION}/{archive_name}"
+        )
+        with (
+            urllib.request.urlopen(url, timeout=ACTIONLINT_DOWNLOAD_TIMEOUT_SECONDS) as response,
+            archive.open("wb") as output,
+        ):
+            total = 0
+            while True:
+                chunk = response.read(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > ACTIONLINT_MAX_DOWNLOAD_BYTES:
+                    raise RuntimeError(
+                        f"actionlint archive exceeds {ACTIONLINT_MAX_DOWNLOAD_BYTES} byte limit"
+                    )
+                output.write(chunk)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        if digest != expected:
+            raise RuntimeError(
+                f"actionlint archive checksum mismatch: expected {expected}, got {digest}"
+            )
+        with tarfile.open(archive) as tar:
+            try:
+                tar.extract("actionlint", path=temp.name, filter="data")
+            except TypeError:
+                tar.extract("actionlint", path=temp.name)
+        binary = Path(temp.name) / "actionlint"
+        binary.chmod(binary.stat().st_mode | 0o755)
+    except Exception:
+        temp.cleanup()
+        raise
+    return binary, temp
+
+
+def run_workflow_checks(root: Path) -> int:
+    """Run actionlint on workflow files.
+
+    Args:
+        root: Repository root directory.
+
+    Returns:
+        Zero when the check passes or is skipped, otherwise the failing exit code.
+    """
+    files = workflow_files(root)
+    if not files:
+        print("actionlint: skipped (no workflow files)")
+        return 0
+    try:
+        binary, temp = resolve_actionlint()
+    except (OSError, RuntimeError, tarfile.TarError, urllib.error.URLError) as error:
+        if isinstance(error, (TimeoutError, socket.timeout)):
+            print(
+                f"FAIL: actionlint (download timed out after {ACTIONLINT_DOWNLOAD_TIMEOUT_SECONDS}s: {error})",
+                file=sys.stderr,
+            )
+        else:
+            print(f"FAIL: actionlint ({error})", file=sys.stderr)
+        return 1
+    try:
+        command = [str(binary), *files]
+        result = run_command(command, root)
+        if result != 0:
+            print(f"FAIL: stopping after {' '.join(command)}", file=sys.stderr)
+            return result if result > 0 else 1
+        return 0
+    finally:
+        if temp is not None:
+            temp.cleanup()
 
 
 def gate_commands(root: Path) -> list[tuple[list[str], Path]]:
@@ -413,8 +556,8 @@ def main(argv: list[str] | None = None) -> int:
     """Run the quality gates for this checkout.
 
     The cheap Python checks run first so a format error or a broken
-    change detector fails in seconds; the five documented gates then
-    run in their fixed order.
+    change detector fails in seconds; the documented gates then run in
+    their fixed order.
 
     Args:
         argv: Command-line arguments. Defaults to ``sys.argv`` handling
@@ -435,7 +578,7 @@ def main(argv: list[str] | None = None) -> int:
         type=_scope_argument,
         default=SCOPES,
         metavar="SCOPES",
-        help="comma-separated scopes to run: python, rust, jvm (default: all)",
+        help="comma-separated scopes to run: python, rust, jvm, workflow (default: all)",
     )
     args = parser.parse_args(argv)
 
@@ -448,9 +591,12 @@ def main(argv: list[str] | None = None) -> int:
         elif scope == "rust":
             result = 0
             commands = rust_commands(root)
-        else:
+        elif scope == "jvm":
             result = 0
             commands = jvm_commands(root)
+        else:
+            result = run_workflow_checks(root)
+            commands = []
         if result != 0:
             return result if result > 0 else 1
         for command, cwd in commands:

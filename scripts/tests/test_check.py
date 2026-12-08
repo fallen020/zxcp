@@ -386,6 +386,7 @@ class ScopeSelectionTests(unittest.TestCase):
         self.assertEqual(check.select_scopes("python"), ("python",))
         self.assertEqual(check.select_scopes("rust"), ("rust",))
         self.assertEqual(check.select_scopes("jvm"), ("jvm",))
+        self.assertEqual(check.select_scopes("workflow"), ("workflow",))
 
     def test_multiple_scopes_use_canonical_order(self) -> None:
         """Requested scopes are returned in run order without duplicates."""
@@ -393,6 +394,10 @@ class ScopeSelectionTests(unittest.TestCase):
         self.assertEqual(
             check.select_scopes("jvm,python,rust,rust"),
             ("python", "rust", "jvm"),
+        )
+        self.assertEqual(
+            check.select_scopes("workflow,jvm,python"),
+            ("python", "jvm", "workflow"),
         )
 
     def test_unknown_scope_is_rejected(self) -> None:
@@ -416,6 +421,24 @@ class ScopeSelectionTests(unittest.TestCase):
         ):
             check.main(["--only", "bogus"])
         self.assertEqual(raised.exception.code, 2)
+
+
+class WorkflowGateTests(unittest.TestCase):
+    """Check workflow lint gate helpers."""
+
+    def test_workflow_files_lists_workflow_yamls_in_order(self) -> None:
+        """Workflow linting targets the workflow YAML files only."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+            (workflows / "release.yml").write_text("name: Release\n", encoding="utf-8")
+            (workflows / "notes.txt").write_text("ignore\n", encoding="utf-8")
+            self.assertEqual(
+                check.workflow_files(root),
+                [".github/workflows/ci.yml", ".github/workflows/release.yml"],
+            )
 
 
 class GateCommandTests(unittest.TestCase):

@@ -35,4 +35,6 @@ pub use process::{
     BoxedTransport, BridgeTransport, SpawnTransport, TransportFuture, drain_stderr, spawn_bridge,
 };
 pub use session::BridgeSession;
-pub use source::{Chapter, MangasPage, Page, SearchFilter, Series, SeriesUpdate, SourceInfo};
+pub use source::{
+    Chapter, MangasPage, Page, PageList, SearchFilter, Series, SeriesUpdate, SourceInfo,
+};

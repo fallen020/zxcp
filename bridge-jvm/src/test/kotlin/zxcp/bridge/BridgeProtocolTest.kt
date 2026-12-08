@@ -24,7 +24,7 @@ class BridgeProtocolTest {
 
         assertEquals(1, number(result, "protocolVersion"))
         assertEquals(BRIDGE_VERSION, text(result, "bridgeVersion"))
-        assertEquals(listOf(4L, 6L), numbers(result, "extensionLibVersions"))
+        assertEquals(listOf(6L), numbers(result, "extensionLibVersions"))
     }
 
     @Test

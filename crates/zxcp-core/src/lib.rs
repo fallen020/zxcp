@@ -14,7 +14,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 ///
 /// The wire code and the manifest minor agree, so this set is shared by trust checks, browse
 /// output, installation, and the handshake with the JVM host.
-pub const SUPPORTED_EXTENSION_LIB_VERSIONS: &[u32] = &[4, 6];
+pub const SUPPORTED_EXTENSION_LIB_VERSIONS: &[u32] = &[6];
 
 /// Reports whether a manifest version such as `1.6` is supported by this build.
 #[must_use]
@@ -55,7 +55,7 @@ mod tests {
 
     #[test]
     fn library_versions_are_checked_against_the_shared_set() {
-        assert!(library_version_supported("1.4"));
+        assert!(!library_version_supported("1.4"));
         assert!(library_version_supported("1.6"));
         assert!(!library_version_supported("1.5"));
         assert!(!library_version_supported("2.0"));

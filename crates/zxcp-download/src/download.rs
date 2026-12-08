@@ -95,10 +95,16 @@ pub struct ChapterRequest {
     pub chapter_scanlator: String,
     /// Image URLs in page order.
     pub page_urls: Vec<String>,
+    /// Request headers per Page image, aligned with `page_urls`.
+    pub page_headers: Vec<Vec<(String, String)>>,
     /// Preferred Cover URL, normally the Series thumbnail.
     pub cover_url: Option<String>,
     /// Cover URL used when the preferred one cannot be fetched.
     pub cover_fallback_url: Option<String>,
+    /// Request headers for the preferred Cover URL.
+    pub cover_headers: Vec<(String, String)>,
+    /// Request headers for the fallback Cover URL.
+    pub cover_fallback_headers: Vec<(String, String)>,
     /// Staging directory kept by an earlier attempt, reused when it still exists.
     pub resume_staging: Option<PathBuf>,
 }
@@ -249,13 +255,14 @@ fn write_page(staging: &Path, number: usize, extension: &str, bytes: &[u8]) -> R
 async fn stage_one<F, Fut>(
     number: usize,
     url: String,
+    headers: Vec<(String, String)>,
     staging: PathBuf,
     fetch: Arc<F>,
     retry: Retry,
     permits: Arc<Semaphore>,
 ) -> PageOutcome
 where
-    F: Fn(String) -> Fut + Send + Sync + 'static,
+    F: Fn(String, Vec<(String, String)>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
 {
     let failure = |message: String| PageOutcome {
@@ -268,7 +275,7 @@ where
     let delays = retry.delays().to_vec();
     let mut attempts = 0usize;
     loop {
-        match fetch(url.clone()).await {
+        match fetch(url.clone(), headers.clone()).await {
             Ok(bytes) => {
                 let extension = sniff_image_extension(&bytes);
                 let written = spawn_blocking({
@@ -310,7 +317,7 @@ async fn stage_pages<F, Fut>(
     permits: &Arc<Semaphore>,
 ) -> (Vec<StagedFile>, Vec<String>)
 where
-    F: Fn(String) -> Fut + Send + Sync + 'static,
+    F: Fn(String, Vec<(String, String)>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
 {
     let total = request.page_urls.len();
@@ -340,10 +347,12 @@ where
         let page_permits = Arc::clone(permits);
         let page_staging = staging.to_path_buf();
         let page_url = url.clone();
+        let page_headers = request.page_headers.get(index).cloned().unwrap_or_default();
         tasks.spawn(async move {
             let outcome = stage_one(
                 number,
                 page_url,
+                page_headers,
                 page_staging,
                 page_fetch,
                 page_retry,
@@ -386,12 +395,12 @@ async fn select_cover<F, Fut>(
     fetch: &Arc<F>,
 ) -> Result<(Vec<u8>, &'static str), String>
 where
-    F: Fn(String) -> Fut + Send + Sync + 'static,
+    F: Fn(String, Vec<(String, String)>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
 {
     if let Some(url) = request.cover_url.as_deref()
         && !url.trim().is_empty()
-        && let Ok(bytes) = fetch(url.to_owned()).await
+        && let Ok(bytes) = fetch(url.to_owned(), request.cover_headers.clone()).await
     {
         let extension = sniff_image_extension(&bytes);
         return Ok((bytes, extension));
@@ -403,7 +412,7 @@ where
                 return Ok((bytes, page.extension));
             }
         }
-        if let Ok(bytes) = fetch(url.to_owned()).await {
+        if let Ok(bytes) = fetch(url.to_owned(), request.cover_fallback_headers.clone()).await {
             let extension = sniff_image_extension(&bytes);
             return Ok((bytes, extension));
         }
@@ -490,7 +499,7 @@ pub async fn download_chapter<F, Fut, J>(
     page_permits: Arc<Semaphore>,
 ) -> Result<ChapterResult, ChapterFailure>
 where
-    F: Fn(String) -> Fut + Send + Sync + 'static,
+    F: Fn(String, Vec<(String, String)>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
     J: JobHandle + Send + Sync,
 {
@@ -665,7 +674,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path, sync::Arc};
+    use std::{
+        fs,
+        path::Path,
+        sync::{Arc, Mutex},
+    };
 
     use tokio::sync::Semaphore;
 
@@ -685,8 +698,11 @@ mod tests {
             chapter_name: "Chapter 12.5".to_owned(),
             chapter_scanlator: "Scanlator".to_owned(),
             page_urls: vec!["https://series.test/one.bin".to_owned()],
+            page_headers: Vec::new(),
             cover_url: Some("https://series.test/cover.jpg".to_owned()),
             cover_fallback_url: None,
+            cover_headers: Vec::new(),
+            cover_fallback_headers: Vec::new(),
             resume_staging: None,
         }
     }
@@ -725,7 +741,9 @@ mod tests {
     async fn a_non_default_padding_width_is_used_for_the_archive_name() {
         let root = tempfile::tempdir().expect("temporary directory");
         let chapter = request(root.path());
-        let fetch = |_url: String| async { Ok::<Vec<u8>, String>(b"\x89PNG\r\n\x1a\n".to_vec()) };
+        let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+            Ok::<Vec<u8>, String>(b"\x89PNG\r\n\x1a\n".to_vec())
+        };
 
         let result = download_chapter(
             chapter,
@@ -745,11 +763,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cover_fetches_use_cover_headers_not_page_headers() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let mut chapter = request(root.path());
+        let page_url = chapter.page_urls[0].clone();
+        let cover_url = chapter.cover_url.clone().expect("thumbnail URL");
+        let fallback_url = "https://series.test/fallback.jpg".to_owned();
+        chapter.cover_fallback_url = Some(fallback_url.clone());
+        let page_headers = vec![("Referer".to_owned(), "https://series.test/page".to_owned())];
+        let cover_headers = vec![(
+            "Referer".to_owned(),
+            "https://series.test/series".to_owned(),
+        )];
+        let fallback_headers = vec![(
+            "Referer".to_owned(),
+            "https://series.test/chapter".to_owned(),
+        )];
+        chapter.page_headers = vec![page_headers.clone()];
+        chapter.cover_headers = cover_headers.clone();
+        chapter.cover_fallback_headers = fallback_headers.clone();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        let fetch = move |url: String, headers: Vec<(String, String)>| {
+            let recorded = Arc::clone(&recorded);
+            let cover_url = cover_url.clone();
+            async move {
+                recorded
+                    .lock()
+                    .expect("recording is usable")
+                    .push((url.clone(), headers));
+                if url == cover_url {
+                    Err("thumbnail unavailable".to_owned())
+                } else {
+                    Ok(b"\x89PNG\r\n\x1a\n".to_vec())
+                }
+            }
+        };
+
+        download_chapter(
+            chapter,
+            3,
+            fetch,
+            &Recorder,
+            Retry::none(),
+            Arc::new(Semaphore::new(PAGE_CONCURRENCY)),
+        )
+        .await
+        .expect("download succeeds with the fallback cover");
+
+        let calls = calls.lock().expect("recording is usable");
+        let headers_for = |url: &str| {
+            calls
+                .iter()
+                .find(|(called, _)| called == url)
+                .map(|(_, headers)| headers.clone())
+                .unwrap_or_else(|| panic!("no fetch recorded for {url}"))
+        };
+        assert_eq!(headers_for(&page_url), page_headers);
+        assert_eq!(headers_for("https://series.test/cover.jpg"), cover_headers);
+        assert_eq!(headers_for(&fallback_url), fallback_headers);
+    }
+
+    #[tokio::test]
     async fn an_invalid_segment_is_refused_without_a_staging_directory() {
         let root = tempfile::tempdir().expect("temporary directory");
         let mut chapter = request(root.path());
         chapter.source = "CON".to_owned();
-        let fetch = |_url: String| async { Ok::<Vec<u8>, String>(Vec::new()) };
+        let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+            Ok::<Vec<u8>, String>(Vec::new())
+        };
 
         let failure = download_chapter(
             chapter,

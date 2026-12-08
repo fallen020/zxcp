@@ -120,7 +120,7 @@ class BridgeServer {
                             errorFrame(
                                 request.id,
                                 RpcError.REQUEST_ERROR,
-                                failure.message.orEmpty(),
+                                failure.message?.takeIf(String::isNotBlank) ?: failure.javaClass.name,
                             ),
                         )
                     }

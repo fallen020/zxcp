@@ -83,8 +83,32 @@ pub struct SeriesUpdate {
     pub chapters: Vec<Chapter>,
 }
 
+/// Header names never forwarded to image hosts.
+const DENIED_HEADERS: [&str; 5] = [
+    "host",
+    "content-length",
+    "cookie",
+    "connection",
+    "transfer-encoding",
+];
+
+/// Flattens a header map into ordered pairs, dropping hop-by-hop and sensitive names.
+fn flatten_headers(
+    headers: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| !DENIED_HEADERS.contains(&name.to_ascii_lowercase().as_str()))
+        .flat_map(|(name, values)| {
+            values
+                .iter()
+                .map(move |value| (name.clone(), value.clone()))
+        })
+        .collect()
+}
+
 /// One page image within a chapter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Page {
     /// Zero-based page index.
@@ -93,6 +117,36 @@ pub struct Page {
     pub url: String,
     /// Resolved image URL, when the source supplies one.
     pub image_url: Option<String>,
+    /// Headers the source requires for this page image.
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl Page {
+    /// Flattens this page headers into ordered pairs, minus denied names.
+    #[must_use]
+    pub fn header_pairs(&self) -> Vec<(String, String)> {
+        flatten_headers(&self.headers)
+    }
+}
+
+/// Pages of one chapter with the request headers the source requires.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageList {
+    /// Page images in chapter order.
+    pub pages: Vec<Page>,
+    /// Header name with its values, as supplied by the source.
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl PageList {
+    /// Flattens the header map into ordered name and value pairs, minus denied names.
+    #[must_use]
+    pub fn header_pairs(&self) -> Vec<(String, String)> {
+        flatten_headers(&self.headers)
+    }
 }
 
 #[cfg(test)]
@@ -120,5 +174,48 @@ mod tests {
 
         assert_eq!(chapter.chapter_number, 12.5);
         assert_eq!(chapter.date_upload, 123);
+    }
+
+    #[test]
+    fn page_without_headers_deserializes_with_empty_headers() {
+        let page: Page =
+            serde_json::from_str(r#"{"index":0,"url":"https://img.test/0.webp","imageUrl":null}"#)
+                .expect("deserialize page");
+
+        assert!(page.headers.is_empty());
+        assert_eq!(page.header_pairs(), Vec::<(String, String)>::new());
+    }
+
+    #[test]
+    fn header_pairs_drop_hop_by_hop_and_sensitive_names() {
+        let list: PageList = serde_json::from_str(
+            r#"{"pages":[],"headers":{
+                "Host":["img.test"],
+                "Content-Length":["42"],
+                "Cookie":["session=secret"],
+                "Connection":["keep-alive"],
+                "Transfer-Encoding":["chunked"],
+                "Referer":["https://site.test/"],
+                "User-Agent":["test-agent"]
+            }}"#,
+        )
+        .expect("deserialize page list");
+
+        assert_eq!(
+            list.header_pairs(),
+            vec![
+                ("Referer".to_owned(), "https://site.test/".to_owned()),
+                ("User-Agent".to_owned(), "test-agent".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn page_list_without_headers_deserializes_with_empty_headers() {
+        let list: PageList =
+            serde_json::from_str(r#"{"pages":[]}"#).expect("deserialize pages-only page list");
+
+        assert_eq!(list.pages.len(), 0);
+        assert_eq!(list.header_pairs(), Vec::<(String, String)>::new());
     }
 }

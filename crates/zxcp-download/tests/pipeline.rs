@@ -94,8 +94,11 @@ fn request(root: &Path) -> ChapterRequest {
         chapter_name: "Chapter 12.5".to_owned(),
         chapter_scanlator: "Scanlator".to_owned(),
         page_urls: vec!["https://series.test/one.bin".to_owned()],
+        page_headers: Vec::new(),
         cover_url: Some("https://series.test/cover.jpg".to_owned()),
         cover_fallback_url: None,
+        cover_headers: Vec::new(),
+        cover_fallback_headers: Vec::new(),
         resume_staging: None,
     }
 }
@@ -120,7 +123,7 @@ async fn a_failed_page_is_retried_at_two_four_and_eight_seconds() {
     let chapter = request(root.path());
     let page_url = chapter.page_urls[0].clone();
     let (attempts, mut received) = mpsc::unbounded_channel::<Instant>();
-    let fetch = move |_url: String| {
+    let fetch = move |_url: String, _headers: Vec<(String, String)>| {
         let attempts = attempts.clone();
         async move {
             let _ = attempts.send(Instant::now());
@@ -171,7 +174,7 @@ async fn at_most_five_pages_are_fetched_at_once() {
     let (requests, mut received) = mpsc::unbounded_channel::<(String, oneshot::Sender<()>)>();
     let shared_active = Arc::clone(&active);
     let shared_peak = Arc::clone(&peak);
-    let fetch = move |url: String| {
+    let fetch = move |url: String, _headers: Vec<(String, String)>| {
         let requests = requests.clone();
         let active = Arc::clone(&shared_active);
         let peak = Arc::clone(&shared_peak);
@@ -222,7 +225,7 @@ async fn a_failed_page_is_isolated_and_blocks_publication() {
     let bad = "https://series.test/bad.bin".to_owned();
     chapter.page_urls = vec![good, bad.clone()];
     let failing_url = bad.clone();
-    let fetch = move |url: String| {
+    let fetch = move |url: String, _headers: Vec<(String, String)>| {
         let failing_url = failing_url.clone();
         async move {
             if url == failing_url {
@@ -252,6 +255,128 @@ async fn a_failed_page_is_isolated_and_blocks_publication() {
 }
 
 #[tokio::test]
+async fn page_headers_reach_the_fetcher() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let mut chapter = request(root.path());
+    let page_url = "https://series.test/guarded.bin".to_owned();
+    chapter.page_urls = vec![page_url.clone()];
+    let referer = (
+        "Referer".to_owned(),
+        "https://series.test/chapter".to_owned(),
+    );
+    let custom = ("X-Request-Token".to_owned(), "token".to_owned());
+    chapter.page_headers = vec![vec![referer.clone(), custom.clone()]];
+    chapter.cover_url = None;
+    chapter.cover_fallback_url = Some(page_url.clone());
+    let guarded = page_url.clone();
+    let seen = Arc::new(Mutex::new(Vec::<(String, Vec<(String, String)>)>::new()));
+    let recorded = Arc::clone(&seen);
+    let expected_referer = referer.clone();
+    let expected_custom = custom.clone();
+    let fetch = move |url: String, headers: Vec<(String, String)>| {
+        let guarded = guarded.clone();
+        let referer = expected_referer.clone();
+        let custom = expected_custom.clone();
+        let recorded = Arc::clone(&recorded);
+        async move {
+            recorded
+                .lock()
+                .expect("recording is usable")
+                .push((url.clone(), headers.clone()));
+            if url == guarded && (!headers.contains(&referer) || !headers.contains(&custom)) {
+                return Err(format!("missing required headers: {headers:?}"));
+            }
+            Ok::<Vec<u8>, String>(PNG.to_vec())
+        }
+    };
+
+    let result = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await;
+
+    let seen = seen.lock().expect("recording is usable");
+    let page_call = seen
+        .iter()
+        .find(|(url, _)| url == &page_url)
+        .unwrap_or_else(|| panic!("page was not fetched: {seen:?}"));
+    assert!(
+        page_call.1.contains(&referer),
+        "missing Referer: {:?}",
+        page_call.1
+    );
+    assert!(
+        page_call.1.contains(&custom),
+        "missing custom header: {:?}",
+        page_call.1
+    );
+    drop(seen);
+    let result = result.expect("download succeeds");
+    assert_eq!(result.pages, 1);
+}
+
+#[tokio::test]
+async fn fallback_cover_uses_fallback_headers_when_thumbnail_fails() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let mut chapter = request(root.path());
+    let fallback_url = "https://series.test/fallback.jpg".to_owned();
+    chapter.cover_url = Some("https://series.test/cover.jpg".to_owned());
+    chapter.cover_fallback_url = Some(fallback_url.clone());
+    let thumbnail_headers = vec![(
+        "Referer".to_owned(),
+        "https://series.test/series".to_owned(),
+    )];
+    chapter.cover_headers = thumbnail_headers.clone();
+    let fallback_headers = vec![("X-Token".to_owned(), "token".to_owned())];
+    chapter.cover_fallback_headers = fallback_headers.clone();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let fetch = move |url: String, headers: Vec<(String, String)>| {
+        let recorded = Arc::clone(&recorded);
+        async move {
+            recorded
+                .lock()
+                .expect("recording is usable")
+                .push((url.clone(), headers));
+            if url == "https://series.test/cover.jpg" {
+                Err("thumbnail unavailable".to_owned())
+            } else {
+                Ok::<Vec<u8>, String>(PNG.to_vec())
+            }
+        }
+    };
+
+    let result = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("download succeeds");
+
+    assert_eq!(result.pages, 1);
+    let calls = calls.lock().expect("recording is usable");
+    let thumbnail_call = calls
+        .iter()
+        .find(|(url, _)| url == "https://series.test/cover.jpg")
+        .unwrap_or_else(|| panic!("thumbnail was not fetched: {calls:?}"));
+    assert_eq!(thumbnail_call.1, thumbnail_headers);
+    let fallback_call = calls
+        .iter()
+        .find(|(url, _)| url == "https://series.test/fallback.jpg")
+        .unwrap_or_else(|| panic!("fallback cover was not fetched: {calls:?}"));
+    assert_eq!(fallback_call.1, fallback_headers);
+}
+
+#[tokio::test]
 async fn a_resume_skips_staged_pages_and_publishes_without_refetching() {
     let root = tempfile::tempdir().expect("temporary directory");
     let mut chapter = request(root.path());
@@ -263,7 +388,7 @@ async fn a_resume_skips_staged_pages_and_publishes_without_refetching() {
     chapter.resume_staging = Some(staging.clone());
     let calls = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&calls);
-    let fetch = move |url: String| {
+    let fetch = move |url: String, _headers: Vec<(String, String)>| {
         let recorded = Arc::clone(&recorded);
         async move {
             recorded
@@ -299,7 +424,9 @@ async fn a_short_page_list_is_rejected_before_publication() {
     let root = tempfile::tempdir().expect("temporary directory");
     let mut chapter = request(root.path());
     chapter.page_urls = vec!["https://series.test/one.bin".to_owned()];
-    let fetch = |_url: String| async { Err::<Vec<u8>, String>("missing".to_owned()) };
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Err::<Vec<u8>, String>("missing".to_owned())
+    };
     let job = RecordingJob::default();
 
     let failure = download_chapter(chapter, 3, fetch, &job, Retry::none(), page_slots())
@@ -332,7 +459,7 @@ async fn a_truncated_partial_page_is_refetched_before_publication() {
 
     let calls = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&calls);
-    let fetch = move |url: String| {
+    let fetch = move |url: String, _headers: Vec<(String, String)>| {
         let recorded = Arc::clone(&recorded);
         async move {
             recorded.lock().expect("recording is usable").push(url);
