@@ -22,26 +22,22 @@ jobs:
   plan:
     timeout-minutes: 15
     runs-on: "ubuntu-22.04"
-    # A tag push creates the draft release in this job, which needs a write token.
     permissions:
       contents: write
     outputs:
       val: ${{ steps.plan.outputs.manifest }}
       tag: ${{ !github.event.pull_request && github.ref_name || '' }}
       publishing: ${{ !github.event.pull_request }}
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
           submodules: recursive
-      # PR runs are plan-only (`publishing` is false); tag pushes must pass this
-      # before any build or publish step starts.
       - name: Validate release tag
         if: ${{ !github.event.pull_request }}
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           TAG: ${{ github.ref_name }}
@@ -79,7 +75,10 @@ jobs:
           esac
       - name: Install dist
         shell: bash
-        run: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh | sh"
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh -o "$RUNNER_TEMP/cargo-dist-installer.sh"
+          echo "abb014a8486f08a3c2d9dd8bbf2c646c62fab61b1f1c9ff5bf2811ab305d17b1  $RUNNER_TEMP/cargo-dist-installer.sh" | sha256sum -c -
+          sh "$RUNNER_TEMP/cargo-dist-installer.sh"
       - name: Cache dist
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -90,6 +89,7 @@ jobs:
       - id: plan
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           TAG: ${{ github.ref_name }}
         run: |
@@ -141,7 +141,27 @@ jobs:
       - name: "Build bridge JAR"
         uses: "./.github/actions/bridge-jar"
       - name: Install dist
-        run: ${{ matrix.install_dist.run }}
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh -o "$RUNNER_TEMP/cargo-dist-installer.sh"
+          checksum_line="abb014a8486f08a3c2d9dd8bbf2c646c62fab61b1f1c9ff5bf2811ab305d17b1  $RUNNER_TEMP/cargo-dist-installer.sh"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "$checksum_line" | sha256sum -c -
+          else
+            echo "$checksum_line" | shasum -a 256 -c -
+          fi
+          sh "$RUNNER_TEMP/cargo-dist-installer.sh"
+      - name: Install dist (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP "cargo-dist-installer.ps1"
+          Invoke-WebRequest -Uri "https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.ps1" -OutFile $installer
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $installer).Hash.ToLowerInvariant()
+          if ($hash -ne "71ba4767a6fc2c0a553bb098cfab3c233e23558d2a21b598e2feb56427b113d3") { throw "cargo-dist installer checksum mismatch" }
+          Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+          & $installer
       - name: Fetch local artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -240,7 +260,6 @@ jobs:
       contents: write
     timeout-minutes: 30
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       TAG: ${{ needs.plan.outputs.tag }}
     runs-on: "ubuntu-22.04"
     outputs:
@@ -264,6 +283,8 @@ jobs:
           merge-multiple: true
       - id: host
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag_args=()
           if [ -n "$TAG" ]; then tag_args=("--tag=$TAG"); fi
@@ -289,6 +310,7 @@ jobs:
           rm -f artifacts/*-dist-manifest.json
       - name: Create GitHub Release
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PRERELEASE_FLAG: "${{ fromJson(steps.host.outputs.manifest).announcement_is_prerelease && '--prerelease' || '' }}"
           ANNOUNCEMENT_TITLE: "${{ fromJson(steps.host.outputs.manifest).announcement_title }}"
           ANNOUNCEMENT_BODY: "${{ fromJson(steps.host.outputs.manifest).announcement_github_body }}"
@@ -307,8 +329,6 @@ jobs:
     if: ${{ always() && needs.host.result == 'success' }}
     timeout-minutes: 15
     runs-on: "ubuntu-22.04"
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:

@@ -502,9 +502,11 @@ async fn a_failed_keeps_its_staging_directory_and_records_an_error_job() {
         .expect("job exists");
     assert_eq!(job.state, "error");
     assert!(job.error.is_some());
+    let stored_path = Path::new(job.staging_path.as_deref().expect("staging path"));
+    assert_eq!(stored_path.file_name(), staging[0].file_name());
     assert_eq!(
-        Path::new(job.staging_path.as_deref().expect("staging path")),
-        staging[0]
+        fs::canonicalize(stored_path).expect("stored staging exists"),
+        fs::canonicalize(&staging[0]).expect("kept staging exists")
     );
 }
 

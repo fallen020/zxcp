@@ -11,3 +11,8 @@ package = false
 
 [tool.ruff]
 line-length = 99
+
+[dependency-groups]
+dev = [
+    "ruff==0.17.6",
+]

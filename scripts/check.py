@@ -31,11 +31,9 @@ import urllib.request
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-RUFF_VERSION = "0.17.6"
-
 RUFF_COMMANDS: list[list[str]] = [
-    ["uv", "run", "--with", f"ruff=={RUFF_VERSION}", "ruff", "format", "--check", "."],
-    ["uv", "run", "--with", f"ruff=={RUFF_VERSION}", "ruff", "check", "."],
+    ["uv", "run", "--locked", "ruff", "format", "--check", "."],
+    ["uv", "run", "--locked", "ruff", "check", "."],
 ]
 
 ACTIONLINT_VERSION = "1.7.12"

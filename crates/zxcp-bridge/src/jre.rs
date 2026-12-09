@@ -484,6 +484,7 @@ fn extract_archive(kind: ArchiveKind, bytes: &[u8], stage: &Path) -> Result<(), 
             let entries = archive
                 .entries()
                 .map_err(|error| JreError::Archive(error.to_string()))?;
+            let mut symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
             for entry in entries {
                 let mut entry = entry.map_err(|error| JreError::Archive(error.to_string()))?;
                 let path = entry
@@ -491,12 +492,20 @@ fn extract_archive(kind: ArchiveKind, bytes: &[u8], stage: &Path) -> Result<(), 
                     .map_err(|error| JreError::Archive(error.to_string()))?
                     .into_owned();
                 guard_path(&path)?;
-                let hard_link = entry.header().entry_type().is_hard_link();
-                if let Some(link) = entry
+                let entry_type = entry.header().entry_type();
+                let hard_link = entry_type.is_hard_link();
+                let link_name = entry
                     .link_name()
                     .map_err(|error| JreError::Archive(error.to_string()))?
-                {
-                    guard_link(&path, &link, hard_link)?;
+                    .map(std::borrow::Cow::into_owned);
+                if let Some(link) = &link_name {
+                    guard_link(&path, link, hard_link)?;
+                }
+                if entry_type.is_symlink() {
+                    let link = link_name
+                        .ok_or_else(|| JreError::UnsafeEntry(path.display().to_string()))?;
+                    symlinks.push((normalized_entry_path(&path), link));
+                    continue;
                 }
                 let unpacked = entry
                     .unpack_in(stage)
@@ -505,6 +514,7 @@ fn extract_archive(kind: ArchiveKind, bytes: &[u8], stage: &Path) -> Result<(), 
                     return Err(JreError::UnsafeEntry(path.display().to_string()));
                 }
             }
+            create_collected_symlinks(symlinks, stage)?;
         }
         ArchiveKind::Zip => {
             let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
@@ -589,6 +599,250 @@ fn guard_link(entry_path: &Path, link: &Path, hard_link: bool) -> Result<(), Jre
             }
         }
     }
+    Ok(())
+}
+
+/// Creates every collected symlink after the regular entries exist.
+///
+/// Ready symlinks are created first. When none are ready, the fallback
+/// creates symlinks whose ancestors and target path hold no still-pending
+/// symlink, shrinking the pending set each round.
+fn create_collected_symlinks(
+    symlinks: Vec<(PathBuf, PathBuf)>,
+    stage: &Path,
+) -> Result<(), JreError> {
+    let mut pending = symlinks;
+    while !pending.is_empty() {
+        let pending_paths: Vec<PathBuf> = pending.iter().map(|(path, _)| path.clone()).collect();
+        let mut deferred: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut progressed = false;
+        for (path, link) in pending {
+            if symlink_ready(&path, &link, stage, &pending_paths) {
+                create_symlink(&path, &link, stage)?;
+                progressed = true;
+            } else {
+                deferred.push((path, link));
+            }
+        }
+        if deferred.is_empty() {
+            break;
+        }
+        if !progressed {
+            let mut remaining = deferred;
+            while !remaining.is_empty() {
+                let remaining_paths: Vec<PathBuf> =
+                    remaining.iter().map(|(path, _)| path.clone()).collect();
+                let mut still: Vec<(PathBuf, PathBuf)> = Vec::new();
+                let mut created_any = false;
+                for (path, link) in remaining {
+                    if fallback_eligible(&path, &link, &remaining_paths) {
+                        create_symlink(&path, &link, stage)?;
+                        created_any = true;
+                    } else {
+                        still.push((path, link));
+                    }
+                }
+                if still.is_empty() {
+                    break;
+                }
+                if !created_any {
+                    let Some((path, _)) = still.first() else {
+                        break;
+                    };
+                    return Err(JreError::UnsafeEntry(path.display().to_string()));
+                }
+                remaining = still;
+            }
+            break;
+        }
+        pending = deferred;
+    }
+    Ok(())
+}
+
+/// Reports whether a collected symlink can be created now.
+///
+/// Creation waits until no ancestor is a still-pending symlink and the
+/// target path exists, so a symlink to another collected symlink is
+/// created only after the intermediate symlink.
+fn symlink_ready(entry_path: &Path, link: &Path, stage: &Path, pending_paths: &[PathBuf]) -> bool {
+    let normalized_entry = normalized_entry_path(entry_path);
+    if has_pending_parent_symlink(&normalized_entry, pending_paths) {
+        return false;
+    }
+    match fallback_target(&normalized_entry, link, pending_paths) {
+        FallbackTarget::PendingSymlink | FallbackTarget::Unresolvable => false,
+        FallbackTarget::Resolved(target) => {
+            if target
+                .ancestors()
+                .any(|ancestor| pending_paths.iter().any(|pending| pending == ancestor))
+            {
+                return false;
+            }
+            stage.join(target).symlink_metadata().is_ok()
+        }
+    }
+}
+
+fn has_pending_parent_symlink(entry_path: &Path, pending_paths: &[PathBuf]) -> bool {
+    entry_path
+        .ancestors()
+        .skip(1)
+        .any(|ancestor| pending_paths.iter().any(|pending| pending == ancestor))
+}
+
+/// Reports whether a fallback creation can proceed without guessing.
+///
+/// Ancestor symlinks and symlinks on the target path are created first,
+/// so the Windows type choice sees the intermediate symlink already in
+/// place. A dangling final target has no evidence of its kind and
+/// remains eligible here.
+fn fallback_eligible(entry_path: &Path, link: &Path, pending_paths: &[PathBuf]) -> bool {
+    let normalized_entry = normalized_entry_path(entry_path);
+    if has_pending_parent_symlink(&normalized_entry, pending_paths) {
+        return false;
+    }
+    match fallback_target(&normalized_entry, link, pending_paths) {
+        FallbackTarget::PendingSymlink | FallbackTarget::Unresolvable => false,
+        FallbackTarget::Resolved(target) => !target
+            .ancestors()
+            .any(|ancestor| pending_paths.iter().any(|pending| pending == ancestor)),
+    }
+}
+
+fn normalized_entry_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        if let Component::Normal(name) = component {
+            normalized.push(name);
+        }
+    }
+    normalized
+}
+
+enum FallbackTarget {
+    Resolved(PathBuf),
+    PendingSymlink,
+    Unresolvable,
+}
+
+fn fallback_target(entry_path: &Path, link: &Path, pending_paths: &[PathBuf]) -> FallbackTarget {
+    let mut normalized = entry_path
+        .parent()
+        .map_or_else(PathBuf::new, normalized_entry_path);
+    for component in link.components() {
+        match component {
+            Component::Normal(name) => normalized.push(name),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if pending_paths.iter().any(|pending| pending == &normalized) {
+                    return FallbackTarget::PendingSymlink;
+                }
+                if !normalized.pop() {
+                    return FallbackTarget::Unresolvable;
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => return FallbackTarget::Unresolvable,
+        }
+    }
+    FallbackTarget::Resolved(normalized)
+}
+
+/// Prepares the destination of one collected symlink inside the stage.
+///
+/// The deepest existing parent must resolve inside the stage before any
+/// parent folders are created or an existing destination is removed. An
+/// ancestor symlink that leads outside the stage is refused here, so
+/// creation never follows it.
+fn prepare_symlink_destination(entry_path: &Path, stage: &Path) -> Result<PathBuf, JreError> {
+    let destination = stage.join(entry_path);
+    let parent = destination
+        .parent()
+        .map_or_else(|| stage.to_path_buf(), Path::to_path_buf);
+    let canonical_stage = fs::canonicalize(stage)
+        .map_err(|error| JreError::Io(format!("{}: {error}", stage.display())))?;
+    let mut existing = parent.clone();
+    while existing.symlink_metadata().is_err() && !existing.pop() {}
+    let canonical_existing = fs::canonicalize(&existing)
+        .map_err(|_| JreError::UnsafeEntry(destination.display().to_string()))?;
+    if !canonical_existing.starts_with(&canonical_stage) {
+        return Err(JreError::UnsafeEntry(destination.display().to_string()));
+    }
+    fs::create_dir_all(&parent)
+        .map_err(|error| JreError::Io(format!("{}: {error}", parent.display())))?;
+    let canonical_parent = fs::canonicalize(&parent)
+        .map_err(|_| JreError::UnsafeEntry(destination.display().to_string()))?;
+    if !canonical_parent.starts_with(&canonical_stage) {
+        return Err(JreError::UnsafeEntry(destination.display().to_string()));
+    }
+    if let Ok(metadata) = destination.symlink_metadata() {
+        if metadata.file_type().is_dir() {
+            return Err(JreError::UnsafeEntry(destination.display().to_string()));
+        }
+        fs::remove_file(&destination)
+            .map_err(|error| JreError::Io(format!("{}: {error}", destination.display())))?;
+    }
+    Ok(destination)
+}
+
+/// Creates a symlink with a target rebuilt from platform components.
+///
+/// Archive targets use forward slashes on every platform. Rebuilding the
+/// target component by component stores a native relative target, so the
+/// installed link can be read back through the platform path handling. A
+/// target that resolves to an existing directory inside the stage gets a
+/// directory symlink; anything else gets a file symlink.
+#[cfg(windows)]
+fn create_windows_symlink(entry_path: &Path, link: &Path, stage: &Path) -> Result<(), JreError> {
+    let mut target = PathBuf::new();
+    for component in link.components() {
+        match component {
+            Component::Normal(name) => target.push(name),
+            Component::ParentDir => target.push(".."),
+            Component::CurDir => target.push("."),
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(JreError::UnsafeEntry(link.display().to_string()));
+            }
+        }
+    }
+    let destination = prepare_symlink_destination(entry_path, stage)?;
+    let parent = destination
+        .parent()
+        .map_or_else(|| stage.to_path_buf(), Path::to_path_buf);
+    let resolved_target = parent.join(&target);
+    let link_result = if resolved_target.is_dir() {
+        std::os::windows::fs::symlink_dir(&target, &destination)
+    } else {
+        std::os::windows::fs::symlink_file(&target, &destination)
+    };
+    link_result
+        .map_err(|error| JreError::Archive(format!("{}: {error}", destination.display())))?;
+    Ok(())
+}
+
+/// Creates one collected symlink in the staging tree.
+fn create_symlink(entry_path: &Path, link: &Path, stage: &Path) -> Result<(), JreError> {
+    #[cfg(windows)]
+    {
+        create_windows_symlink(entry_path, link, stage)
+    }
+    #[cfg(unix)]
+    {
+        create_unix_symlink(entry_path, link, stage)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (entry_path, link, stage);
+        Err(JreError::Archive("symlinks are unsupported".to_owned()))
+    }
+}
+
+/// Creates a symlink with the stored target on Unix systems.
+#[cfg(unix)]
+fn create_unix_symlink(entry_path: &Path, link: &Path, stage: &Path) -> Result<(), JreError> {
+    let destination = prepare_symlink_destination(entry_path, stage)?;
+    std::os::unix::fs::symlink(link, &destination)
+        .map_err(|error| JreError::Archive(format!("{}: {error}", destination.display())))?;
     Ok(())
 }
 
@@ -921,8 +1175,522 @@ mod tests {
             .join(&installed.directory)
             .join(relative);
         assert!(link.is_symlink(), "runtime lost its internal symlink");
+        let stored_target = fs::read_link(&link).expect("read stored symlink target");
+        assert_eq!(
+            stored_target,
+            Path::new("..").join("java.base").join("LICENSE")
+        );
         assert_eq!(
             fs::read_to_string(&link).expect("read through symlink"),
+            str::from_utf8(TEST_LICENSE_BYTES).expect("license bytes are text")
+        );
+    }
+
+    fn stub_fetcher_with_dir_symlink(symlink_first: bool) -> StubFetcher {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            if symlink_first {
+                append_symlink(&mut builder, "jdk-21-jre/legal/module", "java.base");
+            }
+            append_file(&mut builder, &test_java_path(), TEST_JAVA_BYTES);
+            append_file(&mut builder, TEST_LICENSE_PATH, TEST_LICENSE_BYTES);
+            if !symlink_first {
+                append_symlink(&mut builder, "jdk-21-jre/legal/module", "java.base");
+            }
+            builder.finish().expect("finish archive");
+        }
+        let archive = encoder.finish().expect("finish gzip");
+        let link = "https://assets.example/runtime.tar.gz".to_owned();
+        let response = stub_response(&link, &archive);
+        StubFetcher {
+            link,
+            response,
+            archive,
+        }
+    }
+
+    #[test]
+    fn install_accepts_a_relative_directory_symlink_that_stays_inside_the_archive() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher_with_dir_symlink(false);
+
+        let installed = install_jre(data_dir.path(), &fetcher).expect("install runtime");
+
+        let java = managed_java_path(data_dir.path()).expect("managed java");
+        assert!(java.is_file());
+        let link = data_dir
+            .path()
+            .join(JRE_DIR)
+            .join(&installed.directory)
+            .join("legal/module");
+        assert!(link.is_symlink(), "runtime lost its internal symlink");
+        let stored_target = fs::read_link(&link).expect("read stored symlink target");
+        assert_eq!(stored_target, Path::new("java.base"));
+        assert!(
+            link.is_dir(),
+            "directory symlink must resolve to a directory"
+        );
+        assert_eq!(
+            fs::read_to_string(link.join("LICENSE")).expect("read through directory symlink"),
+            str::from_utf8(TEST_LICENSE_BYTES).expect("license bytes are text")
+        );
+    }
+
+    #[test]
+    fn install_accepts_a_directory_symlink_listed_before_its_target() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher_with_dir_symlink(true);
+
+        let installed = install_jre(data_dir.path(), &fetcher).expect("install runtime");
+
+        let java = managed_java_path(data_dir.path()).expect("managed java");
+        assert!(java.is_file());
+        let link = data_dir
+            .path()
+            .join(JRE_DIR)
+            .join(&installed.directory)
+            .join("legal/module");
+        assert!(link.is_symlink(), "runtime lost its internal symlink");
+        let stored_target = fs::read_link(&link).expect("read stored symlink target");
+        assert_eq!(stored_target, Path::new("java.base"));
+        assert!(
+            link.is_dir(),
+            "directory symlink must resolve to a directory"
+        );
+        assert_eq!(
+            fs::read_to_string(link.join("LICENSE")).expect("read through directory symlink"),
+            str::from_utf8(TEST_LICENSE_BYTES).expect("license bytes are text")
+        );
+    }
+
+    fn stub_fetcher_with_chained_dir_symlink() -> StubFetcher {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            append_file(&mut builder, &test_java_path(), TEST_JAVA_BYTES);
+            append_file(&mut builder, TEST_LICENSE_PATH, TEST_LICENSE_BYTES);
+            append_symlink(&mut builder, "jdk-21-jre/legal/link", "module");
+            append_symlink(&mut builder, "jdk-21-jre/legal/module", "java.base");
+            builder.finish().expect("finish archive");
+        }
+        let archive = encoder.finish().expect("finish gzip");
+        let link = "https://assets.example/runtime.tar.gz".to_owned();
+        let response = stub_response(&link, &archive);
+        StubFetcher {
+            link,
+            response,
+            archive,
+        }
+    }
+
+    #[test]
+    fn install_accepts_a_chained_directory_symlink() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher_with_chained_dir_symlink();
+
+        let installed = install_jre(data_dir.path(), &fetcher).expect("install runtime");
+
+        let java = managed_java_path(data_dir.path()).expect("managed java");
+        assert!(java.is_file());
+        let link = data_dir
+            .path()
+            .join(JRE_DIR)
+            .join(&installed.directory)
+            .join("legal/link");
+        assert!(link.is_symlink(), "runtime lost its internal symlink");
+        let stored_target = fs::read_link(&link).expect("read stored symlink target");
+        assert_eq!(stored_target, Path::new("module"));
+        assert!(
+            link.is_dir(),
+            "directory symlink must resolve to a directory"
+        );
+        assert_eq!(
+            fs::read_to_string(link.join("LICENSE")).expect("read through directory symlink"),
+            str::from_utf8(TEST_LICENSE_BYTES).expect("license bytes are text")
+        );
+    }
+
+    fn stub_fetcher_with_escaping_chain_outside_file(descendant_first: bool) -> StubFetcher {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            append_file(&mut builder, &test_java_path(), TEST_JAVA_BYTES);
+            if descendant_first {
+                append_symlink(&mut builder, "jdk-21-jre/evil/victim", "../x");
+            }
+            append_symlink(&mut builder, TEST_CHAIN_LINK_PATH, "..");
+            append_symlink(&mut builder, TEST_EVIL_LINK_PATH, TEST_CHAIN_TARGET);
+            if !descendant_first {
+                append_symlink(&mut builder, "jdk-21-jre/evil/victim", "../x");
+            }
+            builder.finish().expect("finish archive");
+        }
+        let archive = encoder.finish().expect("finish gzip");
+        let link = "https://assets.example/runtime.tar.gz".to_owned();
+        let response = stub_response(&link, &archive);
+        StubFetcher {
+            link,
+            response,
+            archive,
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum OutsideKind {
+        Directory,
+        Symlink(PathBuf),
+        File,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct OutsideEntry {
+        kind: OutsideKind,
+        contents: Vec<u8>,
+        mode: Option<u32>,
+    }
+
+    fn snapshot_outside_tree(root: &Path) -> Vec<(String, OutsideEntry)> {
+        let mut snapshot = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+                .expect("read outside directory")
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("outside entry")
+                    .display()
+                    .to_string();
+                let metadata = path.symlink_metadata().expect("outside metadata");
+                #[cfg(unix)]
+                let mode = Some(std::os::unix::fs::MetadataExt::mode(&metadata));
+                #[cfg(windows)]
+                let mode = Some(std::os::windows::fs::MetadataExt::file_attributes(
+                    &metadata,
+                ));
+                #[cfg(not(any(unix, windows)))]
+                let mode = None;
+                let (kind, contents) = if metadata.file_type().is_symlink() {
+                    let target = fs::read_link(&path).expect("outside symlink target");
+                    (OutsideKind::Symlink(target), Vec::new())
+                } else if metadata.is_dir() {
+                    stack.push(path);
+                    (OutsideKind::Directory, Vec::new())
+                } else {
+                    (
+                        OutsideKind::File,
+                        fs::read(&path).expect("outside file bytes"),
+                    )
+                };
+                snapshot.push((
+                    relative,
+                    OutsideEntry {
+                        kind,
+                        contents,
+                        mode,
+                    },
+                ));
+            }
+        }
+        snapshot.sort_by(|left, right| left.0.cmp(&right.0));
+        snapshot
+    }
+
+    #[test]
+    fn install_rejects_a_symlink_under_an_escaping_symlink_without_touching_outside() {
+        for descendant_first in [false, true] {
+            let data_dir = tempfile::TempDir::new().expect("data directory");
+            let outside = data_dir.path().join(JRE_DIR).join("outside");
+            fs::create_dir_all(outside.join("subdir")).expect("outside directory");
+            fs::write(outside.join("victim"), "keep me").expect("outside file");
+            fs::write(outside.join("subdir/nested"), "nested").expect("outside nested file");
+            let before = snapshot_outside_tree(&outside);
+            let fetcher = stub_fetcher_with_escaping_chain_outside_file(descendant_first);
+
+            let result = install_jre(data_dir.path(), &fetcher);
+
+            assert!(matches!(result, Err(JreError::UnsafeEntry(_))));
+            assert_eq!(
+                snapshot_outside_tree(&outside),
+                before,
+                "outside file untouched"
+            );
+            assert!(
+                read_manifest(data_dir.path())
+                    .expect("read manifest")
+                    .is_none()
+            );
+        }
+    }
+
+    fn stub_fetcher_with_symlink_under_dangling_symlink() -> StubFetcher {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            append_file(&mut builder, &test_java_path(), TEST_JAVA_BYTES);
+            append_symlink(&mut builder, "jdk-21-jre/dirlink/inner", "../real");
+            append_symlink(&mut builder, "jdk-21-jre/dirlink", "missingdir");
+            builder.finish().expect("finish archive");
+        }
+        let archive = encoder.finish().expect("finish gzip");
+        let link = "https://assets.example/runtime.tar.gz".to_owned();
+        let response = stub_response(&link, &archive);
+        StubFetcher {
+            link,
+            response,
+            archive,
+        }
+    }
+
+    #[test]
+    fn install_rejects_a_symlink_under_a_dangling_symlink() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher_with_symlink_under_dangling_symlink();
+
+        let result = install_jre(data_dir.path(), &fetcher);
+
+        assert!(matches!(result, Err(JreError::UnsafeEntry(_))));
+        assert!(
+            read_manifest(data_dir.path())
+                .expect("read manifest")
+                .is_none()
+        );
+    }
+
+    fn stub_fetcher_with_symlink_replacing_directory() -> StubFetcher {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            append_file(&mut builder, &test_java_path(), TEST_JAVA_BYTES);
+            append_dir(&mut builder, "jdk-21-jre/x");
+            append_symlink(&mut builder, "jdk-21-jre/x", "bin");
+            builder.finish().expect("finish archive");
+        }
+        let archive = encoder.finish().expect("finish gzip");
+        let link = "https://assets.example/runtime.tar.gz".to_owned();
+        let response = stub_response(&link, &archive);
+        StubFetcher {
+            link,
+            response,
+            archive,
+        }
+    }
+
+    #[test]
+    fn install_rejects_a_symlink_replacing_a_directory_entry() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher_with_symlink_replacing_directory();
+
+        let result = install_jre(data_dir.path(), &fetcher);
+
+        assert!(matches!(result, Err(JreError::UnsafeEntry(_))));
+        assert!(
+            read_manifest(data_dir.path())
+                .expect("read manifest")
+                .is_none()
+        );
+    }
+
+    fn append_dir<W: std::io::Write>(builder: &mut tar::Builder<W>, name: &str) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_size(0);
+        header.set_mode(0o755);
+        header.set_path(name).expect("set entry path");
+        header.set_cksum();
+        builder.append(&header, &[][..]).expect("append directory");
+    }
+
+    #[test]
+    fn fallback_eligibility_waits_for_a_pending_component_cancelled_by_parent() {
+        assert!(!fallback_eligible(
+            Path::new("jdk/a/link"),
+            Path::new("../p/../realdir"),
+            &[PathBuf::from("jdk/a/link"), PathBuf::from("jdk/p")],
+        ));
+        assert!(fallback_eligible(
+            Path::new("jdk/link"),
+            Path::new("realdir"),
+            &[PathBuf::from("jdk/link")],
+        ));
+        assert!(!fallback_eligible(
+            Path::new("jdk/legal/link"),
+            Path::new("module"),
+            &[
+                PathBuf::from("jdk/legal/link"),
+                PathBuf::from("jdk/legal/module"),
+            ],
+        ));
+        assert!(!fallback_eligible(
+            Path::new("jdk/link"),
+            Path::new("../../outside"),
+            &[PathBuf::from("jdk/link")],
+        ));
+        assert!(!fallback_eligible(
+            Path::new("./jdk/a/link"),
+            Path::new("../p/../realdir"),
+            &[PathBuf::from("jdk/a/link"), PathBuf::from("jdk/p")],
+        ));
+        assert!(!fallback_eligible(
+            Path::new("./jdk/dirlink/inner"),
+            Path::new("../real"),
+            &[
+                PathBuf::from("jdk/dirlink/inner"),
+                PathBuf::from("jdk/dirlink"),
+            ],
+        ));
+    }
+
+    fn stub_fetcher_with_cyclic_parent_symlink() -> StubFetcher {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            append_file(&mut builder, &test_java_path(), TEST_JAVA_BYTES);
+            append_symlink(&mut builder, "jdk-21-jre/dirlink/inner", "../real");
+            append_symlink(&mut builder, "jdk-21-jre/dirlink", "dirlink");
+            builder.finish().expect("finish archive");
+        }
+        let archive = encoder.finish().expect("finish gzip");
+        let link = "https://assets.example/runtime.tar.gz".to_owned();
+        let response = stub_response(&link, &archive);
+        StubFetcher {
+            link,
+            response,
+            archive,
+        }
+    }
+
+    #[test]
+    fn extract_rejects_a_cyclic_symlink_without_materializing_its_parent() {
+        let fetcher = stub_fetcher_with_cyclic_parent_symlink();
+        let stage = tempfile::TempDir::new().expect("stage directory");
+
+        let result = extract_archive(ArchiveKind::TarGz, &fetcher.archive, stage.path());
+
+        assert!(matches!(result, Err(JreError::UnsafeEntry(_))));
+        assert!(
+            stage
+                .path()
+                .join("jdk-21-jre/dirlink")
+                .symlink_metadata()
+                .is_err(),
+            "parent symlink must not be materialized as a directory"
+        );
+    }
+
+    fn stub_fetcher_with_prefixed_cyclic_parent_symlink() -> StubFetcher {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            append_file(&mut builder, &test_java_path(), TEST_JAVA_BYTES);
+            append_symlink(&mut builder, "./jdk-21-jre/dirlink/inner", "../real");
+            append_symlink(&mut builder, "jdk-21-jre/dirlink", "dirlink");
+            builder.finish().expect("finish archive");
+        }
+        let archive = encoder.finish().expect("finish gzip");
+        let link = "https://assets.example/runtime.tar.gz".to_owned();
+        let response = stub_response(&link, &archive);
+        StubFetcher {
+            link,
+            response,
+            archive,
+        }
+    }
+
+    #[test]
+    fn extract_rejects_a_prefixed_cyclic_symlink_without_materializing_its_parent() {
+        let fetcher = stub_fetcher_with_prefixed_cyclic_parent_symlink();
+        let stage = tempfile::TempDir::new().expect("stage directory");
+
+        let result = extract_archive(ArchiveKind::TarGz, &fetcher.archive, stage.path());
+
+        assert!(matches!(result, Err(JreError::UnsafeEntry(_))));
+        assert!(
+            stage
+                .path()
+                .join("jdk-21-jre/dirlink")
+                .symlink_metadata()
+                .is_err(),
+            "parent symlink must not be materialized as a directory"
+        );
+    }
+
+    #[test]
+    fn symlink_readiness_waits_for_a_pending_duplicate_destination() {
+        let stage = tempfile::TempDir::new().expect("stage directory");
+        let root = stage.path().join("jdk");
+        fs::create_dir_all(root.join("realdir")).expect("real directory");
+        fs::write(root.join("p"), "file").expect("intermediate file");
+        fs::write(root.join("realdir/keep"), TEST_LICENSE_BYTES).expect("kept file");
+        let orders: Vec<Vec<PathBuf>> = vec![
+            vec![PathBuf::from("jdk/q"), PathBuf::from("jdk/p")],
+            vec![PathBuf::from("jdk/p"), PathBuf::from("jdk/q")],
+        ];
+        for pending in &orders {
+            assert!(!symlink_ready(
+                Path::new("jdk/q"),
+                Path::new("p"),
+                stage.path(),
+                pending,
+            ));
+        }
+        assert!(symlink_ready(
+            Path::new("jdk/q"),
+            Path::new("p"),
+            stage.path(),
+            &[PathBuf::from("jdk/q")],
+        ));
+    }
+
+    fn stub_fetcher_with_duplicate_destination_symlink() -> StubFetcher {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            append_file(&mut builder, &test_java_path(), TEST_JAVA_BYTES);
+            append_file(&mut builder, "jdk-21-jre/p", b"replaced file");
+            append_file(&mut builder, "jdk-21-jre/realdir/keep", TEST_LICENSE_BYTES);
+            append_symlink(&mut builder, "jdk-21-jre/q", "p");
+            append_symlink(&mut builder, "jdk-21-jre/p", "realdir");
+            builder.finish().expect("finish archive");
+        }
+        let archive = encoder.finish().expect("finish gzip");
+        let link = "https://assets.example/runtime.tar.gz".to_owned();
+        let response = stub_response(&link, &archive);
+        StubFetcher {
+            link,
+            response,
+            archive,
+        }
+    }
+
+    #[test]
+    fn install_resolves_a_symlink_through_a_replaced_duplicate_destination() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher_with_duplicate_destination_symlink();
+
+        let installed = install_jre(data_dir.path(), &fetcher).expect("install runtime");
+
+        let link = data_dir
+            .path()
+            .join(JRE_DIR)
+            .join(&installed.directory)
+            .join("q");
+        assert!(link.is_symlink(), "runtime lost its internal symlink");
+        assert_eq!(
+            fs::read_link(&link).expect("read stored symlink target"),
+            Path::new("p")
+        );
+        assert!(
+            link.is_dir(),
+            "directory symlink must resolve to a directory"
+        );
+        assert_eq!(
+            fs::read_to_string(link.join("keep")).expect("read through replaced destination"),
             str::from_utf8(TEST_LICENSE_BYTES).expect("license bytes are text")
         );
     }

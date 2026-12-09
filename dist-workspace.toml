@@ -17,17 +17,23 @@ installers = []
 targets = ["aarch64-apple-darwin", "aarch64-pc-windows-msvc", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
 # Generate a SHA-256 checksum file for every archive
 checksum = "sha256"
+# pr-run-mode stays unset. The default plan-only mode keeps PR release
+# validation. The owner did not approve disabling PR release validation.
 # Distribute only the CLI package
 packages = ["zxcp-cli"]
 # Steps inserted into each release build job before packaging
 github-build-setup = "../build-setup.yml"
-# The generated workflow carries a manual bridge JAR build step in the
-# global artifact job, which the inserted steps do not cover, so the
-# JAR is built before packaging in every release leg. Keeping this
-# opt-in preserves that step across regenerations, and CI fails loudly
-# when the JAR is missing (the upload step errors when no files match
-# and a test -f step verifies the downloaded JAR).
-# This also makes `dist generate --check` skip the generated release workflow.
+# The generated workflow carries manual edits that dist does not generate.
+# They are the release tag validation step, the checksummed dist
+# installer, the step-scoped release token, and a manual bridge JAR
+# build step in the global artifact job, which the inserted steps do
+# not cover, so the JAR is built before packaging in every release leg.
+# CI fails loudly when
+# the JAR is missing (the upload step errors when no files match and a
+# test -f step verifies the downloaded JAR). Keeping this opt-in
+# preserves those edits across regenerations, and makes
+# `dist generate --check` skip the generated release workflow. Re-verify
+# the installer hash in the workflow whenever cargo-dist-version changes.
 allow-dirty = ["ci"]
 
 [dist.github-action-commits]
