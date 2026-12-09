@@ -2,23 +2,19 @@
 
 //! SQLite round-trips, idempotent migrations, and fingerprint pinning through the public store.
 
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+mod common;
+
+use std::{fs, path::PathBuf};
 
 use zxcp_ext::{Error, Repository, SourceRecord, Store, store::DownloadJob};
 
 const FINGERPRINT: &str = "9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d671a5a75d4da2";
 const INDEX_URL: &str = "http://127.0.0.1:8080/repo/index.pb";
 
-fn temp_db(name: &str) -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("zxcp-store-{}-{id}-{name}", std::process::id()));
-    fs::create_dir_all(&dir).expect("create test directory");
-    dir.join("state.sqlite3")
+fn temp_db(name: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = common::test_dir(&format!("store-{name}"));
+    let db = dir.path().join("state.sqlite3");
+    (dir, db)
 }
 
 fn repository(url: &str, fingerprint: &str) -> Repository {
@@ -43,7 +39,7 @@ fn sources() -> Vec<SourceRecord> {
 
 #[test]
 fn migrations_can_run_twice_on_the_same_database() {
-    let path = temp_db("twice");
+    let (_temp_dir, path) = temp_db("twice");
     drop(Store::open(&path).expect("first open applies migrations"));
 
     let store = Store::open(&path).expect("second open is idempotent");
@@ -57,7 +53,7 @@ fn migrations_can_run_twice_on_the_same_database() {
 
 #[test]
 fn repository_and_source_rows_survive_a_reopen() {
-    let path = temp_db("restart");
+    let (_temp_dir, path) = temp_db("restart");
     {
         let mut store = Store::open(&path).expect("open database");
         store
@@ -78,7 +74,7 @@ fn repository_and_source_rows_survive_a_reopen() {
 
 #[test]
 fn re_adding_the_same_repository_does_not_duplicate_sources() {
-    let path = temp_db("idempotent");
+    let (_temp_dir, path) = temp_db("idempotent");
     let mut store = Store::open(&path).expect("open database");
     store
         .add_repository(&repository(INDEX_URL, FINGERPRINT), &sources())
@@ -95,7 +91,7 @@ fn re_adding_the_same_repository_does_not_duplicate_sources() {
 
 #[test]
 fn a_changed_fingerprint_is_rejected_and_the_pinned_one_is_kept() {
-    let path = temp_db("trust");
+    let (_temp_dir, path) = temp_db("trust");
     let mut store = Store::open(&path).expect("open database");
     store
         .add_repository(&repository(INDEX_URL, FINGERPRINT), &sources())
@@ -119,7 +115,7 @@ fn a_changed_fingerprint_is_rejected_and_the_pinned_one_is_kept() {
 
 #[test]
 fn repositories_with_the_same_name_can_use_different_urls() {
-    let path = temp_db("mirror");
+    let (_temp_dir, path) = temp_db("mirror");
     let mut store = Store::open(&path).expect("open database");
     let mirror = "https://mirror.example.test/repo/index.pb";
     store
@@ -134,7 +130,7 @@ fn repositories_with_the_same_name_can_use_different_urls() {
 
 #[test]
 fn an_unconfirmed_fingerprint_is_never_stored() {
-    let path = temp_db("unconfirmed");
+    let (_temp_dir, path) = temp_db("unconfirmed");
     let mut store = Store::open(&path).expect("open database");
 
     let error = store
@@ -151,7 +147,7 @@ fn an_unconfirmed_fingerprint_is_never_stored() {
 
 #[test]
 fn a_download_job_tracks_its_state_staging_path_and_page_counts() {
-    let path = temp_db("download-job");
+    let (_temp_dir, path) = temp_db("download-job");
     let store = Store::open(&path).expect("open database");
     let id = store
         .insert_job(
@@ -196,7 +192,7 @@ fn a_download_job_tracks_its_state_staging_path_and_page_counts() {
 
 #[test]
 fn a_failed_download_job_keeps_the_error_and_partial_counts() {
-    let path = temp_db("failed-job");
+    let (_temp_dir, path) = temp_db("failed-job");
     let store = Store::open(&path).expect("open database");
     let id = store
         .insert_job(
@@ -221,7 +217,7 @@ fn a_failed_download_job_keeps_the_error_and_partial_counts() {
 
 #[test]
 fn unfinished_jobs_exclude_finished_jobs_and_can_be_found_by_chapter_url() {
-    let path = temp_db("unfinished-jobs");
+    let (_temp_dir, path) = temp_db("unfinished-jobs");
     let store = Store::open(&path).expect("open database");
     let first = store
         .insert_job(
@@ -275,7 +271,7 @@ fn unfinished_jobs_exclude_finished_jobs_and_can_be_found_by_chapter_url() {
 
 #[test]
 fn resuming_a_job_keeps_its_staging_path_and_increments_attempts() {
-    let path = temp_db("resume-job");
+    let (_temp_dir, path) = temp_db("resume-job");
     let store = Store::open(&path).expect("open database");
     let id = store
         .insert_job(
@@ -308,7 +304,7 @@ fn resuming_a_job_keeps_its_staging_path_and_increments_attempts() {
 
 #[test]
 fn an_invalid_fingerprint_is_never_stored() {
-    let path = temp_db("invalid-key");
+    let (_temp_dir, path) = temp_db("invalid-key");
     let mut store = Store::open(&path).expect("open database");
 
     let error = store
@@ -325,7 +321,7 @@ fn an_invalid_fingerprint_is_never_stored() {
 
 #[test]
 fn a_job_records_its_source_identity_and_finished_staging_path() {
-    let path = temp_db("source-identity");
+    let (_temp_dir, path) = temp_db("source-identity");
     let store = Store::open(&path).expect("open database");
     let id = store
         .insert_job_with_source(
@@ -396,7 +392,7 @@ fn extension(package: &str, code: i64) -> zxcp_ext::ExtensionRecord {
 
 #[test]
 fn indexed_rows_are_listed_per_repository_in_package_order() {
-    let path = temp_db("indexed-rows");
+    let (_temp_dir, path) = temp_db("indexed-rows");
     let mut store = Store::open(&path).expect("open database");
     store
         .add_repository_with_extensions(
@@ -431,7 +427,7 @@ fn indexed_rows_are_listed_per_repository_in_package_order() {
 
 #[test]
 fn installed_count_only_counts_packages_from_the_named_repository() {
-    let path = temp_db("installed-count");
+    let (_temp_dir, path) = temp_db("installed-count");
     let dir = path.parent().expect("test directory");
     let jar = dir.join("alpha.jar");
     fs::write(&jar, b"artifact").expect("write artifact");
@@ -470,7 +466,7 @@ fn installed_count_only_counts_packages_from_the_named_repository() {
 
 #[test]
 fn removing_a_repository_keeps_installed_rows_and_their_fingerprints() {
-    let path = temp_db("remove-repository");
+    let (_temp_dir, path) = temp_db("remove-repository");
     let dir = path.parent().expect("test directory");
     let jar = dir.join("kept.jar");
     fs::write(&jar, b"artifact").expect("write artifact");
@@ -521,7 +517,7 @@ fn removing_a_repository_keeps_installed_rows_and_their_fingerprints() {
 
 #[test]
 fn removing_an_unknown_repository_reports_the_name() {
-    let path = temp_db("remove-unknown");
+    let (_temp_dir, path) = temp_db("remove-unknown");
     let store = Store::open(&path).expect("open database");
 
     let error = store
@@ -534,7 +530,7 @@ fn removing_an_unknown_repository_reports_the_name() {
 
 #[test]
 fn a_repository_can_be_found_by_name() {
-    let path = temp_db("find-by-name");
+    let (_temp_dir, path) = temp_db("find-by-name");
     let mut store = Store::open(&path).expect("open database");
     store
         .add_repository(&repository(INDEX_URL, FINGERPRINT), &[])
@@ -550,7 +546,7 @@ fn a_repository_can_be_found_by_name() {
 
 #[test]
 fn a_name_shared_by_two_repositories_refuses_removal() {
-    let path = temp_db("ambiguous-name");
+    let (_temp_dir, path) = temp_db("ambiguous-name");
     let mut store = Store::open(&path).expect("open database");
     let mirror = "https://mirror.example.test/index.pb";
     store
@@ -576,7 +572,7 @@ fn a_name_shared_by_two_repositories_refuses_removal() {
 
 #[test]
 fn confirming_a_new_key_updates_the_pin_and_index_rows_together() {
-    let path = temp_db("atomic-key");
+    let (_temp_dir, path) = temp_db("atomic-key");
     let changed = "1111111111111111111111111111111111111111111111111111111111111111";
     let mut store = Store::open(&path).expect("open database");
     store
@@ -613,7 +609,7 @@ fn confirming_a_new_key_updates_the_pin_and_index_rows_together() {
 
 #[test]
 fn confirming_an_unknown_repository_is_refused() {
-    let path = temp_db("confirm-unknown");
+    let (_temp_dir, path) = temp_db("confirm-unknown");
     let mut store = Store::open(&path).expect("open database");
 
     let error = store

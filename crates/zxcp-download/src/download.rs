@@ -186,6 +186,23 @@ struct PageOutcome {
     staged: Result<StagedFile, String>,
 }
 
+fn allocate_staging(series_dir: &Path) -> Result<PathBuf, String> {
+    for suffix in 0u32..=10_000 {
+        let name = if suffix == 0 {
+            ".staging".to_owned()
+        } else {
+            format!(".staging-{suffix}")
+        };
+        let path = series_dir.join(name);
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("could not allocate a staging directory".to_owned())
+}
+
 fn prepare_paths(request: &ChapterRequest, padding_width: usize) -> Result<Paths, String> {
     let source = sanitize_segment(&request.source).map_err(|error| error.to_string())?;
     let series = sanitize_segment(&request.series_title).map_err(|error| error.to_string())?;
@@ -200,9 +217,15 @@ fn prepare_paths(request: &ChapterRequest, padding_width: usize) -> Result<Paths
         .filter(|path| path.is_dir())
     {
         Some(path) => path.to_path_buf(),
-        None => unique_path(&series_dir.join(".staging")),
+        None => allocate_staging(&series_dir)?,
     };
-    fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
+    let staging = fs::canonicalize(&staging).unwrap_or(staging);
+    if !staging.is_dir() {
+        return Err(format!(
+            "staging directory is missing: {}",
+            staging.display()
+        ));
+    }
     Ok(Paths {
         series_dir,
         staging,
@@ -216,6 +239,23 @@ fn extension_of_file(path: &Path) -> &'static str {
     sniff_image_extension(&bytes[..read])
 }
 
+fn pages_manifest(staging: &Path) -> PathBuf {
+    staging.join(".pages")
+}
+
+fn read_pages_manifest(staging: &Path) -> Option<Vec<String>> {
+    let text = fs::read_to_string(pages_manifest(staging)).ok()?;
+    Some(text.lines().map(str::to_owned).collect())
+}
+
+fn write_pages_manifest(staging: &Path, urls: &[String]) -> Result<(), String> {
+    let mut text = urls.join("\n");
+    if !urls.is_empty() {
+        text.push('\n');
+    }
+    fs::write(pages_manifest(staging), text).map_err(|error| error.to_string())
+}
+
 fn existing_pages(staging: &Path, total: usize) -> HashMap<usize, &'static str> {
     let mut found = HashMap::new();
     let Ok(entries) = fs::read_dir(staging) else {
@@ -225,6 +265,9 @@ fn existing_pages(staging: &Path, total: usize) -> HashMap<usize, &'static str> 
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
+        if name == ".pages" {
+            continue;
+        }
         if Path::new(&name)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
@@ -240,6 +283,120 @@ fn existing_pages(staging: &Path, total: usize) -> HashMap<usize, &'static str> 
         }
     }
     found
+}
+
+struct PublishedArchive {
+    destination: PathBuf,
+    cover: PathBuf,
+    total: usize,
+    pages: usize,
+    page_urls: Vec<String>,
+}
+
+fn sync_file(path: &Path) -> Result<(), String> {
+    fs::File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| error.to_string())
+}
+
+fn sync_parent_dir(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    let _ = path;
+    #[cfg(not(windows))]
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn write_published_marker(
+    staging: &Path,
+    destination: &Path,
+    cover: &Path,
+    total: usize,
+    pages: usize,
+    page_urls: &[String],
+) -> Result<(), String> {
+    use std::fmt::Write as _;
+
+    let destination_text = destination.to_string_lossy();
+    let cover_text = cover.to_string_lossy();
+    if destination_text.contains(['\n', '\r'])
+        || cover_text.contains(['\n', '\r'])
+        || page_urls.iter().any(|url| url.contains(['\n', '\r']))
+    {
+        return Err("published archive path contains a newline".to_owned());
+    }
+    let mut text = format!(
+        "destination={destination_text}\ncover={cover_text}\ntotal={total}\npages={pages}\n"
+    );
+    for url in page_urls {
+        let _ = writeln!(text, "page={url}");
+    }
+    let marker = staging.join(".published");
+    fs::write(&marker, text).map_err(|error| error.to_string())?;
+    sync_file(&marker)?;
+    sync_parent_dir(&marker)
+}
+
+fn read_published_archive(staging: &Path) -> Option<PublishedArchive> {
+    let text = fs::read_to_string(staging.join(".published")).ok()?;
+    let fields: Vec<(&str, &str)> = text
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    let value = |key: &str| {
+        fields
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| *value)
+    };
+    let pages = value("pages")?.parse().ok()?;
+    Some(PublishedArchive {
+        destination: PathBuf::from(value("destination")?),
+        cover: PathBuf::from(value("cover")?),
+        total: value("total")
+            .and_then(|total| total.parse().ok())
+            .unwrap_or(pages),
+        pages,
+        page_urls: fields
+            .iter()
+            .filter(|(name, _)| *name == "page")
+            .map(|(_, value)| (*value).to_owned())
+            .collect(),
+    })
+}
+
+fn published_matches(staging: &Path, marker: &PublishedArchive, current_urls: &[String]) -> bool {
+    if marker.total != current_urls.len() {
+        return false;
+    }
+    if !marker.page_urls.is_empty() {
+        return marker.page_urls == current_urls;
+    }
+    read_pages_manifest(staging).is_some_and(|manifest| manifest == current_urls)
+}
+
+fn recover_or_discard_published(
+    staging: &Path,
+    current_urls: &[String],
+) -> Option<PublishedArchive> {
+    let marker = read_published_archive(staging)?;
+    if marker.destination.is_file() {
+        if published_matches(staging, &marker, current_urls) {
+            return Some(marker);
+        }
+        let _ = fs::remove_dir_all(staging);
+        let _ = fs::create_dir_all(staging);
+    } else {
+        let _ = fs::remove_file(staging.join(".published"));
+    }
+    None
 }
 
 fn write_page(staging: &Path, number: usize, extension: &str, bytes: &[u8]) -> Result<(), String> {
@@ -309,24 +466,60 @@ where
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "linear resume, manifest and fetch sequence; per-page work is already delegated to stage_one"
+)]
 async fn stage_pages<F, Fut>(
     request: &ChapterRequest,
     staging: &Path,
     fetch: &Arc<F>,
     retry: &Retry,
     permits: &Arc<Semaphore>,
-) -> (Vec<StagedFile>, Vec<String>)
+) -> Result<(Vec<StagedFile>, Vec<String>), (String, usize)>
 where
     F: Fn(String, Vec<(String, String)>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
 {
     let total = request.page_urls.len();
-    let existing = spawn_blocking({
+    let manifest = spawn_blocking({
         let staging = staging.to_path_buf();
-        move || existing_pages(&staging, total)
+        move || read_pages_manifest(&staging)
     })
     .await
-    .unwrap_or_default();
+    .unwrap_or(None);
+    let missing_manifest = manifest.is_none();
+    let manifest_matches = match manifest.as_ref() {
+        Some(urls) => urls == &request.page_urls,
+        None => true,
+    };
+    let existing = if manifest_matches {
+        spawn_blocking({
+            let staging = staging.to_path_buf();
+            move || existing_pages(&staging, total)
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        let _ = spawn_blocking({
+            let staging = staging.to_path_buf();
+            move || {
+                if let Ok(entries) = fs::read_dir(&staging) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        if name == ".pages" || name == "ComicInfo.xml" || name == "archive.cbz" {
+                            continue;
+                        }
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+                let _ = fs::remove_file(pages_manifest(&staging));
+            }
+        })
+        .await;
+        HashMap::new()
+    };
     let mut staged: Vec<StagedFile> = existing
         .iter()
         .map(|(number, extension)| StagedFile {
@@ -336,6 +529,19 @@ where
             file_name: format!("{number:03}.{extension}"),
         })
         .collect();
+    if !manifest_matches || missing_manifest {
+        let written = spawn_blocking({
+            let staging = staging.to_path_buf();
+            let urls = request.page_urls.clone();
+            move || write_pages_manifest(&staging, &urls)
+        })
+        .await;
+        match written {
+            Ok(Ok(())) => {}
+            Ok(Err(message)) => return Err((message, staged.len())),
+            Err(error) => return Err((error.to_string(), staged.len())),
+        }
+    }
     let mut tasks = JoinSet::new();
     for (index, url) in request.page_urls.iter().enumerate() {
         let number = index + 1;
@@ -385,7 +591,7 @@ where
     staged.sort_by_key(|page| page.number);
     failed.sort_by_key(|(number, _, _)| *number);
     let failed_urls = failed.into_iter().map(|(_, url, _)| url).collect();
-    (staged, failed_urls)
+    Ok((staged, failed_urls))
 }
 
 async fn select_cover<F, Fut>(
@@ -521,10 +727,56 @@ where
     if let Err(message) = job.start(&paths.staging).await {
         return Err(fail_chapter(job, Some(&paths.staging), total, 0, &message, Vec::new()).await);
     }
+    let published = spawn_blocking({
+        let staging = paths.staging.clone();
+        let page_urls = request.page_urls.clone();
+        move || recover_or_discard_published(&staging, &page_urls)
+    })
+    .await
+    .unwrap_or(None);
+    if let Some(published) = published {
+        let mut warning: Option<String> = None;
+        if let Err(message) = job
+            .finish(&paths.staging, published.total, published.pages)
+            .await
+        {
+            warning = Some(format!("cannot record completed download job: {message}"));
+        }
+        if warning.is_none() {
+            warning = flatten(
+                spawn_blocking({
+                    let staging = paths.staging.clone();
+                    move || fs::remove_dir_all(staging)
+                })
+                .await,
+            )
+            .err()
+            .map(|error| format!("cannot remove staging directory: {error}"));
+        }
+        return Ok(ChapterResult {
+            path: published.destination,
+            cover: published.cover,
+            pages: published.pages,
+            warning,
+        });
+    }
 
     let fetch = Arc::new(fetch);
     let (staged, failed_pages) =
-        stage_pages(&request, &paths.staging, &fetch, &retry, &page_permits).await;
+        match stage_pages(&request, &paths.staging, &fetch, &retry, &page_permits).await {
+            Ok(staged) => staged,
+            Err((message, staged_count)) => {
+                return Err(fail_chapter(
+                    job,
+                    Some(&paths.staging),
+                    total,
+                    staged_count,
+                    &message,
+                    Vec::new(),
+                )
+                .await);
+            }
+        };
     let downloaded = staged.len();
     if downloaded != total {
         let message = format!(
@@ -627,45 +879,62 @@ where
         spawn_blocking({
             let assembled = assembled.clone();
             let destination = paths.destination.clone();
-            move || fs::rename(&assembled, &destination)
+            let staging = paths.staging.clone();
+            let cover = cover.clone();
+            let page_urls = request.page_urls.clone();
+            move || {
+                let destination = if destination.exists() {
+                    unique_path(&destination)
+                } else {
+                    destination
+                };
+                write_published_marker(
+                    &staging,
+                    &destination,
+                    &cover,
+                    total,
+                    downloaded,
+                    &page_urls,
+                )?;
+                fs::rename(&assembled, &destination).map_err(|error| error.to_string())?;
+                Ok::<_, String>(destination)
+            }
         })
         .await,
     );
-    if let Err(message) = published {
-        let remove_cover = cover.clone();
-        let _ = spawn_blocking(move || fs::remove_file(remove_cover)).await;
-        return Err(fail_chapter(
-            job,
-            Some(&paths.staging),
-            total,
-            downloaded,
-            &message,
-            Vec::new(),
-        )
-        .await);
-    }
-    let warning = flatten(
-        spawn_blocking({
-            let staging = paths.staging.clone();
-            move || fs::remove_dir_all(staging)
-        })
-        .await,
-    )
-    .err()
-    .map(|error| format!("cannot remove staging directory: {error}"));
+    let destination = match published {
+        Ok(destination) => destination,
+        Err(message) => {
+            let remove_cover = cover.clone();
+            let _ = spawn_blocking(move || fs::remove_file(remove_cover)).await;
+            return Err(fail_chapter(
+                job,
+                Some(&paths.staging),
+                total,
+                downloaded,
+                &message,
+                Vec::new(),
+            )
+            .await);
+        }
+    };
+    let mut warning: Option<String> = None;
     if let Err(message) = job.finish(&paths.staging, total, downloaded).await {
-        return Err(fail_chapter(
-            job,
-            Some(&paths.staging),
-            total,
-            downloaded,
-            &message,
-            Vec::new(),
+        warning = Some(format!("cannot record completed download job: {message}"));
+    }
+    if warning.is_none() {
+        warning = flatten(
+            spawn_blocking({
+                let staging = paths.staging.clone();
+                move || fs::remove_dir_all(staging)
+            })
+            .await,
         )
-        .await);
+        .err()
+        .map(|error| format!("cannot remove staging directory: {error}"));
     }
     Ok(ChapterResult {
-        path: paths.destination,
+        path: destination,
         cover,
         pages: downloaded,
         warning,
@@ -813,11 +1082,10 @@ mod tests {
 
         let calls = calls.lock().expect("recording is usable");
         let headers_for = |url: &str| {
-            calls
-                .iter()
-                .find(|(called, _)| called == url)
-                .map(|(_, headers)| headers.clone())
-                .unwrap_or_else(|| panic!("no fetch recorded for {url}"))
+            calls.iter().find(|(called, _)| called == url).map_or_else(
+                || panic!("no fetch recorded for {url}"),
+                |(_, headers)| headers.clone(),
+            )
         };
         assert_eq!(headers_for(&page_url), page_headers);
         assert_eq!(headers_for("https://series.test/cover.jpg"), cover_headers);
@@ -850,5 +1118,16 @@ mod tests {
                 .expect("read root")
                 .any(|entry| entry.is_ok_and(|entry| entry.file_name() == "CON"))
         );
+    }
+
+    #[test]
+    fn sync_helpers_flush_files_and_report_missing_paths() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let file = root.path().join(".published");
+        fs::write(&file, b"intent").expect("write marker");
+
+        super::sync_file(&file).expect("sync existing file");
+        super::sync_parent_dir(&file).expect("sync parent directory");
+        assert!(super::sync_file(&root.path().join("missing")).is_err());
     }
 }

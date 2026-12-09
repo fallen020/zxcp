@@ -2,6 +2,8 @@
 
 //! Repository and extension update and removal observed through CLI dispatch and local servers.
 
+mod common;
+
 use std::{
     fs,
     io::Write as _,
@@ -36,20 +38,13 @@ const FINGERPRINT: &str = "9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d67
 const OTHER: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const NOT_GZIP: &[u8] = include_bytes!("../../zxcp-ext/tests/fixtures/index-not-gzip.bin");
 
-fn test_dir(name: &str) -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "zxcp-cli-update-{}-{id}-{name}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&dir).expect("create test directory");
-    dir
+fn test_dir(name: &str) -> tempfile::TempDir {
+    common::test_dir(&format!("cli-update-{name}"))
 }
 
-fn cli(dir: &Path) -> StdCommand {
+fn cli(data_dir: &Path) -> StdCommand {
     let mut command = StdCommand::new(env!("CARGO_BIN_EXE_zxcp"));
-    command.arg("--data-dir").arg(dir);
+    command.arg("--data-dir").arg(data_dir);
     command
 }
 
@@ -199,8 +194,8 @@ fn parse_json(stdout: &str) -> Value {
     serde_json::from_str(stdout).expect("stdout is exactly one JSON object")
 }
 
-fn json_cli(arguments: &[&str], dir: &Path) -> Value {
-    let output = cli(dir)
+fn json_cli(arguments: &[&str], data_dir: &Path) -> Value {
+    let output = cli(data_dir)
         .arg("--json")
         .args(arguments)
         .output()
@@ -213,11 +208,11 @@ fn json_cli(arguments: &[&str], dir: &Path) -> Value {
     serde_json::from_slice(&output.stdout).expect("stdout is one JSON object")
 }
 
-async fn add_repo(dir: &Path, url: &str) -> i32 {
+async fn add_repo(data_dir: &Path, url: &str) -> i32 {
     let cli = Cli {
         json: false,
         yes: false,
-        data_dir: Some(dir.to_path_buf()),
+        data_dir: Some(data_dir.to_path_buf()),
         quiet: false,
         verbose: 0,
         no_color: false,
@@ -253,10 +248,10 @@ fn extension(package: &str, code: i64, library: &str, jar_url: Option<&str>) -> 
     }
 }
 
-fn seed_installed(dir: &Path, package: &str, code: i64, library: &str, jar: &Path) {
+fn seed_installed(data_dir: &Path, package: &str, code: i64, library: &str, jar: &Path) {
     fs::create_dir_all(jar.parent().expect("artifact directory")).expect("create directory");
     fs::write(jar, b"stored artifact").expect("write artifact");
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+    let store = Store::open(data_dir.join("zxcp.sqlite3")).expect("open database");
     store
         .insert_installed(&InstalledExtension {
             package: package.to_owned(),
@@ -269,11 +264,11 @@ fn seed_installed(dir: &Path, package: &str, code: i64, library: &str, jar: &Pat
         .expect("seed installed extension");
 }
 
-fn repo_update(dir: &Path, json: bool, yes: bool) -> Cli {
+fn repo_update(data_dir: &Path, json: bool, yes: bool) -> Cli {
     Cli {
         json,
         yes,
-        data_dir: Some(dir.to_path_buf()),
+        data_dir: Some(data_dir.to_path_buf()),
         quiet: false,
         verbose: 0,
         no_color: false,
@@ -285,11 +280,11 @@ fn repo_update(dir: &Path, json: bool, yes: bool) -> Cli {
     }
 }
 
-fn repo_remove(dir: &Path, name: &str, json: bool, yes: bool) -> Cli {
+fn repo_remove(data_dir: &Path, name: &str, json: bool, yes: bool) -> Cli {
     Cli {
         json,
         yes,
-        data_dir: Some(dir.to_path_buf()),
+        data_dir: Some(data_dir.to_path_buf()),
         quiet: false,
         verbose: 0,
         no_color: false,
@@ -341,11 +336,12 @@ async fn repo_update_reports_added_removed_and_changed_and_keeps_installed_rows(
     );
     let (url, server) = serve_indices(vec![old, new]).await;
     let dir = test_dir("diff");
-    assert_eq!(add_repo(&dir, &url).await, 0);
-    let jar = dir.join("extensions/beta.jar");
-    seed_installed(&dir, "dev.example.beta", 106_001, "1.6", &jar);
+    assert_eq!(add_repo(dir.path(), &url).await, 0);
+    let jar = dir.path().join("extensions/beta.jar");
+    seed_installed(dir.path(), "dev.example.beta", 106_001, "1.6", &jar);
 
-    let (code, stdout, stderr) = dispatch(repo_update(&dir, true, false), no_confirmation()).await;
+    let (code, stdout, stderr) =
+        dispatch(repo_update(dir.path(), true, false), no_confirmation()).await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}");
@@ -357,7 +353,7 @@ async fn repo_update_reports_added_removed_and_changed_and_keeps_installed_rows(
     assert_eq!(row["removed"], json!(["dev.example.beta"]));
     assert_eq!(row["changed"], json!(["dev.example.alpha"]));
     assert!(stderr.contains("added 1"), "stderr: {stderr}");
-    let listed = json_cli(&["ext", "list"], &dir);
+    let listed = json_cli(&["ext", "list"], dir.path());
     let published: Value = listed["extensions"]
         .as_array()
         .expect("extensions")
@@ -373,7 +369,7 @@ async fn repo_update_reports_added_removed_and_changed_and_keeps_installed_rows(
             .iter()
             .all(|item| item["package"] != "dev.example.beta")
     );
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     let installed = store
         .find_installed("dev.example.beta")
         .expect("find installed")
@@ -395,9 +391,10 @@ async fn repo_update_human_output_stays_off_the_json_stream() {
     let index = index_bytes(FINGERPRINT, &[("dev.example.alpha", 1, "1.6", None)]);
     let (url, server) = serve_indices(vec![index]).await;
     let dir = test_dir("human");
-    assert_eq!(add_repo(&dir, &url).await, 0);
+    assert_eq!(add_repo(dir.path(), &url).await, 0);
 
-    let (code, stdout, _) = dispatch(repo_update(&dir, false, false), no_confirmation()).await;
+    let (code, stdout, _) =
+        dispatch(repo_update(dir.path(), false, false), no_confirmation()).await;
     server.abort();
 
     assert_eq!(code, 0);
@@ -411,9 +408,10 @@ async fn a_changed_index_fingerprint_is_held_and_exits_four() {
     let changed = index_bytes(OTHER, &[("dev.example.alpha", 2, "1.6", None)]);
     let (url, server) = serve_indices(vec![old, changed]).await;
     let dir = test_dir("held-key");
-    assert_eq!(add_repo(&dir, &url).await, 0);
+    assert_eq!(add_repo(dir.path(), &url).await, 0);
 
-    let (code, stdout, stderr) = dispatch(repo_update(&dir, true, false), no_confirmation()).await;
+    let (code, stdout, stderr) =
+        dispatch(repo_update(dir.path(), true, false), no_confirmation()).await;
     server.abort();
 
     assert_eq!(code, EXIT_TRUST_CONFIRMATION_REQUIRED);
@@ -422,7 +420,7 @@ async fn a_changed_index_fingerprint_is_held_and_exits_four() {
     assert_eq!(error["details"]["pinnedFingerprint"], FINGERPRINT);
     assert_eq!(error["details"]["candidateFingerprint"], OTHER);
     assert!(stderr.contains("fingerprint changed"), "stderr: {stderr}");
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(
         store
             .find_repository(&url)
@@ -443,9 +441,10 @@ async fn yes_accepts_a_changed_index_fingerprint_and_stores_the_new_index() {
     let changed = index_bytes(OTHER, &[("dev.example.alpha", 2, "1.6", None)]);
     let (url, server) = serve_indices(vec![old, changed]).await;
     let dir = test_dir("accepted-key");
-    assert_eq!(add_repo(&dir, &url).await, 0);
+    assert_eq!(add_repo(dir.path(), &url).await, 0);
 
-    let (code, stdout, stderr) = dispatch(repo_update(&dir, true, true), no_confirmation()).await;
+    let (code, stdout, stderr) =
+        dispatch(repo_update(dir.path(), true, true), no_confirmation()).await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}");
@@ -454,7 +453,7 @@ async fn yes_accepts_a_changed_index_fingerprint_and_stores_the_new_index() {
         data["repositories"][0]["changed"],
         json!(["dev.example.alpha"])
     );
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(
         store
             .find_repository(&url)
@@ -475,17 +474,17 @@ async fn an_injected_confirmation_accepts_a_changed_index_fingerprint() {
     let changed = index_bytes(OTHER, &[("dev.example.alpha", 2, "1.6", None)]);
     let (url, server) = serve_indices(vec![old, changed]).await;
     let dir = test_dir("injected-key");
-    assert_eq!(add_repo(&dir, &url).await, 0);
+    assert_eq!(add_repo(dir.path(), &url).await, 0);
 
     let (code, _, stderr) = dispatch(
-        repo_update(&dir, false, false),
+        repo_update(dir.path(), false, false),
         Box::new(|prompt| prompt.contains(OTHER)),
     )
     .await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}");
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(
         store
             .find_repository(&url)
@@ -502,7 +501,7 @@ async fn repo_update_without_a_tty_exits_four_instead_of_hanging() {
     let (url, server) = serve_indices(vec![changed]).await;
     let dir = test_dir("no-tty");
     {
-        let mut store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         store
             .add_repository_with_extensions(
                 &repository(&url),
@@ -511,7 +510,7 @@ async fn repo_update_without_a_tty_exits_four_instead_of_hanging() {
             )
             .expect("seed repository");
     }
-    let output = cli(&dir)
+    let output = cli(dir.path())
         .arg("--json")
         .args(["repo", "update"])
         .output()
@@ -530,17 +529,18 @@ async fn a_failed_refetch_leaves_the_previous_index_and_pin_intact() {
     let old = index_bytes(FINGERPRINT, &[("dev.example.alpha", 1, "1.6", None)]);
     let (url, server) = serve_indices(vec![old, NOT_GZIP.to_vec()]).await;
     let dir = test_dir("failed-refetch");
-    assert_eq!(add_repo(&dir, &url).await, 0);
-    let before = json_cli(&["ext", "list"], &dir);
+    assert_eq!(add_repo(dir.path(), &url).await, 0);
+    let before = json_cli(&["ext", "list"], dir.path());
 
-    let (code, stdout, stderr) = dispatch(repo_update(&dir, true, false), no_confirmation()).await;
+    let (code, stdout, stderr) =
+        dispatch(repo_update(dir.path(), true, false), no_confirmation()).await;
     server.abort();
 
     assert_eq!(code, 1, "stderr: {stderr}");
     let error = parse_json(&stdout);
     assert_eq!(error["code"], "error");
-    assert_eq!(json_cli(&["ext", "list"], &dir), before);
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    assert_eq!(json_cli(&["ext", "list"], dir.path()), before);
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(
         store
             .find_repository(&url)
@@ -555,7 +555,7 @@ async fn a_failed_refetch_leaves_the_previous_index_and_pin_intact() {
 fn a_repository_removal_without_installed_extensions_needs_no_confirmation() {
     let dir = test_dir("remove-empty");
     {
-        let mut store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         store
             .add_repository_with_extensions(
                 &repository("http://127.0.0.1:1/index.pb"),
@@ -564,7 +564,7 @@ fn a_repository_removal_without_installed_extensions_needs_no_confirmation() {
             )
             .expect("seed repository");
     }
-    let output = cli(&dir)
+    let output = cli(dir.path())
         .arg("--json")
         .args(["repo", "remove", "Comic Repository"])
         .output()
@@ -577,7 +577,7 @@ fn a_repository_removal_without_installed_extensions_needs_no_confirmation() {
     );
     let data: Value = serde_json::from_slice(&output.stdout).expect("stdout is one JSON object");
     assert_eq!(data["command"], "repo remove");
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(
         store.list_repositories().expect("list"),
         [] as [zxcp_ext::Repository; 0]
@@ -587,11 +587,11 @@ fn a_repository_removal_without_installed_extensions_needs_no_confirmation() {
 #[test]
 fn a_repository_removal_without_a_tty_fails_instead_of_hanging() {
     let dir = test_dir("remove-no-tty");
-    let jar = dir.join("extensions/alpha.jar");
+    let jar = dir.path().join("extensions/alpha.jar");
     fs::create_dir_all(jar.parent().expect("artifact directory")).expect("create directory");
     fs::write(&jar, b"artifact").expect("write artifact");
     {
-        let mut store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         let url = "http://127.0.0.1:1/index.pb";
         store
             .add_repository_with_extensions(
@@ -617,7 +617,7 @@ fn a_repository_removal_without_a_tty_fails_instead_of_hanging() {
             .expect("seed installed extension");
     }
 
-    let output = cli(&dir)
+    let output = cli(dir.path())
         .arg("--json")
         .args(["repo", "remove", "Comic Repository"])
         .output()
@@ -626,18 +626,18 @@ fn a_repository_removal_without_a_tty_fails_instead_of_hanging() {
     assert_eq!(output.status.code(), Some(1));
     let error: Value = serde_json::from_slice(&output.stdout).expect("stdout is one JSON object");
     assert_eq!(error["code"], "error");
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(store.list_repositories().expect("list").len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quiet_interactive_removal_declines_without_asking() {
     let dir = test_dir("quiet-declines");
-    let jar = dir.join("extensions/alpha.jar");
+    let jar = dir.path().join("extensions/alpha.jar");
     fs::create_dir_all(jar.parent().expect("artifact directory")).expect("create directory");
     fs::write(&jar, b"artifact").expect("write artifact");
     {
-        let mut store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         store
             .add_repository_with_extensions(
                 &repository("http://127.0.0.1:1/index.pb"),
@@ -661,7 +661,7 @@ async fn a_quiet_interactive_removal_declines_without_asking() {
             })
             .expect("seed installed extension");
     }
-    let mut cli = repo_remove(&dir, "Comic Repository", true, false);
+    let mut cli = repo_remove(dir.path(), "Comic Repository", true, false);
     cli.quiet = true;
     let called = Arc::new(AtomicUsize::new(0));
     let observer = Arc::clone(&called);
@@ -681,18 +681,18 @@ async fn a_quiet_interactive_removal_declines_without_asking() {
     let error = parse_json(&stdout);
     assert_eq!(error["ok"], false);
     assert_eq!(error["code"], "error");
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(store.list_repositories().expect("list").len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn removing_a_repository_keeps_installed_extensions_after_confirmation() {
     let dir = test_dir("remove-confirmed");
-    let jar = dir.join("extensions/alpha.jar");
+    let jar = dir.path().join("extensions/alpha.jar");
     fs::create_dir_all(jar.parent().expect("artifact directory")).expect("create directory");
     fs::write(&jar, b"artifact").expect("write artifact");
     {
-        let mut store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         let url = "http://127.0.0.1:1/index.pb";
         store
             .add_repository_with_extensions(
@@ -719,21 +719,21 @@ async fn removing_a_repository_keeps_installed_extensions_after_confirmation() {
     }
 
     let (declined, _, stderr) = dispatch(
-        repo_remove(&dir, "Comic Repository", true, false),
+        repo_remove(dir.path(), "Comic Repository", true, false),
         no_confirmation(),
     )
     .await;
     assert_eq!(declined, 1, "stderr: {stderr}");
     assert!(stderr.contains("installed"), "stderr: {stderr}");
     let (accepted, stdout, stderr) = dispatch(
-        repo_remove(&dir, "Comic Repository", true, false),
+        repo_remove(dir.path(), "Comic Repository", true, false),
         Box::new(|_| true),
     )
     .await;
     assert_eq!(accepted, 0, "stderr: {stderr}");
     let data = parse_json(&stdout);
     assert_eq!(data["removedInstalledExtensions"], 1);
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(
         store.list_repositories().expect("list"),
         [] as [zxcp_ext::Repository; 0]
@@ -749,11 +749,11 @@ async fn removing_a_repository_keeps_installed_extensions_after_confirmation() {
 #[tokio::test(flavor = "multi_thread")]
 async fn yes_bypasses_the_repository_removal_confirmation() {
     let dir = test_dir("remove-yes");
-    let jar = dir.join("extensions/alpha.jar");
+    let jar = dir.path().join("extensions/alpha.jar");
     fs::create_dir_all(jar.parent().expect("artifact directory")).expect("create directory");
     fs::write(&jar, b"artifact").expect("write artifact");
     {
-        let mut store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         let url = "http://127.0.0.1:1/index.pb";
         store
             .add_repository_with_extensions(
@@ -775,13 +775,13 @@ async fn yes_bypasses_the_repository_removal_confirmation() {
     }
 
     let (code, _, stderr) = dispatch(
-        repo_remove(&dir, "Comic Repository", false, true),
+        repo_remove(dir.path(), "Comic Repository", false, true),
         no_confirmation(),
     )
     .await;
 
     assert_eq!(code, 0, "stderr: {stderr}");
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(
         store.list_repositories().expect("list"),
         [] as [zxcp_ext::Repository; 0]
@@ -794,11 +794,11 @@ async fn yes_bypasses_the_repository_removal_confirmation() {
     );
 }
 
-fn ext_update(dir: &Path, package: Option<&str>, all: bool, json: bool, yes: bool) -> Cli {
+fn ext_update(data_dir: &Path, package: Option<&str>, all: bool, json: bool, yes: bool) -> Cli {
     Cli {
         json,
         yes,
-        data_dir: Some(dir.to_path_buf()),
+        data_dir: Some(data_dir.to_path_buf()),
         quiet: false,
         verbose: 0,
         no_color: false,
@@ -813,11 +813,11 @@ fn ext_update(dir: &Path, package: Option<&str>, all: bool, json: bool, yes: boo
     }
 }
 
-fn ext_remove(dir: &Path, package: &str, json: bool, yes: bool) -> Cli {
+fn ext_remove(data_dir: &Path, package: &str, json: bool, yes: bool) -> Cli {
     Cli {
         json,
         yes,
-        data_dir: Some(dir.to_path_buf()),
+        data_dir: Some(data_dir.to_path_buf()),
         quiet: false,
         verbose: 0,
         no_color: false,
@@ -831,15 +831,15 @@ fn ext_remove(dir: &Path, package: &str, json: bool, yes: bool) -> Cli {
     }
 }
 
-fn seed_catalog(dir: &Path, entries: &[ExtensionRecord]) {
-    let mut store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+fn seed_catalog(data_dir: &Path, entries: &[ExtensionRecord]) {
+    let mut store = Store::open(data_dir.join("zxcp.sqlite3")).expect("open database");
     store
         .add_repository_with_extensions(&repository("http://127.0.0.1:1/index.pb"), &[], entries)
         .expect("seed catalog");
 }
 
-fn installed_row(dir: &Path, package: &str) -> InstalledExtension {
-    Store::open(dir.join("zxcp.sqlite3"))
+fn installed_row(data_dir: &Path, package: &str) -> InstalledExtension {
+    Store::open(data_dir.join("zxcp.sqlite3"))
         .expect("reopen database")
         .find_installed(package)
         .expect("find installed")
@@ -847,18 +847,51 @@ fn installed_row(dir: &Path, package: &str) -> InstalledExtension {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_index_lookup_database_error_is_reported_instead_of_not_indexed() {
+    let dir = test_dir("index-db-error");
+    seed_catalog(
+        dir.path(),
+        &[extension("dev.example.alpha", 106_002, "1.6", None)],
+    );
+    let old_jar = dir.path().join("extensions/old.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &old_jar);
+    rusqlite::Connection::open(dir.path().join("zxcp.sqlite3"))
+        .expect("open database")
+        .execute_batch("DROP TABLE index_extensions;")
+        .expect("drop index table");
+
+    let (code, stdout, stderr) = dispatch_with(
+        ext_update(dir.path(), Some("dev.example.alpha"), false, true, false),
+        verifying(&[]),
+        no_confirmation(),
+    )
+    .await;
+
+    assert_ne!(code, 0, "stdout: {stdout} stderr: {stderr}");
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("database error"),
+        "database error not reported: {combined}"
+    );
+    assert!(
+        !combined.contains("no index entry"),
+        "database error was hidden as not indexed: {combined}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_higher_version_code_is_updated_and_recorded() {
     let dir = test_dir("higher-code");
     let (url, server) = serve_artifact(b"new artifact".to_vec()).await;
     seed_catalog(
-        &dir,
+        dir.path(),
         &[extension("dev.example.alpha", 106_002, "1.6", Some(&url))],
     );
-    let old_jar = dir.join("extensions/old.jar");
-    seed_installed(&dir, "dev.example.alpha", 106_001, "1.6", &old_jar);
+    let old_jar = dir.path().join("extensions/old.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &old_jar);
 
     let (code, stdout, stderr) = dispatch_with(
-        ext_update(&dir, Some("dev.example.alpha"), false, true, false),
+        ext_update(dir.path(), Some("dev.example.alpha"), false, true, false),
         verifying(&[FINGERPRINT]),
         no_confirmation(),
     )
@@ -871,7 +904,7 @@ async fn a_higher_version_code_is_updated_and_recorded() {
     assert_eq!(data["results"][0]["package"], "dev.example.alpha");
     assert_eq!(data["results"][0]["versionCode"], 106_002);
     assert_eq!(data["results"][0]["signerFingerprint"], FINGERPRINT);
-    let stored = installed_row(&dir, "dev.example.alpha");
+    let stored = installed_row(dir.path(), "dev.example.alpha");
     assert_eq!(stored.version_code, 106_002);
     assert_eq!(stored.extension_lib, "1.6");
     assert_eq!(stored.signer_fingerprint, FINGERPRINT);
@@ -883,14 +916,14 @@ async fn an_equal_code_with_a_higher_library_version_is_updated() {
     let dir = test_dir("higher-library");
     let (url, server) = serve_artifact(b"new artifact".to_vec()).await;
     seed_catalog(
-        &dir,
+        dir.path(),
         &[extension("dev.example.alpha", 106_001, "1.6", Some(&url))],
     );
-    let old_jar = dir.join("extensions/old.jar");
-    seed_installed(&dir, "dev.example.alpha", 106_001, "1.4", &old_jar);
+    let old_jar = dir.path().join("extensions/old.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.4", &old_jar);
 
     let (code, stdout, stderr) = dispatch_with(
-        ext_update(&dir, Some("dev.example.alpha"), false, true, false),
+        ext_update(dir.path(), Some("dev.example.alpha"), false, true, false),
         verifying(&[FINGERPRINT]),
         no_confirmation(),
     )
@@ -899,7 +932,7 @@ async fn an_equal_code_with_a_higher_library_version_is_updated() {
 
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(parse_json(&stdout)["results"][0]["versionCode"], 106_001);
-    let stored = installed_row(&dir, "dev.example.alpha");
+    let stored = installed_row(dir.path(), "dev.example.alpha");
     assert_eq!(stored.extension_lib, "1.6");
     assert!(Path::new(&stored.jar_path).exists());
 }
@@ -909,14 +942,14 @@ async fn a_lower_version_code_is_refused_without_touching_the_installed_row() {
     let dir = test_dir("lower-code");
     let (url, server) = serve_artifact(b"new artifact".to_vec()).await;
     seed_catalog(
-        &dir,
+        dir.path(),
         &[extension("dev.example.alpha", 106_000, "1.6", Some(&url))],
     );
-    let old_jar = dir.join("extensions/old.jar");
-    seed_installed(&dir, "dev.example.alpha", 106_001, "1.4", &old_jar);
+    let old_jar = dir.path().join("extensions/old.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.4", &old_jar);
 
     let (code, stdout, stderr) = dispatch_with(
-        ext_update(&dir, Some("dev.example.alpha"), false, true, false),
+        ext_update(dir.path(), Some("dev.example.alpha"), false, true, false),
         verifying(&[FINGERPRINT]),
         no_confirmation(),
     )
@@ -932,7 +965,7 @@ async fn a_lower_version_code_is_refused_without_touching_the_installed_row() {
             .as_str()
             .is_some_and(|message| message.contains("no newer version"))
     );
-    let stored = installed_row(&dir, "dev.example.alpha");
+    let stored = installed_row(dir.path(), "dev.example.alpha");
     assert_eq!(stored.version_code, 106_001);
     assert_eq!(stored.extension_lib, "1.4");
     assert_eq!(stored.jar_path, old_jar.to_string_lossy());
@@ -944,14 +977,14 @@ async fn an_equal_code_with_a_lower_library_version_is_refused() {
     let dir = test_dir("lower-library");
     let (url, server) = serve_artifact(b"new artifact".to_vec()).await;
     seed_catalog(
-        &dir,
+        dir.path(),
         &[extension("dev.example.alpha", 106_001, "1.4", Some(&url))],
     );
-    let old_jar = dir.join("extensions/old.jar");
-    seed_installed(&dir, "dev.example.alpha", 106_001, "1.6", &old_jar);
+    let old_jar = dir.path().join("extensions/old.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &old_jar);
 
     let (code, stdout, stderr) = dispatch_with(
-        ext_update(&dir, Some("dev.example.alpha"), false, true, false),
+        ext_update(dir.path(), Some("dev.example.alpha"), false, true, false),
         verifying(&[FINGERPRINT]),
         no_confirmation(),
     )
@@ -963,7 +996,7 @@ async fn an_equal_code_with_a_lower_library_version_is_refused() {
     assert_eq!(data["code"], "error");
     assert_eq!(data["details"]["results"][0]["ok"], false);
     assert_eq!(
-        installed_row(&dir, "dev.example.alpha").extension_lib,
+        installed_row(dir.path(), "dev.example.alpha").extension_lib,
         "1.6"
     );
 }
@@ -973,14 +1006,14 @@ async fn a_malformed_library_version_is_refused_at_an_equal_code() {
     let dir = test_dir("malformed-library");
     let (url, server) = serve_artifact(b"new artifact".to_vec()).await;
     seed_catalog(
-        &dir,
+        dir.path(),
         &[extension("dev.example.alpha", 106_001, "1.x", Some(&url))],
     );
-    let old_jar = dir.join("extensions/old.jar");
-    seed_installed(&dir, "dev.example.alpha", 106_001, "1.6", &old_jar);
+    let old_jar = dir.path().join("extensions/old.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &old_jar);
 
     let (code, stdout, stderr) = dispatch_with(
-        ext_update(&dir, Some("dev.example.alpha"), false, true, false),
+        ext_update(dir.path(), Some("dev.example.alpha"), false, true, false),
         verifying(&[FINGERPRINT]),
         no_confirmation(),
     )
@@ -996,7 +1029,7 @@ async fn a_malformed_library_version_is_refused_at_an_equal_code() {
             .is_some_and(|message| message.contains("invalid extension library version"))
     );
     assert_eq!(
-        installed_row(&dir, "dev.example.alpha").extension_lib,
+        installed_row(dir.path(), "dev.example.alpha").extension_lib,
         "1.6"
     );
 }
@@ -1006,14 +1039,14 @@ async fn a_different_signer_is_refused_even_with_yes() {
     let dir = test_dir("mismatched-signer");
     let (url, server) = serve_artifact(b"new artifact".to_vec()).await;
     seed_catalog(
-        &dir,
+        dir.path(),
         &[extension("dev.example.alpha", 106_002, "1.6", Some(&url))],
     );
-    let old_jar = dir.join("extensions/old.jar");
-    seed_installed(&dir, "dev.example.alpha", 106_001, "1.6", &old_jar);
+    let old_jar = dir.path().join("extensions/old.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &old_jar);
 
     let (code, stdout, stderr) = dispatch_with(
-        ext_update(&dir, Some("dev.example.alpha"), false, true, true),
+        ext_update(dir.path(), Some("dev.example.alpha"), false, true, true),
         verifying(&[OTHER]),
         no_confirmation(),
     )
@@ -1029,11 +1062,11 @@ async fn a_different_signer_is_refused_even_with_yes() {
             .as_str()
             .is_some_and(|message| message.contains("signer"))
     );
-    let stored = installed_row(&dir, "dev.example.alpha");
+    let stored = installed_row(dir.path(), "dev.example.alpha");
     assert_eq!(stored.version_code, 106_001);
     assert_eq!(stored.signer_fingerprint, FINGERPRINT);
     assert_eq!(stored.jar_path, old_jar.to_string_lossy());
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(
         store
             .find_repository("http://127.0.0.1:1/index.pb")
@@ -1049,19 +1082,19 @@ async fn updating_all_reports_each_outcome_and_exits_one_when_any_fails() {
     let dir = test_dir("all-mixed");
     let (url, server) = serve_artifact(b"new artifact".to_vec()).await;
     seed_catalog(
-        &dir,
+        dir.path(),
         &[
             extension("dev.example.alpha", 106_002, "1.6", Some(&url)),
             extension("dev.example.beta", 106_000, "1.6", Some(&url)),
         ],
     );
-    let alpha_jar = dir.join("extensions/alpha.jar");
-    let beta_jar = dir.join("extensions/beta.jar");
-    seed_installed(&dir, "dev.example.alpha", 106_001, "1.6", &alpha_jar);
-    seed_installed(&dir, "dev.example.beta", 106_001, "1.6", &beta_jar);
+    let alpha_jar = dir.path().join("extensions/alpha.jar");
+    let beta_jar = dir.path().join("extensions/beta.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &alpha_jar);
+    seed_installed(dir.path(), "dev.example.beta", 106_001, "1.6", &beta_jar);
 
     let (code, stdout, stderr) = dispatch_with(
-        ext_update(&dir, None, true, true, false),
+        ext_update(dir.path(), None, true, true, false),
         verifying(&[FINGERPRINT]),
         no_confirmation(),
     )
@@ -1086,11 +1119,11 @@ async fn updating_all_reports_each_outcome_and_exits_one_when_any_fails() {
     assert_eq!(data["details"]["results"][1]["package"], "dev.example.beta");
     assert_eq!(data["details"]["results"][1]["ok"], false);
     assert_eq!(
-        installed_row(&dir, "dev.example.alpha").version_code,
+        installed_row(dir.path(), "dev.example.alpha").version_code,
         106_002
     );
     assert_eq!(
-        installed_row(&dir, "dev.example.beta").version_code,
+        installed_row(dir.path(), "dev.example.beta").version_code,
         106_001
     );
 }
@@ -1098,11 +1131,11 @@ async fn updating_all_reports_each_outcome_and_exits_one_when_any_fails() {
 #[tokio::test(flavor = "multi_thread")]
 async fn removing_an_extension_deletes_its_row_and_jar() {
     let dir = test_dir("remove-extension");
-    let jar = dir.join("extensions/alpha.jar");
-    seed_installed(&dir, "dev.example.alpha", 106_001, "1.6", &jar);
+    let jar = dir.path().join("extensions/alpha.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &jar);
 
     let (code, stdout, stderr) = dispatch(
-        ext_remove(&dir, "dev.example.alpha", true, true),
+        ext_remove(dir.path(), "dev.example.alpha", true, true),
         no_confirmation(),
     )
     .await;
@@ -1112,7 +1145,7 @@ async fn removing_an_extension_deletes_its_row_and_jar() {
     assert_eq!(data["command"], "ext remove");
     assert_eq!(data["package"], "dev.example.alpha");
     assert!(!jar.exists());
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert!(
         store
             .find_installed("dev.example.alpha")
@@ -1124,12 +1157,13 @@ async fn removing_an_extension_deletes_its_row_and_jar() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_artifact_path_outside_the_data_directory_is_not_deleted() {
     let dir = test_dir("path-guard");
-    let outside = std::env::temp_dir().join(format!("zxcp-outside-{}", std::process::id()));
+    let outside_dir = common::test_dir("cli-update-path-guard-outside");
+    let outside = outside_dir.path().join("artifact");
     fs::write(&outside, b"artifact").expect("write artifact outside data directory");
-    seed_installed(&dir, "dev.example.alpha", 106_001, "1.6", &outside);
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &outside);
 
     let (code, stdout, stderr) = dispatch(
-        ext_remove(&dir, "dev.example.alpha", true, true),
+        ext_remove(dir.path(), "dev.example.alpha", true, true),
         no_confirmation(),
     )
     .await;
@@ -1143,20 +1177,19 @@ async fn an_artifact_path_outside_the_data_directory_is_not_deleted() {
     );
     assert!(outside.exists());
     assert_eq!(
-        installed_row(&dir, "dev.example.alpha").package,
+        installed_row(dir.path(), "dev.example.alpha").package,
         "dev.example.alpha"
     );
-    fs::remove_file(&outside).expect("remove test artifact");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_injected_confirmation_declines_extension_removal() {
     let dir = test_dir("remove-declined");
-    let jar = dir.join("extensions/alpha.jar");
-    seed_installed(&dir, "dev.example.alpha", 106_001, "1.6", &jar);
+    let jar = dir.path().join("extensions/alpha.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &jar);
 
     let (code, stdout, stderr) = dispatch(
-        ext_remove(&dir, "dev.example.alpha", true, false),
+        ext_remove(dir.path(), "dev.example.alpha", true, false),
         Box::new(|prompt| {
             assert!(prompt.contains("dev.example.alpha"), "prompt: {prompt}");
             false
@@ -1174,7 +1207,7 @@ async fn an_injected_confirmation_declines_extension_removal() {
     );
     assert!(jar.exists());
     assert_eq!(
-        installed_row(&dir, "dev.example.alpha").package,
+        installed_row(dir.path(), "dev.example.alpha").package,
         "dev.example.alpha"
     );
 }
@@ -1182,10 +1215,10 @@ async fn an_injected_confirmation_declines_extension_removal() {
 #[test]
 fn extension_removal_without_a_tty_fails_instead_of_hanging() {
     let dir = test_dir("remove-extension-no-tty");
-    let jar = dir.join("extensions/alpha.jar");
-    seed_installed(&dir, "dev.example.alpha", 106_001, "1.6", &jar);
+    let jar = dir.path().join("extensions/alpha.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &jar);
 
-    let output = cli(&dir)
+    let output = cli(dir.path())
         .arg("--json")
         .args(["ext", "remove", "dev.example.alpha"])
         .output()
@@ -1208,7 +1241,7 @@ async fn two_changed_keys_in_one_update_both_get_confirmed() {
     let first_url = format!("{base}/first/index.pb");
     let second_url = format!("{base}/second/index.pb");
     {
-        let mut store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         for (name, url, package) in [
             ("A Repository", &first_url, "dev.example.alpha"),
             ("B Repository", &second_url, "dev.example.beta"),
@@ -1228,7 +1261,7 @@ async fn two_changed_keys_in_one_update_both_get_confirmed() {
         true
     });
 
-    let (code, stdout, stderr) = dispatch(repo_update(&dir, true, false), confirmation).await;
+    let (code, stdout, stderr) = dispatch(repo_update(dir.path(), true, false), confirmation).await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}");
@@ -1236,7 +1269,7 @@ async fn two_changed_keys_in_one_update_both_get_confirmed() {
     let data = parse_json(&stdout);
     assert_eq!(data["repositories"][0]["signingKeyAccepted"], true);
     assert_eq!(data["repositories"][1]["signingKeyAccepted"], true);
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(
         store
             .find_repository(&first_url)
@@ -1263,9 +1296,10 @@ async fn a_rotated_key_between_confirmation_and_storage_is_not_fetched_twice() {
     let rotated = index_bytes(third, &[("dev.example.alpha", 3, "1.6", None)]);
     let (url, server) = serve_indices(vec![old, first, rotated]).await;
     let dir = test_dir("rotated-key");
-    assert_eq!(add_repo(&dir, &url).await, 0);
+    assert_eq!(add_repo(dir.path(), &url).await, 0);
 
-    let (code, stdout, stderr) = dispatch(repo_update(&dir, true, true), no_confirmation()).await;
+    let (code, stdout, stderr) =
+        dispatch(repo_update(dir.path(), true, true), no_confirmation()).await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}");
@@ -1273,7 +1307,7 @@ async fn a_rotated_key_between_confirmation_and_storage_is_not_fetched_twice() {
         parse_json(&stdout)["repositories"][0]["signingKeyAccepted"],
         true
     );
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(
         store
             .find_repository(&url)
@@ -1292,7 +1326,7 @@ async fn a_rotated_key_between_confirmation_and_storage_is_not_fetched_twice() {
 fn removing_an_ambiguous_repository_name_is_refused() {
     let dir = test_dir("ambiguous-repo");
     {
-        let mut store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         for index in 0..2 {
             let mut repo = repository(&format!("http://127.0.0.1:{index}/index.pb"));
             repo.name = "Comic".to_owned();
@@ -1300,7 +1334,7 @@ fn removing_an_ambiguous_repository_name_is_refused() {
         }
     }
 
-    let output = cli(&dir)
+    let output = cli(dir.path())
         .arg("--json")
         .args(["repo", "remove", "Comic"])
         .output()
@@ -1313,22 +1347,25 @@ fn removing_an_ambiguous_repository_name_is_refused() {
             .as_str()
             .is_some_and(|message| message.contains("multiple repositories are named Comic"))
     );
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(store.list_repositories().expect("list").len(), 2);
 }
 
-fn relative_dir(name: &str) -> (PathBuf, PathBuf) {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let relative = PathBuf::from(format!("zxcp-relative-{}-{id}-{name}", std::process::id()));
-    fs::create_dir_all(&relative).expect("create relative data directory");
-    let absolute = fs::canonicalize(&relative).expect("canonicalize relative directory");
-    (relative, absolute)
+fn relative_dir(name: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let root = PathBuf::from("zxcp");
+    fs::create_dir_all(&root).expect("create relative test root");
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("relative-{name}-"))
+        .tempdir_in(&root)
+        .expect("create relative data directory");
+    let absolute = fs::canonicalize(dir.path()).expect("canonicalize relative directory");
+    let relative = dir.path().to_path_buf();
+    (dir, relative, absolute)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn install_with_a_relative_data_dir_stores_an_absolute_jar_path() {
-    let (relative, absolute) = relative_dir("install");
+    let (_dir, relative, absolute) = relative_dir("install");
     let (url, server) = serve_artifact(b"artifact".to_vec()).await;
     seed_catalog(
         &absolute,
@@ -1365,12 +1402,11 @@ async fn install_with_a_relative_data_dir_stores_an_absolute_jar_path() {
         installed_row(&absolute, "dev.example.alpha").jar_path,
         jar_path
     );
-    fs::remove_dir_all(&relative).expect("remove relative data directory");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn update_and_remove_with_a_relative_data_dir() {
-    let (relative, absolute) = relative_dir("update-remove");
+    let (_dir, relative, absolute) = relative_dir("update-remove");
     let (url, server) = serve_artifact(b"new artifact".to_vec()).await;
     seed_catalog(
         &absolute,
@@ -1408,5 +1444,4 @@ async fn update_and_remove_with_a_relative_data_dir() {
             .is_none()
     );
     assert!(!Path::new(&updated.jar_path).exists());
-    fs::remove_dir_all(&relative).expect("remove relative data directory");
 }

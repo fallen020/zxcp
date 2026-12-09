@@ -2,12 +2,12 @@
 
 //! Extension browse commands observed through the CLI against stored index data.
 
+mod common;
+
 use std::{
-    fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command as StdCommand, Stdio},
-    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use flate2::{Compression, write::GzEncoder};
@@ -21,12 +21,8 @@ use zxcp_ext::{
 const FINGERPRINT: &str = "9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d671a5a75d4da2";
 const INLINE: &[u8] = include_bytes!("../../zxcp-ext/tests/fixtures/index-inline.pb.gz");
 
-fn data_dir(name: &str) -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("zxcp-ext-cli-{}-{id}-{name}", std::process::id()));
-    fs::create_dir_all(&dir).expect("create test data directory");
-    dir
+fn data_dir(name: &str) -> tempfile::TempDir {
+    common::test_dir(&format!("ext-{name}"))
 }
 
 fn cli(data_dir: &Path) -> StdCommand {
@@ -45,7 +41,7 @@ fn repository() -> Repository {
     }
 }
 
-fn store_fixture(dir: &Path, bytes: &[u8]) {
+fn store_fixture(data_dir: &Path, bytes: &[u8]) {
     let index = decode_index(bytes).expect("decode index fixture");
     let summaries = extension_summaries(&index);
     let records: Vec<ExtensionRecord> = summaries.iter().map(ExtensionRecord::from).collect();
@@ -53,7 +49,7 @@ fn store_fixture(dir: &Path, bytes: &[u8]) {
         .iter()
         .flat_map(|summary| summary.sources.iter().cloned())
         .collect();
-    let mut store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+    let mut store = Store::open(data_dir.join("zxcp.sqlite3")).expect("open database");
     store
         .add_repository_with_extensions(&repository(), &sources, &records)
         .expect("store fixture");
@@ -88,8 +84,8 @@ fn json_output(arguments: &[&str], data_dir: &Path) -> (Value, std::process::Out
 #[test]
 fn ext_list_emits_every_index_field_as_one_json_object() {
     let dir = data_dir("list-json");
-    store_fixture(&dir, INLINE);
-    let (value, output) = json_output(&["ext", "list"], &dir);
+    store_fixture(dir.path(), INLINE);
+    let (value, output) = json_output(&["ext", "list"], dir.path());
 
     assert!(output.status.success());
     assert_eq!(value["ok"], true);
@@ -130,8 +126,8 @@ fn ext_list_emits_every_index_field_as_one_json_object() {
 #[test]
 fn ext_search_matches_a_source_name_ignoring_case() {
     let dir = data_dir("search-source");
-    store_fixture(&dir, INLINE);
-    let (value, output) = json_output(&["ext", "search", "FR"], &dir);
+    store_fixture(dir.path(), INLINE);
+    let (value, output) = json_output(&["ext", "search", "FR"], dir.path());
 
     assert!(output.status.success());
     assert_eq!(value["command"], "ext search");
@@ -143,8 +139,8 @@ fn ext_search_matches_a_source_name_ignoring_case() {
 #[test]
 fn ext_search_matches_an_extension_name_ignoring_case() {
     let dir = data_dir("search-name");
-    store_fixture(&dir, INLINE);
-    let (value, output) = json_output(&["ext", "search", "alpha comics"], &dir);
+    store_fixture(dir.path(), INLINE);
+    let (value, output) = json_output(&["ext", "search", "alpha comics"], dir.path());
 
     assert!(output.status.success());
     assert_eq!(value["count"], 1);
@@ -154,8 +150,8 @@ fn ext_search_matches_an_extension_name_ignoring_case() {
 #[test]
 fn an_empty_result_is_a_success_with_a_clear_message() {
     let dir = data_dir("empty");
-    store_fixture(&dir, INLINE);
-    let (value, output) = json_output(&["ext", "search", "missing"], &dir);
+    store_fixture(dir.path(), INLINE);
+    let (value, output) = json_output(&["ext", "search", "missing"], dir.path());
 
     assert!(output.status.success());
     assert_eq!(value["count"], 0);
@@ -179,8 +175,8 @@ fn an_extension_without_a_jar_is_flagged_and_stdout_stays_json() {
         resources: Some(Resources::default()),
         ..Extension::default()
     };
-    store_fixture(&dir, &index_with(extension));
-    let (value, output) = json_output(&["ext", "list"], &dir);
+    store_fixture(dir.path(), &index_with(extension));
+    let (value, output) = json_output(&["ext", "list"], dir.path());
 
     assert!(output.status.success());
     assert_eq!(value["count"], 1);
@@ -199,13 +195,13 @@ fn an_extension_without_a_jar_is_flagged_and_stdout_stays_json() {
 #[test]
 fn an_installed_extension_is_reported_as_installed_in_json() {
     let dir = data_dir("installed");
-    store_fixture(&dir, INLINE);
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+    store_fixture(dir.path(), INLINE);
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
     store
         .set_installed("dev.example.beta", true)
         .expect("record installation");
 
-    let (value, output) = json_output(&["ext", "list"], &dir);
+    let (value, output) = json_output(&["ext", "list"], dir.path());
 
     assert!(output.status.success());
     assert_eq!(
@@ -234,8 +230,8 @@ fn an_unsupported_library_version_is_flagged_in_json() {
         }),
         ..Extension::default()
     };
-    store_fixture(&dir, &index_with(extension));
-    let (value, output) = json_output(&["ext", "list"], &dir);
+    store_fixture(dir.path(), &index_with(extension));
+    let (value, output) = json_output(&["ext", "list"], dir.path());
 
     assert!(output.status.success());
     assert_eq!(value["extensions"][0]["supported"], false);
@@ -251,8 +247,8 @@ fn an_unsupported_library_version_is_flagged_in_json() {
 #[test]
 fn a_closed_stderr_still_produces_exactly_one_json_object() {
     let dir = data_dir("closed-stderr");
-    store_fixture(&dir, INLINE);
-    let mut child = cli(&dir)
+    store_fixture(dir.path(), INLINE);
+    let mut child = cli(dir.path())
         .arg("--json")
         .args(["ext", "list"])
         .stdout(Stdio::piped())
@@ -273,8 +269,8 @@ fn a_closed_stderr_still_produces_exactly_one_json_object() {
 #[test]
 fn ext_list_prints_a_human_table_without_json() {
     let dir = data_dir("human");
-    store_fixture(&dir, INLINE);
-    let output = cli(&dir)
+    store_fixture(dir.path(), INLINE);
+    let output = cli(dir.path())
         .args(["ext", "list"])
         .output()
         .expect("run ext list");

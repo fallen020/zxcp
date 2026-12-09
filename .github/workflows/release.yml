@@ -152,6 +152,7 @@ jobs:
         run: |
           ${{ matrix.packages_install }}
       - name: Build artifacts
+        shell: bash
         run: |
           tag_args=()
           if [ -n "$TAG" ]; then tag_args=("--tag=$TAG"); fi

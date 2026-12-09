@@ -437,7 +437,10 @@ class WorkflowGateTests(unittest.TestCase):
             (workflows / "notes.txt").write_text("ignore\n", encoding="utf-8")
             self.assertEqual(
                 check.workflow_files(root),
-                [".github/workflows/ci.yml", ".github/workflows/release.yml"],
+                [
+                    str(Path(".github") / "workflows" / "ci.yml"),
+                    str(Path(".github") / "workflows" / "release.yml"),
+                ],
             )
 
 

@@ -80,6 +80,93 @@ impl JobHandle for RecordingJob {
     }
 }
 
+struct FailingFinishJob;
+
+impl JobHandle for FailingFinishJob {
+    fn start(
+        &self,
+        _staging: &Path,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn finish(
+        &self,
+        _staging: &Path,
+        _total: usize,
+        _downloaded: usize,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Err("database is locked".to_owned()))
+    }
+
+    fn fail(
+        &self,
+        _staging: Option<&Path>,
+        _total: usize,
+        _downloaded: usize,
+        _error: &str,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+}
+
+struct PanicFinishJob;
+
+impl JobHandle for PanicFinishJob {
+    fn start(
+        &self,
+        _staging: &Path,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn finish(
+        &self,
+        _staging: &Path,
+        _total: usize,
+        _downloaded: usize,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::poll_fn(|_| panic!("simulated crash between rename and finish"))
+    }
+
+    fn fail(
+        &self,
+        _staging: Option<&Path>,
+        _total: usize,
+        _downloaded: usize,
+        _error: &str,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+}
+
+fn find_staging(series: &Path) -> PathBuf {
+    fs::read_dir(series)
+        .expect("read series directory")
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(".staging"))
+        })
+        .expect("staging directory kept")
+}
+
+#[expect(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "product archives always use lowercase .cbz; accepting .CBZ would mask a naming regression"
+)]
+fn archive_names(series: &Path) -> Vec<String> {
+    fs::read_dir(series)
+        .expect("read series directory")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".cbz"))
+        .collect()
+}
+
 fn request(root: &Path) -> ChapterRequest {
     ChapterRequest {
         output: root.to_path_buf(),
@@ -377,6 +464,221 @@ async fn fallback_cover_uses_fallback_headers_when_thumbnail_fails() {
 }
 
 #[tokio::test]
+async fn a_finish_failure_after_publication_warns_and_leaves_one_archive() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let chapter = request(root.path());
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+
+    let result = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &FailingFinishJob,
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("a finish failure after publication is a warning");
+
+    assert!(
+        result
+            .warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("database is locked")),
+        "unexpected warning: {:?}",
+        result.warning
+    );
+    assert!(result.path.is_file());
+    let archives = archive_names(&series_dir(root.path()));
+    assert_eq!(archives.len(), 1, "archives: {archives:?}");
+    assert!(
+        !archives[0].contains("(2)"),
+        "duplicate archive published: {archives:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_crash_between_rename_and_finish_recovers_the_published_archive() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let chapter = request(root.path());
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+    let job = PanicFinishJob;
+    let crashed = tokio::spawn(async move {
+        download_chapter(chapter, 3, fetch, &job, Retry::none(), page_slots()).await
+    })
+    .await;
+    assert!(crashed.is_err(), "finish crash ends the download task");
+
+    let destination = series_dir(root.path()).join("Chapter 012.5.cbz");
+    assert!(
+        destination.is_file(),
+        "archive was not published before finish ran"
+    );
+    let staging = find_staging(&series_dir(root.path()));
+
+    let mut chapter = request(root.path());
+    chapter.resume_staging = Some(staging.clone());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let fetch = move |url: String, _headers: Vec<(String, String)>| {
+        let recorded = Arc::clone(&recorded);
+        async move {
+            recorded.lock().expect("recording is usable").push(url);
+            Ok::<Vec<u8>, String>(PNG.to_vec())
+        }
+    };
+    let result = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("rerun recovers the published archive");
+
+    assert_eq!(result.path, destination);
+    assert!(
+        calls.lock().expect("recording is usable").is_empty(),
+        "rerun refetched instead of recognising the published archive"
+    );
+    assert!(!staging.exists(), "recovered staging was not cleaned up");
+    assert_eq!(archive_names(&series_dir(root.path())).len(), 1);
+}
+
+#[tokio::test]
+async fn a_finish_failure_followed_by_a_rerun_publishes_one_archive() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let chapter = request(root.path());
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+    let first = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &FailingFinishJob,
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("finish failure after publication is a warning");
+    assert!(first.warning.is_some());
+    let staging = find_staging(&series_dir(root.path()));
+
+    let mut chapter = request(root.path());
+    chapter.resume_staging = Some(staging.clone());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let fetch = move |url: String, _headers: Vec<(String, String)>| {
+        let recorded = Arc::clone(&recorded);
+        async move {
+            recorded.lock().expect("recording is usable").push(url);
+            Ok::<Vec<u8>, String>(PNG.to_vec())
+        }
+    };
+    let job = RecordingJob::default();
+    let second = download_chapter(chapter, 3, fetch, &job, Retry::none(), page_slots())
+        .await
+        .expect("rerun finishes the recorded job");
+
+    assert_eq!(second.path, first.path);
+    assert!(
+        calls.lock().expect("recording is usable").is_empty(),
+        "rerun redownloaded pages for a published archive"
+    );
+    assert_eq!(
+        archive_names(&series_dir(root.path())),
+        [first
+            .path
+            .file_name()
+            .expect("archive name")
+            .to_string_lossy()]
+    );
+    assert!(!staging.exists(), "staging survived the recovered rerun");
+    assert!(
+        job.states
+            .lock()
+            .expect("recording is usable")
+            .iter()
+            .any(|state| state == "downloaded"),
+        "rerun did not finish the job"
+    );
+}
+
+#[tokio::test]
+async fn a_rerun_with_an_added_page_does_not_recover_the_stale_archive() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let chapter = request(root.path());
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+    let first = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &FailingFinishJob,
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("finish failure after publication is a warning");
+    let staging = find_staging(&series_dir(root.path()));
+
+    let mut chapter = request(root.path());
+    chapter.page_urls = vec![
+        "https://series.test/one.bin".to_owned(),
+        "https://series.test/two.bin".to_owned(),
+        "https://series.test/three.bin".to_owned(),
+    ];
+    chapter.resume_staging = Some(staging.clone());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let fetch = move |url: String, _headers: Vec<(String, String)>| {
+        let recorded = Arc::clone(&recorded);
+        async move {
+            recorded.lock().expect("recording is usable").push(url);
+            Ok::<Vec<u8>, String>(PNG.to_vec())
+        }
+    };
+    let second = download_chapter(
+        chapter.clone(),
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("rerun with a changed page list downloads normally");
+
+    assert_eq!(second.pages, 3, "stale archive was recovered as complete");
+    let calls = calls.lock().expect("recording is usable");
+    let page_calls = calls
+        .iter()
+        .filter(|url| chapter.page_urls.contains(url))
+        .count();
+    assert_eq!(page_calls, 3, "fetches: {calls:?}");
+    for url in &chapter.page_urls {
+        assert!(calls.contains(url), "missing fetch for {url}: {calls:?}");
+    }
+    drop(calls);
+    assert_eq!(
+        second.path.file_name().and_then(|name| name.to_str()),
+        Some("Chapter 012.5-2.cbz"),
+        "stale archive was silently overwritten or reused"
+    );
+    assert!(first.path.is_file(), "previous archive was overwritten");
+    assert_eq!(archive_names(&series_dir(root.path())).len(), 2);
+    assert!(!staging.exists(), "staging survived the redownload");
+}
+
+#[tokio::test]
 async fn a_resume_skips_staged_pages_and_publishes_without_refetching() {
     let root = tempfile::tempdir().expect("temporary directory");
     let mut chapter = request(root.path());
@@ -417,6 +719,50 @@ async fn a_resume_skips_staged_pages_and_publishes_without_refetching() {
     );
     assert!(result.path.is_file());
     assert!(!staging.exists());
+}
+
+#[tokio::test]
+async fn a_manifest_write_failure_fails_before_downloading_more_pages() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let mut chapter = request(root.path());
+    chapter.page_urls = vec![
+        "https://series.test/one.bin".to_owned(),
+        "https://series.test/two.bin".to_owned(),
+    ];
+    chapter.cover_url = None;
+    let series = series_dir(root.path());
+    let staging = series.join(".staging");
+    fs::create_dir_all(&staging).expect("create staging directory");
+    fs::write(staging.join("001.png"), PNG).expect("write staged page");
+    fs::create_dir(staging.join(".pages")).expect("block the manifest path");
+    chapter.resume_staging = Some(staging.clone());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let fetch = move |url: String, _headers: Vec<(String, String)>| {
+        let recorded = Arc::clone(&recorded);
+        async move {
+            recorded.lock().expect("recording is usable").push(url);
+            Ok::<Vec<u8>, String>(PNG.to_vec())
+        }
+    };
+
+    let failure = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect_err("a manifest write failure fails the chapter");
+
+    assert!(
+        calls.lock().expect("recording is usable").is_empty(),
+        "pages were downloaded after the manifest write failed"
+    );
+    assert!(failure.staging.is_some_and(|path| path.is_dir()));
+    assert!(!series.join("Chapter 012.5.cbz").exists());
 }
 
 #[tokio::test]

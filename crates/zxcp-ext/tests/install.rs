@@ -2,12 +2,13 @@
 
 //! Artifact staging, signer selection, and installed metadata observed through the public API.
 
+mod common;
+
 use std::{
     fs,
     io::{Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
     thread,
 };
 
@@ -21,12 +22,8 @@ const FINGERPRINT: &str = "9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d67
 const OTHER_FINGERPRINT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PACKAGE: &str = "dev.example.alpha";
 
-fn test_dir(name: &str) -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("zxcp-install-{}-{id}-{name}", std::process::id()));
-    fs::create_dir_all(&dir).expect("create test directory");
-    dir
+fn test_dir(name: &str) -> tempfile::TempDir {
+    common::test_dir(&format!("install-{name}"))
 }
 
 fn repository(signing_key: &str) -> Repository {
@@ -102,6 +99,21 @@ fn serve_oversized() -> (String, thread::JoinHandle<()>) {
     (format!("http://{address}/extension.jar"), handle)
 }
 
+fn manual_pending(dir: &Path, final_path: &Path, body: &[u8]) -> install::PendingInstall {
+    let staging_dir = dir.join("extensions/staging");
+    fs::create_dir_all(&staging_dir).expect("create staging directory");
+    let staging_path = staging_dir.join("manual-update.jar");
+    fs::write(&staging_path, body).expect("write staged update");
+    let mut updated = extension(None);
+    "1.6.2".clone_into(&mut updated.version_name);
+    install::PendingInstall {
+        extension: updated,
+        repository: repository(FINGERPRINT),
+        staging_path,
+        final_path: final_path.to_path_buf(),
+    }
+}
+
 fn staging_is_empty(dir: &Path) -> bool {
     let staging = dir.join("extensions/staging");
     !staging.exists()
@@ -115,9 +127,9 @@ fn staging_is_empty(dir: &Path) -> bool {
 fn an_artifact_one_byte_over_the_cap_is_rejected() {
     let dir = test_dir("cap");
     let (url, server) = serve_oversized();
-    let database = store_with(&dir, FINGERPRINT, Some(url));
+    let database = store_with(dir.path(), FINGERPRINT, Some(url));
 
-    let error = install::prepare(&dir, &database, PACKAGE).expect_err("oversized artifact");
+    let error = install::prepare(dir.path(), &database, PACKAGE).expect_err("oversized artifact");
     server.join().expect("server thread");
 
     assert!(
@@ -129,7 +141,7 @@ fn an_artifact_one_byte_over_the_cap_is_rejected() {
         "{error:?}"
     );
     assert!(
-        staging_is_empty(&dir),
+        staging_is_empty(dir.path()),
         "staging file survived the rejected artifact"
     );
     assert!(
@@ -145,8 +157,8 @@ fn an_artifact_one_byte_over_the_cap_is_rejected() {
 fn a_failed_publication_discards_staging_and_records_nothing() {
     let dir = test_dir("publish-error");
     let (url, server) = serve_once(b"artifact".to_vec());
-    let database = store_with(&dir, FINGERPRINT, Some(url));
-    let pending = match install::prepare(&dir, &database, PACKAGE).expect("stage artifact") {
+    let database = store_with(dir.path(), FINGERPRINT, Some(url));
+    let pending = match install::prepare(dir.path(), &database, PACKAGE).expect("stage artifact") {
         Preparation::Install(pending) => pending,
         Preparation::AlreadyInstalled(_) => panic!("unexpected no-op"),
     };
@@ -160,7 +172,7 @@ fn a_failed_publication_discards_staging_and_records_nothing() {
         "{error:?}"
     );
     assert!(
-        staging_is_empty(&dir),
+        staging_is_empty(dir.path()),
         "staging file survived the failed publication"
     );
     let store = Store::open(&database).expect("reopen database");
@@ -181,8 +193,9 @@ fn a_failed_publication_discards_staging_and_records_nothing() {
 #[test]
 fn a_row_pointing_at_a_missing_artifact_is_removed_on_open() {
     let dir = test_dir("stale-row");
-    let database = dir.join("zxcp.sqlite3");
+    let database = dir.path().join("zxcp.sqlite3");
     let missing = dir
+        .path()
         .join("extensions/removed.jar")
         .to_string_lossy()
         .into_owned();
@@ -213,39 +226,42 @@ fn a_row_pointing_at_a_missing_artifact_is_removed_on_open() {
 }
 
 #[test]
-fn preparing_an_install_removes_orphan_artifacts_and_stale_staging() {
+fn preparing_an_install_keeps_recent_staging_and_removes_orphan_artifacts() {
     let dir = test_dir("orphans");
     let (url, server) = serve_once(b"artifact".to_vec());
-    let database = store_with(&dir, FINGERPRINT, Some(url));
-    let extensions = dir.join("extensions");
+    let database = store_with(dir.path(), FINGERPRINT, Some(url));
+    let extensions = dir.path().join("extensions");
     let staging = extensions.join("staging");
     fs::create_dir_all(&staging).expect("create staging directory");
     let orphan = extensions.join("other.package-1.jar");
-    let stale = staging.join("stale.jar");
+    let recent = staging.join("active.jar");
     fs::write(&orphan, b"orphan").expect("write orphan artifact");
-    fs::write(&stale, b"stale").expect("write stale staging artifact");
+    fs::write(&recent, b"active").expect("write recent staging artifact");
 
-    let pending = install::prepare(&dir, &database, PACKAGE).expect("stage artifact");
+    let pending = install::prepare(dir.path(), &database, PACKAGE).expect("stage artifact");
     if let Preparation::Install(pending) = pending {
         install::discard(&pending);
     }
     server.join().expect("server thread");
 
     assert!(!orphan.exists(), "orphan artifact survived recovery");
-    assert!(!stale.exists(), "stale staging artifact survived recovery");
+    assert!(
+        recent.exists(),
+        "recent staging artifact was removed during recovery"
+    );
 }
 
 #[test]
 fn an_extension_published_by_two_repositories_is_rejected() {
     let dir = test_dir("ambiguous");
-    let database = dir.join("zxcp.sqlite3");
+    let database = dir.path().join("zxcp.sqlite3");
     let mut store = Store::open(&database).expect("open database");
     let mut first = repository(FINGERPRINT);
-    first.name = "First Repository".to_owned();
-    first.index_url = "http://first.test/index.pb".to_owned();
+    "First Repository".clone_into(&mut first.name);
+    "http://first.test/index.pb".clone_into(&mut first.index_url);
     let mut second = repository(FINGERPRINT);
-    second.name = "Second Repository".to_owned();
-    second.index_url = "http://second.test/index.pb".to_owned();
+    "Second Repository".clone_into(&mut second.name);
+    "http://second.test/index.pb".clone_into(&mut second.index_url);
     let published = extension(Some("http://files.test/extension.jar".to_owned()));
     store
         .add_repository_with_extensions(&first, &[], std::slice::from_ref(&published))
@@ -255,7 +271,7 @@ fn an_extension_published_by_two_repositories_is_rejected() {
         .expect("store second repository");
     drop(store);
 
-    let error = install::prepare(&dir, &database, PACKAGE).expect_err("ambiguous package");
+    let error = install::prepare(dir.path(), &database, PACKAGE).expect_err("ambiguous package");
     let message = error.to_string();
 
     assert!(
@@ -321,8 +337,8 @@ fn signer_selection_rejects_a_malformed_digest() {
 #[test]
 fn an_installed_row_records_every_field_and_survives_a_reopen() {
     let dir = test_dir("row");
-    let database = dir.join("zxcp.sqlite3");
-    let jar = dir.join("extensions/alpha.jar");
+    let database = dir.path().join("zxcp.sqlite3");
+    let jar = dir.path().join("extensions/alpha.jar");
     fs::create_dir_all(jar.parent().expect("artifact directory")).expect("create directory");
     fs::write(&jar, b"artifact").expect("write artifact");
     let installed = zxcp_ext::store::InstalledExtension {
@@ -358,7 +374,7 @@ fn an_installed_row_records_every_field_and_survives_a_reopen() {
 #[test]
 fn a_legacy_installed_row_survives_the_new_migration() {
     let dir = test_dir("legacy");
-    let database = dir.join("legacy.sqlite3");
+    let database = dir.path().join("legacy.sqlite3");
     let connection = rusqlite::Connection::open(&database).expect("create legacy database");
     connection
         .execute_batch(
@@ -414,10 +430,10 @@ fn a_legacy_installed_row_survives_the_new_migration() {
 #[test]
 fn preparing_an_extension_without_a_jar_is_refused() {
     let dir = test_dir("no-jar");
-    let database = store_with(&dir, FINGERPRINT, None);
+    let database = store_with(dir.path(), FINGERPRINT, None);
 
-    let error =
-        install::prepare(&dir, &database, "dev.example.alpha").expect_err("missing JAR is refused");
+    let error = install::prepare(dir.path(), &database, "dev.example.alpha")
+        .expect_err("missing JAR is refused");
 
     assert_eq!(error.to_string(), "no JAR published, unsupported in v1");
 }
@@ -426,12 +442,13 @@ fn preparing_an_extension_without_a_jar_is_refused() {
 fn a_downloaded_artifact_is_staged_then_published_with_its_metadata() {
     let dir = test_dir("happy");
     let (url, server) = serve_once(b"signed artifact".to_vec());
-    let database = store_with(&dir, FINGERPRINT, Some(url));
-    let pending =
-        match install::prepare(&dir, &database, "dev.example.alpha").expect("stage artifact") {
-            Preparation::Install(pending) => pending,
-            Preparation::AlreadyInstalled(_) => panic!("first install was a no-op"),
-        };
+    let database = store_with(dir.path(), FINGERPRINT, Some(url));
+    let pending = match install::prepare(dir.path(), &database, "dev.example.alpha")
+        .expect("stage artifact")
+    {
+        Preparation::Install(pending) => pending,
+        Preparation::AlreadyInstalled(_) => panic!("first install was a no-op"),
+    };
     assert!(pending.staging_path.exists(), "artifact was not staged");
     assert!(
         !pending.final_path.exists(),
@@ -461,8 +478,8 @@ fn a_downloaded_artifact_is_staged_then_published_with_its_metadata() {
 fn installing_the_same_package_and_version_twice_is_a_no_op() {
     let dir = test_dir("no-op");
     let (url, first_server) = serve_once(b"first artifact".to_vec());
-    let database = store_with(&dir, FINGERPRINT, Some(url));
-    let pending = match install::prepare(&dir, &database, "dev.example.alpha")
+    let database = store_with(dir.path(), FINGERPRINT, Some(url));
+    let pending = match install::prepare(dir.path(), &database, "dev.example.alpha")
         .expect("stage first artifact")
     {
         Preparation::Install(pending) => pending,
@@ -471,7 +488,8 @@ fn installing_the_same_package_and_version_twice_is_a_no_op() {
     install::finish(&database, pending, FINGERPRINT).expect("publish first artifact");
     first_server.join().expect("server thread");
 
-    let second = install::prepare(&dir, &database, "dev.example.alpha").expect("second prepare");
+    let second =
+        install::prepare(dir.path(), &database, "dev.example.alpha").expect("second prepare");
 
     match second {
         Preparation::AlreadyInstalled(row) => {
@@ -486,9 +504,9 @@ fn installing_the_same_package_and_version_twice_is_a_no_op() {
 fn a_failed_download_leaves_no_staging_file_and_no_installed_row() {
     let dir = test_dir("download-error");
     let (url, server) = serve_response("404 Not Found", b"missing".to_vec());
-    let database = store_with(&dir, FINGERPRINT, Some(url));
+    let database = store_with(dir.path(), FINGERPRINT, Some(url));
 
-    let error = install::prepare(&dir, &database, PACKAGE).expect_err("download is refused");
+    let error = install::prepare(dir.path(), &database, PACKAGE).expect_err("download is refused");
     server.join().expect("server thread");
 
     assert!(
@@ -498,7 +516,7 @@ fn a_failed_download_leaves_no_staging_file_and_no_installed_row() {
         ),
         "{error:?}"
     );
-    let staging = dir.join("extensions/staging");
+    let staging = dir.path().join("extensions/staging");
     assert!(
         fs::read_dir(staging)
             .expect("staging directory")
@@ -516,15 +534,53 @@ fn a_failed_download_leaves_no_staging_file_and_no_installed_row() {
 }
 
 #[test]
+fn publishing_over_an_existing_destination_replaces_it_without_a_marker() {
+    let dir = test_dir("replace-destination");
+    let (url, first_server) = serve_once(b"old artifact".to_vec());
+    let database = store_with(dir.path(), FINGERPRINT, Some(url));
+    let pending = match install::prepare(dir.path(), &database, PACKAGE).expect("stage artifact") {
+        Preparation::Install(pending) => pending,
+        Preparation::AlreadyInstalled(_) => panic!("unexpected no-op"),
+    };
+    let final_path = pending.final_path.clone();
+    install::finish(&database, pending, FINGERPRINT).expect("publish first artifact");
+    first_server.join().expect("server thread");
+
+    let mut pending = manual_pending(dir.path(), &final_path, b"new artifact");
+    "1.7".clone_into(&mut pending.extension.extension_lib);
+    let outcome = install::finish(&database, pending, FINGERPRINT).expect("replace artifact");
+
+    assert!(!outcome.already_installed);
+    assert_eq!(
+        fs::read(&final_path).expect("read replaced artifact"),
+        b"new artifact"
+    );
+    let leftovers: Vec<String> = fs::read_dir(final_path.parent().expect("extensions directory"))
+        .expect("read extensions directory")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".publish") || name.contains("backup"))
+        .collect();
+    assert!(leftovers.is_empty(), "publish leftovers: {leftovers:?}");
+    let stored = Store::open(&database)
+        .expect("reopen database")
+        .find_installed(PACKAGE)
+        .expect("find row")
+        .expect("row exists");
+    assert_eq!(stored.version_name, "1.6.2");
+}
+
+#[test]
 fn discarding_a_pending_install_removes_the_staging_file() {
     let dir = test_dir("discard");
     let (url, server) = serve_once(b"temporary artifact".to_vec());
-    let database = store_with(&dir, FINGERPRINT, Some(url));
-    let pending =
-        match install::prepare(&dir, &database, "dev.example.alpha").expect("stage artifact") {
-            Preparation::Install(pending) => pending,
-            Preparation::AlreadyInstalled(_) => panic!("unexpected no-op"),
-        };
+    let database = store_with(dir.path(), FINGERPRINT, Some(url));
+    let pending = match install::prepare(dir.path(), &database, "dev.example.alpha")
+        .expect("stage artifact")
+    {
+        Preparation::Install(pending) => pending,
+        Preparation::AlreadyInstalled(_) => panic!("unexpected no-op"),
+    };
     let staging = pending.staging_path.clone();
 
     install::discard(&pending);

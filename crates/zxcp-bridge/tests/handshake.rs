@@ -7,7 +7,7 @@ mod common;
 use common::{Behavior, factory};
 use serde_json::json;
 use tokio::sync::mpsc;
-use zxcp_bridge::{BridgeError, BridgeSession};
+use zxcp_bridge::{BridgeClient, BridgeError, BridgeSession};
 
 #[tokio::test]
 async fn initialize_sends_the_zxcp_protocol_version() {
@@ -27,6 +27,28 @@ async fn initialize_sends_the_zxcp_protocol_version() {
     assert_eq!(request["params"]["protocolVersion"], json!(1));
     assert_eq!(handshake.bridge_version, "0.4.2");
     assert_eq!(handshake.extension_lib_versions, vec![6]);
+}
+
+#[tokio::test]
+async fn initialize_without_a_library_version_succeeds() {
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let mut make_transport = factory(vec![Behavior::Handshake {
+        protocol_version: 1,
+        bridge_version: "0.4.2".to_owned(),
+        extension_lib_versions: vec![6],
+        notify: false,
+        requests: Some(requests),
+    }]);
+    let transport = make_transport().await.expect("transport spawns");
+    let mut client = BridgeClient::new(transport, None);
+
+    let handshake = client.initialize().await.expect("initialize succeeds");
+
+    assert_eq!(handshake.bridge_version, "0.4.2");
+    assert_eq!(handshake.extension_lib_versions, vec![6]);
+    let request = received.recv().await.expect("initialize was sent");
+    assert_eq!(request["method"], json!("initialize"));
+    assert!(request["params"]["extensionLib"].is_null());
 }
 
 #[tokio::test]

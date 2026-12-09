@@ -2,6 +2,7 @@
 
 //! One-chapter CBZ downloads observed through CLI dispatch and a local image server.
 
+mod common;
 #[path = "../../zxcp-bridge/tests/common/respond.rs"]
 mod respond;
 
@@ -12,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -38,19 +39,14 @@ const PNG: &[u8] = b"\x89PNG\r\n\x1a\npage one";
 const JPEG: &[u8] = b"\xff\xd8\xff\xe0page two";
 const GIF: &[u8] = b"GIF89a\x00\x00cover bytes";
 
-fn test_dir(name: &str) -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("zxcp-download-{}-{id}-{name}", std::process::id()));
-    fs::create_dir_all(&dir).expect("create test directory");
-    dir
+fn test_dir(name: &str) -> tempfile::TempDir {
+    common::test_dir(&format!("download-{name}"))
 }
 
-fn seed_installed(dir: &Path) {
-    let jar = dir.join("extension.jar");
+fn seed_installed(data_dir: &Path) {
+    let jar = data_dir.join("extension.jar");
     fs::write(&jar, b"signed fixture bytes").expect("write extension artifact");
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+    let store = Store::open(data_dir.join("zxcp.sqlite3")).expect("open database");
     store
         .insert_installed(&InstalledExtension {
             package: PACKAGE.to_owned(),
@@ -62,7 +58,7 @@ fn seed_installed(dir: &Path) {
         })
         .expect("store installed extension");
     drop(store);
-    let mut store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let mut store = Store::open(data_dir.join("zxcp.sqlite3")).expect("reopen database");
     let repository = Repository {
         name: "Comic Repository".to_owned(),
         index_url: "https://repo.test/index.pb".to_owned(),
@@ -356,8 +352,8 @@ fn series_dir(output: &Path) -> PathBuf {
     output.join("Alpha Source").join("Alpha Series")
 }
 
-fn staging_entries(dir: &Path) -> Vec<PathBuf> {
-    fs::read_dir(dir)
+fn staging_entries(root: &Path) -> Vec<PathBuf> {
+    fs::read_dir(root)
         .expect("read series directory")
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -372,11 +368,11 @@ fn staging_entries(dir: &Path) -> Vec<PathBuf> {
 #[tokio::test]
 async fn a_download_writes_a_deterministic_cbz_cover_and_job_row() {
     let dir = test_dir("success");
-    seed_installed(&dir);
+    seed_installed(dir.path());
     let (base, server) = image_server(routes(true)).await;
-    let output = dir.join("out");
+    let output = dir.path().join("out");
     let (code, stdout, stderr) = run(
-        download(CHAPTER_URL, Some("123"), &output, &dir),
+        download(CHAPTER_URL, Some("123"), &output, dir.path()),
         bridge_factory(&base, true, false),
     )
     .await;
@@ -399,7 +395,14 @@ async fn a_download_writes_a_deterministic_cbz_cover_and_job_row() {
     let file = fs::File::open(&cbz).expect("open CBZ");
     let mut archive = ZipArchive::new(file).expect("read CBZ");
     let names: Vec<_> = (0..archive.len())
-        .map(|index| archive.by_index(index).expect("entry").name().to_owned())
+        .map(|index| {
+            archive
+                .by_index(index)
+                .expect("entry")
+                .name()
+                .expect("entry name")
+                .into_owned()
+        })
         .collect();
     assert_eq!(names, ["001.png", "002.jpg", "ComicInfo.xml"]);
     let mut info = archive.by_name("ComicInfo.xml").expect("metadata entry");
@@ -412,7 +415,7 @@ async fn a_download_writes_a_deterministic_cbz_cover_and_job_row() {
         "{xml}"
     );
 
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     let job = store
         .find_job(data["job"].as_i64().expect("job id"))
         .expect("read job")
@@ -431,16 +434,16 @@ async fn a_download_writes_a_deterministic_cbz_cover_and_job_row() {
 #[tokio::test]
 async fn a_second_download_gets_a_numeric_collision_suffix() {
     let dir = test_dir("collision");
-    seed_installed(&dir);
+    seed_installed(dir.path());
     let (base, server) = image_server(routes(true)).await;
-    let output = dir.join("out");
+    let output = dir.path().join("out");
     let first = run(
-        download(CHAPTER_URL, Some("123"), &output, &dir),
+        download(CHAPTER_URL, Some("123"), &output, dir.path()),
         bridge_factory(&base, true, false),
     )
     .await;
     let second = run(
-        download(CHAPTER_URL, Some("123"), &output, &dir),
+        download(CHAPTER_URL, Some("123"), &output, dir.path()),
         bridge_factory(&base, true, false),
     )
     .await;
@@ -457,11 +460,11 @@ async fn a_second_download_gets_a_numeric_collision_suffix() {
 #[tokio::test]
 async fn a_missing_thumbnail_falls_back_to_the_first_page_of_the_first_chapter() {
     let dir = test_dir("cover-fallback");
-    seed_installed(&dir);
+    seed_installed(dir.path());
     let (base, server) = image_server(routes(false)).await;
-    let output = dir.join("out");
+    let output = dir.path().join("out");
     let (code, stdout, stderr) = run(
-        download(CHAPTER_URL, Some("123"), &output, &dir),
+        download(CHAPTER_URL, Some("123"), &output, dir.path()),
         bridge_factory(&base, false, false),
     )
     .await;
@@ -477,11 +480,11 @@ async fn a_missing_thumbnail_falls_back_to_the_first_page_of_the_first_chapter()
 #[tokio::test]
 async fn a_failed_keeps_its_staging_directory_and_records_an_error_job() {
     let dir = test_dir("failure");
-    seed_installed(&dir);
+    seed_installed(dir.path());
     let (base, server) = image_server(routes(true)).await;
-    let output = dir.join("out");
+    let output = dir.path().join("out");
     let (code, stdout, _) = run(
-        download(CHAPTER_URL, Some("123"), &output, &dir),
+        download(CHAPTER_URL, Some("123"), &output, dir.path()),
         bridge_factory(&base, true, true),
     )
     .await;
@@ -492,7 +495,7 @@ async fn a_failed_keeps_its_staging_directory_and_records_an_error_job() {
     assert_eq!(error["ok"], false);
     let staging = staging_entries(&series_dir(&output));
     assert_eq!(staging.len(), 1, "failed staging directory must be kept");
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     let job = store
         .find_job(error["details"]["job"].as_i64().expect("job id"))
         .expect("read job")
@@ -508,11 +511,11 @@ async fn a_failed_keeps_its_staging_directory_and_records_an_error_job() {
 #[tokio::test]
 async fn progress_notifications_go_to_stderr_while_json_stdout_has_one_object() {
     let dir = test_dir("progress");
-    seed_installed(&dir);
+    seed_installed(dir.path());
     let (base, server) = image_server(routes(true)).await;
-    let output = dir.join("out");
+    let output = dir.path().join("out");
     let (code, stdout, stderr) = run(
-        download(CHAPTER_URL, Some("123"), &output, &dir),
+        download(CHAPTER_URL, Some("123"), &output, dir.path()),
         progress_factory(&base),
     )
     .await;
@@ -530,7 +533,7 @@ async fn progress_notifications_go_to_stderr_while_json_stdout_has_one_object() 
 #[tokio::test]
 async fn an_unmatched_source_selector_is_a_usage_error() {
     let dir = test_dir("unknown-source");
-    seed_installed(&dir);
+    seed_installed(dir.path());
     let factory = respond::responding_factory(
         vec![(
             "source.list",
@@ -539,7 +542,12 @@ async fn an_unmatched_source_selector_is_a_usage_error() {
         None,
     );
     let (code, stdout, _) = run(
-        download(CHAPTER_URL, Some("missing"), &dir.join("out"), &dir),
+        download(
+            CHAPTER_URL,
+            Some("missing"),
+            &dir.path().join("out"),
+            dir.path(),
+        ),
         factory,
     )
     .await;
@@ -551,11 +559,11 @@ async fn an_unmatched_source_selector_is_a_usage_error() {
 #[tokio::test]
 async fn a_chapter_url_absent_from_the_series_is_a_general_error() {
     let dir = test_dir("unknown-chapter");
-    seed_installed(&dir);
+    seed_installed(dir.path());
     let (base, server) = image_server(routes(true)).await;
     let missing = "https://series.test/a/999";
     let (code, stdout, _) = run(
-        download(missing, Some("123"), &dir.join("out"), &dir),
+        download(missing, Some("123"), &dir.path().join("out"), dir.path()),
         bridge_factory(&base, true, false),
     )
     .await;
@@ -575,7 +583,7 @@ async fn a_chapter_url_absent_from_the_series_is_a_general_error() {
 #[tokio::test]
 async fn a_rejected_page_list_is_a_chapter_failure() {
     let dir = test_dir("bridge-rejected");
-    seed_installed(&dir);
+    seed_installed(dir.path());
     let sources: Value = serde_json::from_str(SOURCES).expect("source result");
     let factory = respond::responding_with(
         Arc::new(move |method, _message| match method {
@@ -591,7 +599,12 @@ async fn a_rejected_page_list_is_a_chapter_failure() {
     );
 
     let (code, stdout, _) = run(
-        download(CHAPTER_URL, Some("123"), &dir.join("out"), &dir),
+        download(
+            CHAPTER_URL,
+            Some("123"),
+            &dir.path().join("out"),
+            dir.path(),
+        ),
         factory,
     )
     .await;
@@ -603,11 +616,11 @@ async fn a_rejected_page_list_is_a_chapter_failure() {
 #[tokio::test]
 async fn a_non_default_padding_width_changes_the_archive_name() {
     let dir = test_dir("wide-padding");
-    seed_installed(&dir);
+    seed_installed(dir.path());
     let (base, server) = image_server(routes(true)).await;
-    let output = dir.join("out");
+    let output = dir.path().join("out");
     let (code, stdout, stderr) = run(
-        download_with_width(CHAPTER_URL, Some("123"), &output, &dir, 5),
+        download_with_width(CHAPTER_URL, Some("123"), &output, dir.path(), 5),
         bridge_factory(&base, true, false),
     )
     .await;
@@ -623,9 +636,15 @@ async fn a_non_default_padding_width_changes_the_archive_name() {
 #[tokio::test]
 async fn a_zero_padding_width_is_a_usage_error() {
     let dir = test_dir("zero-padding");
-    seed_installed(&dir);
+    seed_installed(dir.path());
     let (code, stdout, _) = run(
-        download_with_width(CHAPTER_URL, Some("123"), &dir.join("out"), &dir, 0),
+        download_with_width(
+            CHAPTER_URL,
+            Some("123"),
+            &dir.path().join("out"),
+            dir.path(),
+            0,
+        ),
         respond::responding_factory(vec![], None),
     )
     .await;
@@ -637,7 +656,7 @@ async fn a_zero_padding_width_is_a_usage_error() {
 #[tokio::test]
 async fn the_series_url_is_derived_from_the_chapter_url() {
     let dir = test_dir("derived-series-url");
-    seed_installed(&dir);
+    seed_installed(dir.path());
     let (base, server) = image_server(routes(true)).await;
     let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&seen);
@@ -665,7 +684,12 @@ async fn the_series_url_is_derived_from_the_chapter_url() {
     );
 
     let (code, stdout, stderr) = run(
-        download(CHAPTER_URL, Some("123"), &dir.join("out"), &dir),
+        download(
+            CHAPTER_URL,
+            Some("123"),
+            &dir.path().join("out"),
+            dir.path(),
+        ),
         factory,
     )
     .await;
@@ -681,11 +705,11 @@ async fn the_series_url_is_derived_from_the_chapter_url() {
 #[tokio::test]
 async fn a_failed_thumbnail_fetch_falls_back_to_the_first_chapter_page() {
     let dir = test_dir("unreachable-cover");
-    seed_installed(&dir);
+    seed_installed(dir.path());
     let (base, server) = image_server(routes(false)).await;
-    let output = dir.join("out");
+    let output = dir.path().join("out");
     let (code, stdout, stderr) = run(
-        download(CHAPTER_URL, Some("123"), &output, &dir),
+        download(CHAPTER_URL, Some("123"), &output, dir.path()),
         bridge_factory(&base, true, false),
     )
     .await;
@@ -700,7 +724,7 @@ async fn a_failed_thumbnail_fetch_falls_back_to_the_first_chapter_page() {
 #[tokio::test]
 async fn progress_reaches_stderr_while_image_fetch_is_still_blocked() {
     let dir = test_dir("live-progress");
-    seed_installed(&dir);
+    seed_installed(dir.path());
     let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
     let release = Arc::new(Notify::new());
     let (base, server) = image_server_with(
@@ -714,7 +738,12 @@ async fn progress_reaches_stderr_while_image_fetch_is_still_blocked() {
     .await;
     let stdout_bytes = Arc::new(Mutex::new(Vec::new()));
     let stderr_bytes = Arc::new(Mutex::new(Vec::new()));
-    let cli = download(CHAPTER_URL, Some("123"), &dir.join("out"), &dir);
+    let cli = download(
+        CHAPTER_URL,
+        Some("123"),
+        &dir.path().join("out"),
+        dir.path(),
+    );
     let mut stdout_stream = SharedStream(Arc::clone(&stdout_bytes));
     let mut stderr_stream = SharedStream(Arc::clone(&stderr_bytes));
     let download = run_with_streams(

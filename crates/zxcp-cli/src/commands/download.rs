@@ -185,6 +185,51 @@ fn choose_cover_fallback_headers(
     if pairs.is_empty() { fallback } else { pairs }
 }
 
+async fn select_cover_fallback(
+    client: &BridgeClient,
+    jar: &Path,
+    source_id: &str,
+    update: &SeriesUpdate,
+    chapter: &Chapter,
+    pages: &[Page],
+    headers: &[(String, String)],
+) -> Result<(Option<String>, Option<String>, Vec<(String, String)>), PrepFailure> {
+    let cover_url =
+        (!update.manga.thumbnail_url.trim().is_empty()).then(|| update.manga.thumbnail_url.clone());
+    let mut cover_fallback_headers = headers.to_vec();
+    let cover_fallback_url = if cover_url.is_some() {
+        if let Some(page) = pages.first() {
+            cover_fallback_headers = choose_cover_fallback_headers(page, headers.to_vec());
+        }
+        pages.first().map(|page| page_image_url(page).to_owned())
+    } else {
+        match update.chapters.first() {
+            Some(first) if first.url == chapter.url => {
+                if let Some(page) = pages.first() {
+                    cover_fallback_headers = choose_cover_fallback_headers(page, headers.to_vec());
+                }
+                pages.first().map(|page| page_image_url(page).to_owned())
+            }
+            Some(first) => {
+                let first_list = client
+                    .get_page_list_with_headers(jar, source_id, &first.url)
+                    .await
+                    .map_err(PrepFailure::Bridge)?;
+                cover_fallback_headers = first_list.pages.first().map_or_else(
+                    || first_list.header_pairs(),
+                    |page| choose_cover_fallback_headers(page, first_list.header_pairs()),
+                );
+                first_list
+                    .pages
+                    .first()
+                    .map(|page| page_image_url(page).to_owned())
+            }
+            None => None,
+        }
+    };
+    Ok((cover_url, cover_fallback_url, cover_fallback_headers))
+}
+
 fn series_url_candidate(chapter_url: &str) -> String {
     chapter_url
         .rsplit_once('/')
@@ -359,44 +404,9 @@ async fn resolve_chapter(
             "chapter has no pages: {chapter_url}"
         )));
     }
-    let cover_url =
-        (!update.manga.thumbnail_url.trim().is_empty()).then(|| update.manga.thumbnail_url.clone());
-    // The thumbnail is a series URL, so it gets the source headers. A fallback
-    // page image needs the headers of the chapter that supplied it.
+    let (cover_url, cover_fallback_url, cover_fallback_headers) =
+        select_cover_fallback(client, jar, source_id, &update, &chapter, &pages, &headers).await?;
     let cover_headers = headers.clone();
-    let mut cover_fallback_headers = headers.clone();
-    let cover_fallback_url = if cover_url.is_some() {
-        // Fallback comes from the current chapter's first page.
-        if let Some(page) = pages.first() {
-            cover_fallback_headers = choose_cover_fallback_headers(page, headers.clone());
-        }
-        pages.first().map(|page| page_image_url(page).to_owned())
-    } else {
-        match update.chapters.first() {
-            Some(first) if first.url == chapter.url => {
-                if let Some(page) = pages.first() {
-                    cover_fallback_headers = choose_cover_fallback_headers(page, headers.clone());
-                }
-                pages.first().map(|page| page_image_url(page).to_owned())
-            }
-            Some(first) => {
-                let first_list = client
-                    .get_page_list_with_headers(jar, source_id, &first.url)
-                    .await
-                    .map_err(PrepFailure::Bridge)?;
-                cover_fallback_headers = first_list
-                    .pages
-                    .first()
-                    .map(|page| choose_cover_fallback_headers(page, first_list.header_pairs()))
-                    .unwrap_or_else(|| first_list.header_pairs());
-                first_list
-                    .pages
-                    .first()
-                    .map(|page| page_image_url(page).to_owned())
-            }
-            None => None,
-        }
-    };
     if cover_url.is_none() && cover_fallback_url.is_none() {
         return Err(PrepFailure::Message(format!(
             "no cover is available for {chapter_url}"
@@ -440,6 +450,10 @@ fn is_fatal_bridge(error: &BridgeError) -> bool {
 async fn resume_directory(path: Option<&str>) -> Option<PathBuf> {
     let raw = path.filter(|value| !value.trim().is_empty())?;
     let candidate = PathBuf::from(raw);
+    let name = candidate.file_name()?.to_str()?;
+    if !name.starts_with(".staging") {
+        return None;
+    }
     let check = candidate.clone();
     match tokio::task::spawn_blocking(move || check.is_dir()).await {
         Ok(true) => Some(candidate),
@@ -937,6 +951,7 @@ pub(crate) async fn run_download(
         let _ = stderr.flush();
     }
 
+    let mut target_job_id: Option<i64> = None;
     if let Some(url) = url {
         let matches: Vec<_> = catalog
             .iter()
@@ -988,7 +1003,9 @@ pub(crate) async fn run_download(
         })
         .await;
         match enqueued {
-            Ok(Ok(_)) => {}
+            Ok(Ok(id)) => {
+                target_job_id = Some(id);
+            }
             Ok(Err(message)) => {
                 drain_notifications(&mut receiver, stderr, no_progress);
                 return report_to(stdout, stderr, &message, json, 1, "error");
@@ -1015,6 +1032,11 @@ pub(crate) async fn run_download(
         Ok(Err(message)) => return report_to(stdout, stderr, &message, json, 1, "error"),
         Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
     };
+    let jobs = if let Some(id) = target_job_id {
+        jobs.into_iter().filter(|job| job.id == id).collect()
+    } else {
+        jobs
+    };
     let mut groups: HashMap<(String, String), (SourceCandidate, Vec<DownloadJob>)> = HashMap::new();
     let mut outcomes = Vec::new();
     for job in jobs {
@@ -1027,7 +1049,11 @@ pub(crate) async fn run_download(
                 .iter()
                 .filter(|candidate| candidate.source.name == job.source)
                 .collect();
-            (matches.len() == 1).then_some(matches[0])
+            if matches.len() == 1 {
+                Some(matches[0])
+            } else {
+                None
+            }
         };
         if let Some(candidate) = candidate {
             let key = (

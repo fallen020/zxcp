@@ -98,7 +98,14 @@ mod tests {
         let mut archive = ZipArchive::new(file).expect("read CBZ");
         assert_eq!(archive.len(), 3);
         let names: Vec<_> = (0..archive.len())
-            .map(|index| archive.by_index(index).expect("entry").name().to_owned())
+            .map(|index| {
+                archive
+                    .by_index(index)
+                    .expect("entry")
+                    .name()
+                    .expect("entry name")
+                    .into_owned()
+            })
             .collect();
         assert_eq!(names, ["001.png", "002.jpg", "ComicInfo.xml"]);
         let mut info = archive.by_name("ComicInfo.xml").expect("ComicInfo entry");

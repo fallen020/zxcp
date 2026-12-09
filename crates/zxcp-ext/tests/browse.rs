@@ -2,12 +2,9 @@
 
 //! Browsing stored index extensions through the public store, with no network access.
 
-use std::{
-    fs,
-    io::Write,
-    path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+mod common;
+
+use std::{io::Write, path::PathBuf};
 
 use flate2::{Compression, write::GzEncoder};
 use prost::Message;
@@ -19,12 +16,10 @@ use zxcp_ext::{
 const FINGERPRINT: &str = "9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d671a5a75d4da2";
 const INDEX_URL: &str = "http://127.0.0.1:8080/repo/index.pb";
 
-fn temp_db(name: &str) -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("zxcp-browse-{}-{id}-{name}", std::process::id()));
-    fs::create_dir_all(&dir).expect("create test directory");
-    dir.join("state.sqlite3")
+fn temp_db(name: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = common::test_dir(&format!("browse-{name}"));
+    let db = dir.path().join("state.sqlite3");
+    (dir, db)
 }
 
 fn repository() -> Repository {
@@ -121,7 +116,7 @@ fn stored_browse(name: &str, extension: Extension) -> zxcp_ext::BrowseExtension 
         .iter()
         .map(ExtensionRecord::from)
         .collect();
-    let path = temp_db(name);
+    let (_temp_dir, path) = temp_db(name);
     let mut store = Store::open(&path).expect("open database");
     store
         .add_repository_with_extensions(&repository(), &[], &records)
@@ -180,7 +175,7 @@ fn an_extension_from_a_gzip_index_fixture_is_supported() {
 
 #[test]
 fn list_returns_every_stored_extension_with_its_index_fields() {
-    let path = temp_db("list-fields");
+    let (_temp_dir, path) = temp_db("list-fields");
     let mut store = Store::open(&path).expect("open database");
     store
         .add_repository_with_extensions(&repository(), &sources(), &extensions())
@@ -209,7 +204,7 @@ fn list_returns_every_stored_extension_with_its_index_fields() {
 
 #[test]
 fn search_matches_extension_names_ignoring_case() {
-    let path = temp_db("search-name");
+    let (_temp_dir, path) = temp_db("search-name");
     let mut store = Store::open(&path).expect("open database");
     store
         .add_repository_with_extensions(&repository(), &sources(), &extensions())
@@ -229,7 +224,7 @@ fn search_matches_extension_names_ignoring_case() {
 
 #[test]
 fn search_matches_source_names_ignoring_case() {
-    let path = temp_db("search-source");
+    let (_temp_dir, path) = temp_db("search-source");
     let mut store = Store::open(&path).expect("open database");
     store
         .add_repository_with_extensions(&repository(), &sources(), &extensions())
@@ -248,7 +243,7 @@ fn search_matches_source_names_ignoring_case() {
 }
 
 fn accented_store() -> Store {
-    let path = temp_db("accented");
+    let (_temp_dir, path) = temp_db("accented");
     let mut store = Store::open(&path).expect("open database");
     let records = vec![ExtensionRecord {
         package: "dev.example.eclair".to_owned(),
@@ -303,7 +298,7 @@ fn search_folds_non_ascii_source_names_in_both_directions() {
 
 #[test]
 fn re_adding_a_repository_without_extensions_keeps_the_browse_rows() {
-    let path = temp_db("shim-keeps-rows");
+    let (_temp_dir, path) = temp_db("shim-keeps-rows");
     let mut store = Store::open(&path).expect("open database");
     store
         .add_repository_with_extensions(&repository(), &sources(), &extensions())
@@ -321,7 +316,7 @@ fn re_adding_a_repository_without_extensions_keeps_the_browse_rows() {
 
 #[test]
 fn re_adding_with_an_explicit_empty_list_replaces_the_browse_rows() {
-    let path = temp_db("explicit-empty");
+    let (_temp_dir, path) = temp_db("explicit-empty");
     let mut store = Store::open(&path).expect("open database");
     store
         .add_repository_with_extensions(&repository(), &sources(), &extensions())
@@ -339,7 +334,7 @@ fn re_adding_with_an_explicit_empty_list_replaces_the_browse_rows() {
 
 #[test]
 fn an_unmatched_query_returns_an_empty_list() {
-    let path = temp_db("search-empty");
+    let (_temp_dir, path) = temp_db("search-empty");
     let mut store = Store::open(&path).expect("open database");
     store
         .add_repository_with_extensions(&repository(), &sources(), &extensions())
@@ -354,7 +349,7 @@ fn an_unmatched_query_returns_an_empty_list() {
 
 #[test]
 fn list_includes_extensions_from_every_stored_repository() {
-    let path = temp_db("two-repos");
+    let (_temp_dir, path) = temp_db("two-repos");
     let mut store = Store::open(&path).expect("open database");
     store
         .add_repository_with_extensions(&repository(), &sources(), &extensions())
@@ -394,7 +389,7 @@ fn list_includes_extensions_from_every_stored_repository() {
 
 #[test]
 fn a_stored_packages_install_state_is_reported_in_results() {
-    let path = temp_db("installed");
+    let (_temp_dir, path) = temp_db("installed");
     let mut store = Store::open(&path).expect("open database");
     store
         .add_repository_with_extensions(&repository(), &sources(), &extensions())

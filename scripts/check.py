@@ -161,7 +161,8 @@ def workflow_files(root: Path) -> list[str]:
         Repository-relative paths to workflow YAML files.
     """
     workflows = root / ".github" / "workflows"
-    return sorted(str(path.relative_to(root)) for path in workflows.glob("*.yml"))
+    files = [*workflows.glob("*.yml"), *workflows.glob("*.yaml")]
+    return sorted(str(path.relative_to(root)) for path in files)
 
 
 def _actionlint_archive_name() -> str:

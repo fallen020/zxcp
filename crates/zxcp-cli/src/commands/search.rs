@@ -103,13 +103,7 @@ pub(crate) async fn run_search(
         let installed = store.list_installed()?;
         let declared: Vec<String> = installed
             .iter()
-            .filter_map(|row| {
-                store
-                    .find_extension(&row.package)
-                    .ok()
-                    .flatten()
-                    .map(|indexed| indexed.extension.extension_lib)
-            })
+            .map(|row| row.extension_lib.clone())
             .collect();
         Ok::<_, zxcp_ext::Error>((installed, declared))
     })

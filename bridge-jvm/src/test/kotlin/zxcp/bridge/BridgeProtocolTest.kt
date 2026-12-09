@@ -11,7 +11,6 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
-import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -36,13 +35,18 @@ class BridgeProtocolTest {
 
     @Test
     fun `initialize rejects an unsupported extension library version`() {
-        val jar = manifestJar("2.0")
-        val params = """{"protocolVersion":1,"extensionJar":"$jar"}"""
-        val response = exchange(request(1, "initialize", params)).single()
+        val directory = tempDir("manifest")
+        try {
+            val jar = manifestJar(directory, "2.0")
+            val params = """{"protocolVersion":1,"extensionJar":"$jar"}"""
+            val response = exchange(request(1, "initialize", params)).single()
 
-        assertTrue(
-            text(response, "error", "message").contains("unsupported extension library version"),
-        )
+            assertTrue(
+                text(response, "error", "message").contains("unsupported extension library version"),
+            )
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
     }
 
     @Test
@@ -84,8 +88,11 @@ class BridgeProtocolTest {
         }
     }
 
-    private fun manifestJar(version: String): Path {
-        val path = createTempDirectory("zxcp-manifest-").resolve("extension.jar")
+    private fun manifestJar(
+        directory: Path,
+        version: String,
+    ): Path {
+        val path = directory.resolve("extension.jar")
         val manifest = """<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="test.extension">
     <application>
@@ -99,6 +106,12 @@ class BridgeProtocolTest {
             archive.closeEntry()
         }
         return path
+    }
+
+    private fun tempDir(prefix: String): Path {
+        val root = Path.of(System.getProperty("java.io.tmpdir"), "zxcp")
+        Files.createDirectories(root)
+        return Files.createTempDirectory(root, "$prefix-")
     }
 
     private fun number(

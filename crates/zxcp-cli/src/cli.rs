@@ -422,7 +422,6 @@ pub(crate) async fn run_with_streams_impl(
     };
     let confirmation = Arc::new(confirmation);
     match cli.command {
-        // Completions returned above, before any data directory work.
         Command::Completions { .. } => 0,
         Command::Handshake => run_handshake_with(factory, json, stdout, stderr).await,
         Command::Repo { action } => match action {

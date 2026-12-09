@@ -189,7 +189,10 @@ class RunReleaseE2ETests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             root = make_root(directory)
-            with mock.patch.object(release_e2e.subprocess, "run", side_effect=fake_run):
+            with (
+                mock.patch.object(release_e2e, "supported_live_platform", return_value=True),
+                mock.patch.object(release_e2e.subprocess, "run", side_effect=fake_run),
+            ):
                 result = release_e2e.run_release_e2e(root, live=True)
 
         self.assertEqual(result, 0)

@@ -2,16 +2,14 @@
 
 //! Extension source listing and series details observed through CLI dispatch.
 
+mod common;
 #[path = "../../zxcp-bridge/tests/common/respond.rs"]
 mod respond;
 
 use std::{
     fs,
-    path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    path::Path,
+    sync::{Arc, Mutex},
 };
 
 use respond::{Reply, responding_factory, responding_with};
@@ -43,18 +41,14 @@ const DETAILS: &str = r#"{
     }]
 }"#;
 
-fn test_dir(name: &str) -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("zxcp-manga-{}-{id}-{name}", std::process::id()));
-    fs::create_dir_all(&dir).expect("create test directory");
-    dir
+fn test_dir(name: &str) -> tempfile::TempDir {
+    common::test_dir(&format!("manga-{name}"))
 }
 
-fn seed_installed(dir: &Path, package: &str, jar: &str) -> String {
-    let path = dir.join(jar).to_string_lossy().into_owned();
+fn seed_installed(data_dir: &Path, package: &str, jar: &str) -> String {
+    let path = data_dir.join(jar).to_string_lossy().into_owned();
     fs::write(&path, b"signed fixture bytes").expect("write extension artifact");
-    let database = dir.join("zxcp.sqlite3");
+    let database = data_dir.join("zxcp.sqlite3");
     let store = Store::open(&database).expect("open database");
     store
         .insert_installed(&InstalledExtension {
@@ -78,8 +72,8 @@ fn seed_installed(dir: &Path, package: &str, jar: &str) -> String {
     path
 }
 
-fn seed_index(dir: &Path, package: &str, library: &str) {
-    let mut store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+fn seed_index(data_dir: &Path, package: &str, library: &str) {
+    let mut store = Store::open(data_dir.join("zxcp.sqlite3")).expect("open database");
     let repository = Repository {
         name: "Comic Repository".to_owned(),
         index_url: "https://repo.test/index.pb".to_owned(),
@@ -169,8 +163,8 @@ fn parse(stdout: &str) -> Value {
 #[tokio::test]
 async fn ext_info_lists_source_ids_names_and_languages() {
     let dir = test_dir("info");
-    seed_installed(&dir, PACKAGE, "extension.jar");
-    let (code, stdout, stderr) = run(info(PACKAGE, &dir), standard_factory()).await;
+    seed_installed(dir.path(), PACKAGE, "extension.jar");
+    let (code, stdout, stderr) = run(info(PACKAGE, dir.path()), standard_factory()).await;
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
     let data = parse(&stdout);
@@ -185,8 +179,8 @@ async fn ext_info_lists_source_ids_names_and_languages() {
 #[tokio::test]
 async fn ext_info_passes_the_declared_library_version_to_the_handshake() {
     let dir = test_dir("declared-library");
-    seed_installed(&dir, PACKAGE, "extension.jar");
-    seed_index(&dir, PACKAGE, "1.6");
+    seed_installed(dir.path(), PACKAGE, "extension.jar");
+    seed_index(dir.path(), PACKAGE, "1.6");
     let seen = Arc::new(Mutex::new(String::new()));
     let recorded = Arc::clone(&seen);
     let factory = responding_with(
@@ -207,7 +201,7 @@ async fn ext_info_passes_the_declared_library_version_to_the_handshake() {
         None,
     );
 
-    let (code, stdout, stderr) = run(info(PACKAGE, &dir), factory).await;
+    let (code, stdout, stderr) = run(info(PACKAGE, dir.path()), factory).await;
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
     assert_eq!(seen.lock().expect("capture is usable").as_str(), "1.6");
@@ -216,7 +210,7 @@ async fn ext_info_passes_the_declared_library_version_to_the_handshake() {
 #[tokio::test]
 async fn ext_info_reports_a_package_that_is_not_installed() {
     let dir = test_dir("missing-info");
-    let (code, stdout, _) = run(info("dev.example.missing", &dir), standard_factory()).await;
+    let (code, stdout, _) = run(info("dev.example.missing", dir.path()), standard_factory()).await;
 
     assert_eq!(code, 1);
     let error = parse(&stdout);
@@ -231,9 +225,9 @@ async fn ext_info_reports_a_package_that_is_not_installed() {
 #[tokio::test]
 async fn manga_returns_series_fields_and_chapters() {
     let dir = test_dir("details");
-    seed_installed(&dir, PACKAGE, "extension.jar");
+    seed_installed(dir.path(), PACKAGE, "extension.jar");
     let (code, stdout, stderr) = run(
-        manga("https://series.test/a", Some("123"), &dir),
+        manga("https://series.test/a", Some("123"), dir.path()),
         standard_factory(),
     )
     .await;
@@ -256,9 +250,9 @@ async fn manga_returns_series_fields_and_chapters() {
 #[tokio::test]
 async fn an_unmatched_source_selector_is_an_error() {
     let dir = test_dir("no-source");
-    seed_installed(&dir, PACKAGE, "extension.jar");
+    seed_installed(dir.path(), PACKAGE, "extension.jar");
     let (code, stdout, _) = run(
-        manga("https://series.test/a", Some("missing"), &dir),
+        manga("https://series.test/a", Some("missing"), dir.path()),
         standard_factory(),
     )
     .await;
@@ -275,10 +269,10 @@ async fn an_unmatched_source_selector_is_an_error() {
 #[tokio::test]
 async fn an_ambiguous_source_requires_a_selector_and_lists_candidates() {
     let dir = test_dir("ambiguous");
-    seed_installed(&dir, PACKAGE, "alpha.jar");
-    seed_installed(&dir, "dev.example.beta", "beta.jar");
+    seed_installed(dir.path(), PACKAGE, "alpha.jar");
+    seed_installed(dir.path(), "dev.example.beta", "beta.jar");
     let (code, stdout, _) = run(
-        manga("https://series.test/a", None, &dir),
+        manga("https://series.test/a", None, dir.path()),
         standard_factory(),
     )
     .await;
@@ -294,8 +288,8 @@ async fn an_ambiguous_source_requires_a_selector_and_lists_candidates() {
 #[tokio::test]
 async fn a_failing_source_list_warns_and_continues() {
     let dir = test_dir("partial-sources");
-    seed_installed(&dir, PACKAGE, "bad.jar");
-    seed_installed(&dir, "dev.example.beta", "good.jar");
+    seed_installed(dir.path(), PACKAGE, "bad.jar");
+    seed_installed(dir.path(), "dev.example.beta", "good.jar");
     let factory = responding_with(
         Arc::new(|method, message| {
             if method == "getMangaUpdate" {
@@ -320,8 +314,11 @@ async fn a_failing_source_list_warns_and_continues() {
         None,
     );
 
-    let (code, stdout, stderr) =
-        run(manga("https://series.test/a", Some("123"), &dir), factory).await;
+    let (code, stdout, stderr) = run(
+        manga("https://series.test/a", Some("123"), dir.path()),
+        factory,
+    )
+    .await;
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
     assert_eq!(parse(&stdout)["title"], "Alpha Series");
@@ -335,7 +332,7 @@ async fn a_failing_source_list_warns_and_continues() {
 async fn an_empty_store_reports_that_no_source_is_available() {
     let dir = test_dir("empty-store");
     let (code, stdout, _) = run(
-        manga("https://series.test/a", None, &dir),
+        manga("https://series.test/a", None, dir.path()),
         standard_factory(),
     )
     .await;

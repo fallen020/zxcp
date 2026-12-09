@@ -78,6 +78,10 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// affect results. A test can set them explicitly through `envs`. `HOME`
 /// points at the working directory, so a test that forgets an explicit data
 /// directory still stays inside its temporary tree.
+#[expect(
+    clippy::too_many_lines,
+    reason = "e2e runner keeps child spawn, waiter and pipe draining in one timeout sequence"
+)]
 fn run_env(args: &[&str], cwd: &Path, envs: &[(&str, &str)]) -> Outcome {
     let mut command = Command::new(executable());
     command
@@ -111,8 +115,6 @@ fn run_env(args: &[&str], cwd: &Path, envs: &[(&str, &str)]) -> Outcome {
         let _ = stderr_pipe.read_to_end(&mut buffer);
         let _ = stderr_tx.send(buffer);
     });
-    // The waiter owns the child so it can poll for exit without blocking the
-    // main thread forever when pipes close before the process does.
     let (kill_tx, kill_rx) = mpsc::channel::<()>();
     let (status_tx, status_rx) = mpsc::channel::<Result<Option<i32>, String>>();
     let waiter = std::thread::spawn(move || {
@@ -468,7 +470,6 @@ fn missing_and_malformed_config_files_are_usage_errors() {
 #[test]
 fn empty_state_commands_report_empty_results_and_repeat_cleanly() {
     let dir = TempDir::new().expect("working directory");
-    // A spaced, non-ASCII directory exercises path handling without a shell.
     let data_dir = dir.path().join("data dir ünïcode");
 
     for attempt in 0..2 {
@@ -630,8 +631,6 @@ fn live_index_extension_search_and_chapter_download() {
         "live test requested on this platform; it runs on Linux x64 only"
     );
 
-    // An empty PATH plus removed Java variables leave the managed runtime
-    // installed below as the only Java candidate.
     let managed_only = [("PATH", "")];
 
     let dir = TempDir::new().expect("working directory");
@@ -741,9 +740,6 @@ fn live_index_extension_search_and_chapter_download() {
         });
     assert_eq!(listed["supported"], true, "extension row: {listed}");
 
-    // The installer runs without a confirmation flag. It accepts the JAR
-    // signer because the signer matches the fingerprint pinned by `repo add`
-    // above. A mismatch fails with exit code 4 and installs nothing.
     let installed_ext = run_env(
         &json_data_args(&data_dir, &["ext", "install", LIVE_PACKAGE]),
         dir.path(),
@@ -917,8 +913,6 @@ fn live_index_extension_search_and_chapter_download() {
         "cover and CBZ should sit in the same series directory"
     );
 
-    // A fresh bridge session reads the chapter page list from the source.
-    // The archive and the download result must both match that count.
     let source_pages = source_page_count(&data_dir, &jar_path, &source_id, &chapter_url);
     assert!(source_pages > 0, "source page list is empty");
     assert_eq!(
@@ -934,7 +928,8 @@ fn live_index_extension_search_and_chapter_download() {
                 .by_index(index)
                 .expect("CBZ entry")
                 .name()
-                .to_owned()
+                .expect("CBZ entry name")
+                .into_owned()
         })
         .collect();
     assert_eq!(

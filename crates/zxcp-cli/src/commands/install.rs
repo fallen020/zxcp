@@ -313,17 +313,29 @@ pub(crate) async fn run_ext_remove(
     let requested = package.to_owned();
     let removed = tokio::task::spawn_blocking(move || {
         let store = Store::open(&remove_database)?;
+        let current = store.find_installed(&requested)?;
+        let Some(current) = current else {
+            return Err(zxcp_ext::Error::NotFound {
+                package: requested.clone(),
+            });
+        };
+        if current.version_code != installed.version_code || current.jar_path != installed.jar_path
+        {
+            return Err(zxcp_ext::Error::InstallIo {
+                detail: "installed extension changed during confirmation".to_owned(),
+            });
+        }
         let jar = jar_under_data_dir(&remove_dir, &installed.jar_path).ok_or_else(|| {
             zxcp_ext::Error::InstallIo {
                 detail: "JAR path is outside the data directory".to_owned(),
             }
         })?;
+        store.remove_installed(&requested)?;
         if jar.exists() {
             fs::remove_file(&jar).map_err(|error| zxcp_ext::Error::InstallIo {
                 detail: error.to_string(),
             })?;
         }
-        store.remove_installed(&requested)?;
         Ok::<_, zxcp_ext::Error>(installed)
     })
     .await;

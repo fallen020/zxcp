@@ -86,6 +86,11 @@ fn update_targets(
     package: Option<&str>,
     all: bool,
 ) -> Result<Vec<UpdateTarget>, zxcp_ext::Error> {
+    if all && package.is_some() {
+        return Err(zxcp_ext::Error::InstallIo {
+            detail: "choose either a package or --all, not both".to_owned(),
+        });
+    }
     let store = Store::open(database)?;
     let installed = if all {
         store.list_installed()?
@@ -100,18 +105,17 @@ fn update_targets(
             }
         }
     };
-    installed
-        .into_iter()
-        .map(|row| {
-            let indexed = store
-                .find_extension(&row.package)?
-                .map(|entry| entry.extension);
-            Ok(UpdateTarget {
-                installed: row,
-                indexed,
-            })
-        })
-        .collect()
+    let mut targets = Vec::new();
+    for row in installed {
+        let indexed = store
+            .find_extension(&row.package)?
+            .map(|entry| entry.extension);
+        targets.push(UpdateTarget {
+            installed: row,
+            indexed,
+        });
+    }
+    Ok(targets)
 }
 
 struct PreparedUpdate {

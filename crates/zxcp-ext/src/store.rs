@@ -699,6 +699,51 @@ impl Store {
         Ok(())
     }
 
+    /// Confirms a signer fingerprint only when the repository still has the expected pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TrustConfirmationRequired`] or [`Error::InvalidIndex`] for an unusable
+    /// fingerprint, [`Error::FingerprintChanged`] when the pin changed since it was read,
+    /// [`Error::RepositoryNotFound`] for an unknown repository, or [`Error::Database`] on a
+    /// failed statement.
+    pub fn confirm_signing_key_if_expected(
+        &self,
+        index_url: &str,
+        expected: &str,
+        fingerprint: &str,
+    ) -> Result<()> {
+        validate_signing_key(fingerprint)?;
+        let updated = self.connection.execute(
+            "UPDATE repos SET signing_key = ?3 WHERE index_url = ?1 AND signing_key = ?2",
+            params![index_url, expected, fingerprint],
+        )?;
+        if updated == 0 {
+            let current = self
+                .connection
+                .query_row(
+                    "SELECT signing_key FROM repos WHERE index_url = ?1",
+                    params![index_url],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            match current {
+                Some(current) => {
+                    return Err(Error::FingerprintChanged {
+                        pinned: expected.to_owned(),
+                        actual: current,
+                    });
+                }
+                None => {
+                    return Err(Error::RepositoryNotFound {
+                        url: index_url.to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Lists every installed row, including rows written by older versions.
     ///
     /// # Errors

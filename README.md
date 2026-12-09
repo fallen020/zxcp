@@ -2,7 +2,7 @@
   <img src="assets/logo/zxcp.svg" alt="ZXCP logo" width="180">
 
   <p>
-    <a href="#install-from-a-release-archive">Install</a> ·
+    <a href="#build-from-source">Build from source</a> ·
     <a href="#usage">Usage</a> ·
     <a href="#shell-completion">Shell completion</a> ·
     <a href="CONTRIBUTING.md">Contributing</a> ·
@@ -22,34 +22,11 @@ Linux, macOS, and Windows.
 ## Requirements
 
 - **Java 21** is needed for commands that use the source runtime, including `zxcp handshake`, `zxcp search`, `zxcp manga`, and `zxcp download`. You can install a managed runtime with `zxcp jre install`. Java resolution order is `ZXCP_JAVA`, then `JAVA_HOME`, then a managed runtime, then `PATH`.
-- **Building from source** needs [Rust](https://www.rust-lang.org/tools/install) 1.85 or newer, a [Java 21 JDK](https://adoptium.net/), and [Python](https://www.python.org/downloads/) 3.11 or newer.
-
-## Install from a release archive
-
-1. Download the release archive for your platform and its matching SHA-256 checksum file from the project's Releases page.
-2. Verify the archive before extracting it.
-
-Linux or macOS:
-
-```sh
-sha256sum -c <checksum-file>
-```
-
-Windows (PowerShell):
-
-```powershell
-(Get-FileHash .\<archive-file> -Algorithm SHA256).Hash
-```
-
-Compare the printed hash with the published checksum, then extract the archive.
-
-On Linux or macOS, make the binary executable before placing it on your `PATH`:
-
-```sh
-chmod +x zxcp
-```
+- **Building from source** needs [Rust](https://www.rust-lang.org/tools/install) 1.89 or newer, a [Java 21 JDK](https://adoptium.net/), and [Python](https://www.python.org/downloads/) 3.11 or newer.
 
 ## Build from source
+
+ZXCP is still in development. Building from source is the current path for developers who want to run it.
 
 Build the bridge JAR, then build the CLI:
 

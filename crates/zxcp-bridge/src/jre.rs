@@ -513,7 +513,10 @@ fn extract_archive(kind: ArchiveKind, bytes: &[u8], stage: &Path) -> Result<(), 
                 let mut entry = archive
                     .by_index(index)
                     .map_err(|error| JreError::Archive(error.to_string()))?;
-                let name = entry.name().to_owned();
+                let name = entry
+                    .name()
+                    .map_err(|error| JreError::Archive(error.to_string()))?
+                    .into_owned();
                 let path = Path::new(&name);
                 guard_path(path)?;
                 if entry.enclosed_name().is_none() {
@@ -803,7 +806,6 @@ mod tests {
     use super::*;
 
     const TEST_JRE_ROOT: &str = "jdk-21-jre";
-    const TEST_JAVA_PATH: &str = "jdk-21-jre/bin/java";
     const TEST_LICENSE_PATH: &str = "jdk-21-jre/legal/java.base/LICENSE";
     const TEST_MODULE_LICENSE_PATH: &str = "jdk-21-jre/legal/module/LICENSE";
     const TEST_CHAIN_LINK_PATH: &str = "jdk-21-jre/a/b/c";
@@ -812,6 +814,10 @@ mod tests {
     const TEST_LICENSE_BYTES: &[u8] = b"license text";
     const TEST_LICENSE_TARGET: &str = "../java.base/LICENSE";
     const TEST_CHAIN_TARGET: &str = "a/b/c/../../../outside";
+
+    fn test_java_path() -> String {
+        format!("{TEST_JRE_ROOT}/bin/{}", java_executable_name())
+    }
 
     struct StubFetcher {
         link: String,
@@ -829,35 +835,33 @@ mod tests {
         }
     }
 
+    fn stub_response(link: &str, archive: &[u8]) -> Vec<u8> {
+        let query = host_asset_query().expect("host query");
+        serde_json::to_vec(&serde_json::json!([{
+            "release_name": "jdk-21.0.13+11",
+            "binary": {
+                "os": query.os,
+                "architecture": query.arch,
+                "image_type": "jre",
+                "package": {
+                    "link": link,
+                    "checksum": hex_digest(&Sha256::digest(archive)),
+                },
+            },
+        }]))
+        .expect("serialize response")
+    }
+
     fn stub_fetcher() -> StubFetcher {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         {
             let mut builder = tar::Builder::new(&mut encoder);
-            let bytes = TEST_JAVA_BYTES;
-            let name = TEST_JAVA_PATH.as_bytes();
-            let mut header = tar::Header::new_gnu();
-            header.set_size(bytes.len() as u64);
-            header.set_mode(0o755);
-            header.as_mut_bytes()[..name.len()].copy_from_slice(name);
-            header.set_cksum();
-            builder.append(&header, bytes).expect("append entry");
+            append_file(&mut builder, &test_java_path(), TEST_JAVA_BYTES);
             builder.finish().expect("finish archive");
         }
         let archive = encoder.finish().expect("finish gzip");
         let link = "https://assets.example/runtime.tar.gz".to_owned();
-        let response = serde_json::to_vec(&serde_json::json!([{
-            "release_name": "jdk-21.0.13+11",
-            "binary": {
-                "os": "linux",
-                "architecture": "x64",
-                "image_type": "jre",
-                "package": {
-                    "link": link,
-                    "checksum": hex_digest(&Sha256::digest(&archive)),
-                },
-            },
-        }]))
-        .expect("serialize response");
+        let response = stub_response(&link, &archive);
         StubFetcher {
             link,
             response,
@@ -878,7 +882,7 @@ mod tests {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         {
             let mut builder = tar::Builder::new(&mut encoder);
-            append_file(&mut builder, TEST_JAVA_PATH, TEST_JAVA_BYTES);
+            append_file(&mut builder, &test_java_path(), TEST_JAVA_BYTES);
             append_file(&mut builder, TEST_LICENSE_PATH, TEST_LICENSE_BYTES);
             let mut header = tar::Header::new_gnu();
             header.set_entry_type(tar::EntryType::Symlink);
@@ -891,19 +895,7 @@ mod tests {
         }
         let archive = encoder.finish().expect("finish gzip");
         let link = "https://assets.example/runtime.tar.gz".to_owned();
-        let response = serde_json::to_vec(&serde_json::json!([{
-            "release_name": "jdk-21.0.13+11",
-            "binary": {
-                "os": "linux",
-                "architecture": "x64",
-                "image_type": "jre",
-                "package": {
-                    "link": link,
-                    "checksum": hex_digest(&Sha256::digest(&archive)),
-                },
-            },
-        }]))
-        .expect("serialize response");
+        let response = stub_response(&link, &archive);
         StubFetcher {
             link,
             response,
@@ -949,26 +941,14 @@ mod tests {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         {
             let mut builder = tar::Builder::new(&mut encoder);
-            append_file(&mut builder, TEST_JAVA_PATH, TEST_JAVA_BYTES);
+            append_file(&mut builder, &test_java_path(), TEST_JAVA_BYTES);
             append_symlink(&mut builder, TEST_CHAIN_LINK_PATH, "..");
             append_symlink(&mut builder, TEST_EVIL_LINK_PATH, TEST_CHAIN_TARGET);
             builder.finish().expect("finish archive");
         }
         let archive = encoder.finish().expect("finish gzip");
         let link = "https://assets.example/runtime.tar.gz".to_owned();
-        let response = serde_json::to_vec(&serde_json::json!([{
-            "release_name": "jdk-21.0.13+11",
-            "binary": {
-                "os": "linux",
-                "architecture": "x64",
-                "image_type": "jre",
-                "package": {
-                    "link": link,
-                    "checksum": hex_digest(&Sha256::digest(&archive)),
-                },
-            },
-        }]))
-        .expect("serialize response");
+        let response = stub_response(&link, &archive);
         StubFetcher {
             link,
             response,
@@ -1058,7 +1038,7 @@ mod tests {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         {
             let mut builder = tar::Builder::new(&mut encoder);
-            append_file(&mut builder, TEST_JAVA_PATH, TEST_JAVA_BYTES);
+            append_file(&mut builder, &test_java_path(), TEST_JAVA_BYTES);
             let mut header = tar::Header::new_gnu();
             header.set_entry_type(tar::EntryType::Link);
             header.set_size(0);
@@ -1070,19 +1050,7 @@ mod tests {
         }
         let archive = encoder.finish().expect("finish gzip");
         let link = "https://assets.example/runtime.tar.gz".to_owned();
-        let response = serde_json::to_vec(&serde_json::json!([{
-            "release_name": "jdk-21.0.13+11",
-            "binary": {
-                "os": "linux",
-                "architecture": "x64",
-                "image_type": "jre",
-                "package": {
-                    "link": link,
-                    "checksum": hex_digest(&Sha256::digest(&archive)),
-                },
-            },
-        }]))
-        .expect("serialize response");
+        let response = stub_response(&link, &archive);
         StubFetcher {
             link,
             response,

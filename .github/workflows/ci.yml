@@ -5,7 +5,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 on:
@@ -75,8 +75,7 @@ jobs:
             jvm_paths="(all areas; base unavailable)"$'\n'
             ci_paths="(all areas; base unavailable)"$'\n'
           else
-            files="$(git diff --name-only --no-renames "$base" HEAD)"
-            while IFS= read -r file; do
+            while IFS= read -r -d '' file; do
               case "$file" in
                 crates/*|tests/*|.cargo/*|build.rs|Cargo.toml|Cargo.lock|rust-toolchain|rust-toolchain.toml|rustfmt.toml|clippy.toml|deny.toml) rust=true; rust_paths="${rust_paths}${file}"$'\n' ;;
                 scripts/release-e2e.py) python=true; rust=true; python_paths="${python_paths}${file}"$'\n'; rust_paths="${rust_paths}${file}"$'\n' ;;
@@ -87,7 +86,7 @@ jobs:
                 uv.lock|requirements*.txt|.python-version) python=true; python_paths="${python_paths}${file}"$'\n' ;;
                 .github/*|dist-workspace.toml) ci=true; ci_paths="${ci_paths}${file}"$'\n' ;;
               esac
-            done <<< "$files"
+            done < <(git diff --name-only -z --no-renames "$base" HEAD)
           fi
           bridge_required=false
           if [ "$rust" = true ] || [ "$jvm" = true ] || [ "$ci" = true ]; then
@@ -156,6 +155,7 @@ jobs:
           spaced="$RUNNER_TEMP/zxcp spaced checkout"
           mkdir -p "$spaced"
           cp -R . "$spaced/"
+          rm -f "$spaced/bridge-jvm/build/libs/bridge.jar"
           cd "$spaced"
           python scripts/build-bridge.py
           test -f bridge-jvm/build/libs/bridge.jar

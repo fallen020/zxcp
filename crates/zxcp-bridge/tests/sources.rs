@@ -132,6 +132,41 @@ async fn unsupported_latest_updates_are_reported_as_an_error() {
 }
 
 #[tokio::test]
+async fn get_popular_manga_returns_the_first_page() {
+    let (client, mut received) = client_for(vec![(
+        "getPopularManga",
+        Reply::Result(json!({
+            "mangas": [{
+                "url": "https://fixture.test/series",
+                "title": "Fixture Series",
+                "thumbnailUrl": "https://fixture.test/cover.jpg",
+                "artist": "Artist",
+                "author": "Author",
+                "status": 1,
+                "description": "A popular series.",
+                "genre": "Action",
+            }],
+            "hasNextPage": true,
+        })),
+    )])
+    .await;
+
+    let page = client
+        .get_popular_manga(Path::new("/tmp/extension.jar"), "456", 2)
+        .await
+        .expect("popular manga are returned");
+
+    assert_eq!(page.mangas[0].title, "Fixture Series");
+    assert!(page.has_next_page);
+    let _initialize = received.recv().await.expect("initialize was sent");
+    let request = received.recv().await.expect("getPopularManga was sent");
+    assert_eq!(request["method"], "getPopularManga");
+    assert_eq!(request["params"]["jarPath"], "/tmp/extension.jar");
+    assert_eq!(request["params"]["sourceId"], "456");
+    assert_eq!(request["params"]["page"], 2);
+}
+
+#[tokio::test]
 async fn search_sends_filter_name_value_pairs() {
     let (client, mut received) = client_for(vec![(
         "getSearchManga",

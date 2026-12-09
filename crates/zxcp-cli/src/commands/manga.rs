@@ -15,10 +15,6 @@ use crate::{
     output::report_to,
 };
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "source selection and the manga detail request form one command"
-)]
 pub(crate) async fn run_manga(
     url: &str,
     selector: Option<&str>,
@@ -39,13 +35,7 @@ pub(crate) async fn run_manga(
     };
     let declared: Vec<String> = installed
         .iter()
-        .filter_map(|row| {
-            store
-                .find_extension(&row.package)
-                .ok()
-                .flatten()
-                .map(|indexed| indexed.extension.extension_lib)
-        })
+        .map(|row| row.extension_lib.clone())
         .collect();
     if let Some(version) = declared
         .iter()

@@ -2,13 +2,14 @@
 
 //! Source search observed through CLI dispatch with a fake bridge.
 
+mod common;
 #[path = "../../zxcp-bridge/tests/common/respond.rs"]
 mod respond;
 
 use std::{
     fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -74,18 +75,14 @@ const EXPECTED_JSON: &str = r#"{
     }
 }"#;
 
-fn test_dir(name: &str) -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("zxcp-search-{}-{id}-{name}", std::process::id()));
-    fs::create_dir_all(&dir).expect("create test directory");
-    dir
+fn test_dir(name: &str) -> tempfile::TempDir {
+    common::test_dir(&format!("search-{name}"))
 }
 
-fn seed_installed(dir: &Path, package: &str, jar: &str) {
-    let path = dir.join(jar).to_string_lossy().into_owned();
+fn seed_installed(data_dir: &Path, package: &str, jar: &str) {
+    let path = data_dir.join(jar).to_string_lossy().into_owned();
     fs::write(&path, b"fixture artifact bytes").expect("write extension artifact");
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+    let store = Store::open(data_dir.join("zxcp.sqlite3")).expect("open database");
     store
         .insert_installed(&InstalledExtension {
             package: package.to_owned(),
@@ -149,11 +146,11 @@ async fn run(cli: Cli, factory: SpawnTransport) -> (i32, String, String) {
     )
 }
 
-fn search(query: &str, source: Option<&str>, filters: &[&str], dir: &Path) -> Cli {
+fn search(query: &str, source: Option<&str>, filters: &[&str], data_dir: &Path) -> Cli {
     Cli {
         json: true,
         yes: false,
-        data_dir: Some(dir.to_path_buf()),
+        data_dir: Some(data_dir.to_path_buf()),
         quiet: false,
         verbose: 0,
         no_color: false,
@@ -224,15 +221,15 @@ fn disconnecting_factory() -> (SpawnTransport, Arc<AtomicUsize>) {
 #[tokio::test]
 async fn search_queries_every_installed_source_and_returns_series_fields() {
     let dir = test_dir("all-sources");
-    seed_installed(&dir, "dev.example.alpha", "alpha.jar");
-    seed_installed(&dir, "dev.example.beta", "beta.jar");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
+    seed_installed(dir.path(), "dev.example.beta", "beta.jar");
     let factory = search_factory(
         vec![("alpha.jar", ALPHA_SOURCES), ("beta.jar", BETA_SOURCES)],
         vec![("123", page(ALPHA_PAGE)), ("456", page(BETA_PAGE))],
         None,
     );
 
-    let (code, stdout, stderr) = run(search("series", None, &[], &dir), factory).await;
+    let (code, stdout, stderr) = run(search("series", None, &[], dir.path()), factory).await;
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
     let data = parse(&stdout);
@@ -258,15 +255,19 @@ async fn search_queries_every_installed_source_and_returns_series_fields() {
 #[tokio::test]
 async fn a_source_selector_limits_the_search_to_one_source() {
     let dir = test_dir("one-source");
-    seed_installed(&dir, "dev.example.alpha", "alpha.jar");
-    seed_installed(&dir, "dev.example.beta", "beta.jar");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
+    seed_installed(dir.path(), "dev.example.beta", "beta.jar");
     let factory = search_factory(
         vec![("alpha.jar", ALPHA_SOURCES), ("beta.jar", BETA_SOURCES)],
         vec![("123", page(ALPHA_PAGE)), ("456", page(BETA_PAGE))],
         None,
     );
 
-    let (code, stdout, _) = run(search("series", Some("Beta Source"), &[], &dir), factory).await;
+    let (code, stdout, _) = run(
+        search("series", Some("Beta Source"), &[], dir.path()),
+        factory,
+    )
+    .await;
 
     assert_eq!(code, 0);
     let data = parse(&stdout);
@@ -277,10 +278,10 @@ async fn a_source_selector_limits_the_search_to_one_source() {
 #[tokio::test]
 async fn an_unknown_source_selector_is_a_usage_error() {
     let dir = test_dir("unknown-source");
-    seed_installed(&dir, "dev.example.alpha", "alpha.jar");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
 
     let (code, stdout, _) = run(
-        search("series", Some("missing"), &[], &dir),
+        search("series", Some("missing"), &[], dir.path()),
         standard_factory(),
     )
     .await;
@@ -299,7 +300,7 @@ async fn an_unknown_source_selector_is_a_usage_error() {
 #[tokio::test]
 async fn filter_values_are_forwarded_as_name_value_pairs() {
     let dir = test_dir("filters");
-    seed_installed(&dir, "dev.example.alpha", "alpha.jar");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
     let (requests, mut received) = mpsc::unbounded_channel();
     let factory = search_factory(
         vec![("alpha.jar", ALPHA_SOURCES)],
@@ -312,7 +313,7 @@ async fn filter_values_are_forwarded_as_name_value_pairs() {
             "series",
             None,
             &["Genre=1", "Ongoing=true", "Author=Smith"],
-            &dir,
+            dir.path(),
         ),
         factory,
     )
@@ -336,7 +337,7 @@ async fn filter_values_are_forwarded_as_name_value_pairs() {
 #[tokio::test]
 async fn an_empty_filter_list_uses_source_defaults() {
     let dir = test_dir("defaults");
-    seed_installed(&dir, "dev.example.alpha", "alpha.jar");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
     let (requests, mut received) = mpsc::unbounded_channel();
     let factory = search_factory(
         vec![("alpha.jar", ALPHA_SOURCES)],
@@ -344,7 +345,7 @@ async fn an_empty_filter_list_uses_source_defaults() {
         Some(requests),
     );
 
-    let (code, _, _) = run(search("series", None, &[], &dir), factory).await;
+    let (code, _, _) = run(search("series", None, &[], dir.path()), factory).await;
 
     assert_eq!(code, 0);
     let _initialize = received.recv().await.expect("initialize was sent");
@@ -356,9 +357,13 @@ async fn an_empty_filter_list_uses_source_defaults() {
 #[tokio::test]
 async fn a_malformed_filter_is_a_usage_error() {
     let dir = test_dir("malformed-filter");
-    seed_installed(&dir, "dev.example.alpha", "alpha.jar");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
 
-    let (code, stdout, _) = run(search("series", None, &["Genre"], &dir), standard_factory()).await;
+    let (code, stdout, _) = run(
+        search("series", None, &["Genre"], dir.path()),
+        standard_factory(),
+    )
+    .await;
 
     assert_eq!(code, 2);
     let error = parse(&stdout);
@@ -373,8 +378,8 @@ async fn a_malformed_filter_is_a_usage_error() {
 #[tokio::test]
 async fn a_source_failure_is_isolated_and_reported_in_details() {
     let dir = test_dir("one-failure");
-    seed_installed(&dir, "dev.example.alpha", "alpha.jar");
-    seed_installed(&dir, "dev.example.beta", "beta.jar");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
+    seed_installed(dir.path(), "dev.example.beta", "beta.jar");
     let factory = search_factory(
         vec![("alpha.jar", ALPHA_SOURCES), ("beta.jar", BETA_SOURCES)],
         vec![
@@ -384,7 +389,7 @@ async fn a_source_failure_is_isolated_and_reported_in_details() {
         None,
     );
 
-    let (code, stdout, stderr) = run(search("series", None, &[], &dir), factory).await;
+    let (code, stdout, stderr) = run(search("series", None, &[], dir.path()), factory).await;
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
     let data = parse(&stdout);
@@ -407,8 +412,8 @@ async fn a_source_failure_is_isolated_and_reported_in_details() {
 #[tokio::test]
 async fn when_every_source_fails_the_command_exits_one_with_the_errors() {
     let dir = test_dir("all-fail");
-    seed_installed(&dir, "dev.example.alpha", "alpha.jar");
-    seed_installed(&dir, "dev.example.beta", "beta.jar");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
+    seed_installed(dir.path(), "dev.example.beta", "beta.jar");
     let factory = search_factory(
         vec![("alpha.jar", ALPHA_SOURCES), ("beta.jar", BETA_SOURCES)],
         vec![
@@ -418,7 +423,7 @@ async fn when_every_source_fails_the_command_exits_one_with_the_errors() {
         None,
     );
 
-    let (code, stdout, stderr) = run(search("series", None, &[], &dir), factory).await;
+    let (code, stdout, stderr) = run(search("series", None, &[], dir.path()), factory).await;
 
     assert_eq!(code, 1, "stderr: {stderr}, stdout: {stdout}");
     let error = parse(&stdout);
@@ -436,7 +441,7 @@ async fn when_every_source_fails_the_command_exits_one_with_the_errors() {
 #[tokio::test]
 async fn a_source_list_failure_is_reported_in_details_and_exits_one() {
     let dir = test_dir("list-failure");
-    seed_installed(&dir, "dev.example.alpha", "alpha.jar");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
     let factory = responding_factory(
         vec![(
             "source.list",
@@ -448,8 +453,11 @@ async fn a_source_list_failure_is_reported_in_details_and_exits_one() {
         None,
     );
 
-    let (code, stdout, stderr) =
-        run(search("series", Some("Alpha Source"), &[], &dir), factory).await;
+    let (code, stdout, stderr) = run(
+        search("series", Some("Alpha Source"), &[], dir.path()),
+        factory,
+    )
+    .await;
 
     assert_eq!(code, 1, "stderr: {stderr}, stdout: {stdout}");
     let error = parse(&stdout);
@@ -479,11 +487,11 @@ async fn a_source_list_failure_is_reported_in_details_and_exits_one() {
 #[tokio::test]
 async fn a_disconnected_bridge_exits_five_and_stops_the_fan_out() {
     let dir = test_dir("dead-bridge");
-    seed_installed(&dir, "dev.example.alpha", "alpha.jar");
-    seed_installed(&dir, "dev.example.beta", "beta.jar");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
+    seed_installed(dir.path(), "dev.example.beta", "beta.jar");
     let (factory, searches) = disconnecting_factory();
 
-    let (code, stdout, stderr) = run(search("series", None, &[], &dir), factory).await;
+    let (code, stdout, stderr) = run(search("series", None, &[], dir.path()), factory).await;
 
     assert_eq!(
         code, EXIT_BRIDGE_UNAVAILABLE,
@@ -498,14 +506,14 @@ async fn a_disconnected_bridge_exits_five_and_stops_the_fan_out() {
 #[tokio::test]
 async fn an_empty_result_set_is_a_success_with_a_clear_message() {
     let dir = test_dir("empty");
-    seed_installed(&dir, "dev.example.alpha", "alpha.jar");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
     let factory = search_factory(
         vec![("alpha.jar", ALPHA_SOURCES)],
         vec![("123", page(EMPTY_PAGE))],
         None,
     );
 
-    let (code, stdout, stderr) = run(search("nothing", None, &[], &dir), factory).await;
+    let (code, stdout, stderr) = run(search("nothing", None, &[], dir.path()), factory).await;
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
     let data = parse(&stdout);
@@ -518,9 +526,9 @@ async fn an_empty_result_set_is_a_success_with_a_clear_message() {
 #[tokio::test]
 async fn the_json_output_matches_the_checked_in_snapshot() {
     let dir = test_dir("snapshot");
-    seed_installed(&dir, "dev.example.alpha", "alpha.jar");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
 
-    let (code, stdout, _) = run(search("alpha", None, &[], &dir), standard_factory()).await;
+    let (code, stdout, _) = run(search("alpha", None, &[], dir.path()), standard_factory()).await;
 
     assert_eq!(code, 0);
     let actual = parse(&stdout);
@@ -543,10 +551,10 @@ impl Write for FailingWriter {
 #[tokio::test]
 async fn a_closed_stderr_still_produces_exactly_one_json_object() {
     let dir = test_dir("closed-stderr");
-    seed_installed(&dir, "dev.example.alpha", "alpha.jar");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
     let mut stdout = Vec::new();
     let code = run_with_streams(
-        search("alpha", None, &[], &dir),
+        search("alpha", None, &[], dir.path()),
         standard_factory(),
         &mut stdout,
         &mut FailingWriter,
@@ -563,8 +571,8 @@ async fn a_closed_stderr_still_produces_exactly_one_json_object() {
 #[tokio::test]
 async fn human_output_goes_to_stdout_without_json() {
     let dir = test_dir("human");
-    seed_installed(&dir, "dev.example.alpha", "alpha.jar");
-    let mut cli = search("alpha", None, &[], &dir);
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
+    let mut cli = search("alpha", None, &[], dir.path());
     cli.json = false;
 
     let (code, stdout, stderr) = run(cli, standard_factory()).await;
@@ -578,7 +586,7 @@ async fn human_output_goes_to_stdout_without_json() {
 async fn an_empty_store_reports_that_no_source_is_available() {
     let dir = test_dir("no-sources");
 
-    let (code, stdout, _) = run(search("alpha", None, &[], &dir), standard_factory()).await;
+    let (code, stdout, _) = run(search("alpha", None, &[], dir.path()), standard_factory()).await;
 
     assert_eq!(code, 1);
     let error = parse(&stdout);

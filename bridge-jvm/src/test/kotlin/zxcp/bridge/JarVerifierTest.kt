@@ -11,7 +11,6 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
-import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -26,18 +25,28 @@ class JarVerifierTest {
 
     @Test
     fun `unsigned jar has no signer digest`() {
-        val path = createJar("unsigned.jar", "content.txt")
-        assertTrue(JarVerifier.signerDigests(path.toString()).isEmpty())
+        val directory = tempDir("unsigned")
+        try {
+            val path = createJar(directory.resolve("unsigned.jar"), "content.txt")
+            assertTrue(JarVerifier.signerDigests(path.toString()).isEmpty())
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
     }
 
     @Test
     fun `jars signed by different keys have different digests`() {
-        val first = signedJar("first", "first-key")
-        val second = signedJar("second", "second-key")
-        assertNotEquals(
-            JarVerifier.signerDigests(first.toString()),
-            JarVerifier.signerDigests(second.toString()),
-        )
+        val directory = tempDir("signed")
+        try {
+            val first = signedJar(directory.resolve("first"), "first-key")
+            val second = signedJar(directory.resolve("second"), "second-key")
+            assertNotEquals(
+                JarVerifier.signerDigests(first.toString()),
+                JarVerifier.signerDigests(second.toString()),
+            )
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
     }
 
     @Test
@@ -47,32 +56,45 @@ class JarVerifierTest {
 
     @Test
     fun `verify jar rpc reports unsigned jars and changed signers`() {
-        val unsigned = createJar("rpc-unsigned.jar", "content.txt")
-        val changed = signedJar("rpc-changed", "changed-key")
-        assertTrue(rpcDigests(unsigned.toString()).isEmpty())
-        assertNotEquals(listOf(FIXTURE_DIGEST), rpcDigests(changed.toString()))
+        val directory = tempDir("rpc")
+        try {
+            val unsigned = createJar(directory.resolve("rpc-unsigned.jar"), "content.txt")
+            val changed = signedJar(directory.resolve("rpc-changed"), "changed-key")
+            assertTrue(rpcDigests(unsigned.toString()).isEmpty())
+            assertNotEquals(listOf(FIXTURE_DIGEST), rpcDigests(changed.toString()))
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
     }
 
     @Test
     fun `a tampered entry is rejected`() {
-        val directory = createTempDirectory("zxcp-tampered-")
-        val store = generateKey(directory, "signer")
-        val jar = createJar(directory.resolve("extension.jar"), "content.txt")
-        sign(jar, store, "signer")
-        tamper(jar)
+        val directory = tempDir("tampered")
+        try {
+            val store = generateKey(directory, "signer")
+            val jar = createJar(directory.resolve("extension.jar"), "content.txt")
+            sign(jar, store, "signer")
+            tamper(jar)
 
-        assertFailsWith<VerificationException> { JarVerifier.signerDigests(jar.toString()) }
+            assertFailsWith<VerificationException> { JarVerifier.signerDigests(jar.toString()) }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
     }
 
     @Test
     fun `jar with two signers is rejected`() {
-        val directory = createTempDirectory("zxcp-two-signers-")
-        val store = generateKey(directory, "one")
-        generateKey(directory, "two", reuse = store)
-        val jar = createJar(directory.resolve("extension.jar"), "content.txt")
-        sign(jar, store, "one")
-        sign(jar, store, "two")
-        assertFailsWith<VerificationException> { JarVerifier.signerDigests(jar.toString()) }
+        val directory = tempDir("two-signers")
+        try {
+            val store = generateKey(directory, "one")
+            generateKey(directory, "two", reuse = store)
+            val jar = createJar(directory.resolve("extension.jar"), "content.txt")
+            sign(jar, store, "one")
+            sign(jar, store, "two")
+            assertFailsWith<VerificationException> { JarVerifier.signerDigests(jar.toString()) }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
     }
 
     private fun rpcDigests(path: String): List<String> {
@@ -85,6 +107,12 @@ class JarVerifierTest {
         val result = response["result"] as? JsonObject ?: error("response has no result")
         val digests = result["signerDigests"] as? JsonArray ?: error("result has no digests")
         return digests.map { (it as? JsonPrimitive)?.content ?: error("digest is not a string") }
+    }
+
+    private fun tempDir(prefix: String): Path {
+        val root = Path.of(System.getProperty("java.io.tmpdir"), "zxcp")
+        Files.createDirectories(root)
+        return Files.createTempDirectory(root, "$prefix-")
     }
 
     private fun fixture(): Path = Path.of(System.getProperty("zxcp.fixture.dir"), "fixture.jar")
@@ -123,20 +151,15 @@ class JarVerifierTest {
     }
 
     private fun signedJar(
-        name: String,
+        directory: Path,
         alias: String,
     ): Path {
-        val directory = createTempDirectory("zxcp-signed-$name-")
+        Files.createDirectories(directory)
         val store = generateKey(directory, alias)
         val jar = createJar(directory.resolve("extension.jar"), "content.txt")
         sign(jar, store, alias)
         return jar
     }
-
-    private fun createJar(
-        name: String,
-        entry: String,
-    ): Path = createJar(createTempDirectory("zxcp-unsigned-$name-").resolve(name), entry)
 
     private fun createJar(
         path: Path,

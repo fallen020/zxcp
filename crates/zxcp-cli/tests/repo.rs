@@ -2,12 +2,12 @@
 
 //! Repository commands observed through the CLI against a local HTTP server.
 
+mod common;
+
 use std::{
-    fs,
     io::BufRead as _,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command as StdCommand, Stdio},
-    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
@@ -27,12 +27,8 @@ const EXTENSION_LIST: &[u8] = include_bytes!("../../zxcp-ext/tests/fixtures/exte
 const NOT_GZIP: &[u8] = include_bytes!("../../zxcp-ext/tests/fixtures/index-not-gzip.bin");
 const NO_KEY: &[u8] = include_bytes!("../../zxcp-ext/tests/fixtures/index-no-signing-key.pb.gz");
 
-fn data_dir(name: &str) -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("zxcp-cli-{}-{id}-{name}", std::process::id()));
-    fs::create_dir_all(&dir).expect("create test data directory");
-    dir
+fn data_dir(name: &str) -> tempfile::TempDir {
+    common::test_dir(&format!("repo-{name}"))
 }
 
 fn cli(data_dir: &Path) -> StdCommand {
@@ -109,7 +105,7 @@ fn json_output(arguments: &[&str], data_dir: &Path) -> Value {
 async fn repo_add_by_index_url_stores_repository_and_sources() {
     let (base, server) = serve(|_| vec![("/repo/index.pb", INLINE.to_vec())]).await;
     let dir = data_dir("index-url");
-    let output = cli(&dir)
+    let output = cli(dir.path())
         .arg("repo")
         .arg("add")
         .arg(format!("{base}/repo/index.pb"))
@@ -122,7 +118,7 @@ async fn repo_add_by_index_url_stores_repository_and_sources() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let listed = json_output(&["repo", "list"], &dir);
+    let listed = json_output(&["repo", "list"], dir.path());
     assert_eq!(listed["repositories"][0]["name"], "Comic Repository");
     assert_eq!(
         listed["repositories"][0]["indexUrl"],
@@ -134,7 +130,7 @@ async fn repo_add_by_index_url_stores_repository_and_sources() {
 async fn repo_add_keeps_index_extensions_available_for_browsing() {
     let (base, server) = serve(|_| vec![("/index.pb", INLINE.to_vec())]).await;
     let dir = data_dir("browse-after-add");
-    let added = cli(&dir)
+    let added = cli(dir.path())
         .arg("repo")
         .arg("add")
         .arg(format!("{base}/index.pb"))
@@ -143,7 +139,7 @@ async fn repo_add_keeps_index_extensions_available_for_browsing() {
     server.abort();
 
     assert!(added.status.success());
-    let listed = json_output(&["ext", "list"], &dir);
+    let listed = json_output(&["ext", "list"], dir.path());
     assert_eq!(listed["count"], 2);
     assert_eq!(listed["extensions"][0]["package"], "dev.example.alpha");
 }
@@ -152,7 +148,7 @@ async fn repo_add_keeps_index_extensions_available_for_browsing() {
 async fn repo_add_by_base_url_resolves_the_published_index_url() {
     let (base, server) = serve(|_| vec![("/short/index.pb", INLINE.to_vec())]).await;
     let dir = data_dir("base-url");
-    let output = cli(&dir)
+    let output = cli(dir.path())
         .arg("repo")
         .arg("add")
         .arg(format!("{base}/short"))
@@ -165,7 +161,7 @@ async fn repo_add_by_base_url_resolves_the_published_index_url() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let listed = json_output(&["repo", "list"], &dir);
+    let listed = json_output(&["repo", "list"], dir.path());
     assert_eq!(
         listed["repositories"][0]["indexUrl"],
         format!("{base}/short/index.pb")
@@ -182,7 +178,7 @@ async fn repo_add_fetches_a_second_list_and_stores_nothing_when_it_fails() {
     })
     .await;
     let dir = data_dir("list-url-failure");
-    let output = cli(&dir)
+    let output = cli(dir.path())
         .arg("repo")
         .arg("add")
         .arg(format!("{base}/index.pb"))
@@ -196,7 +192,7 @@ async fn repo_add_fetches_a_second_list_and_stores_nothing_when_it_fails() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let listed = json_output(&["repo", "list"], &dir);
+    let listed = json_output(&["repo", "list"], dir.path());
     assert_eq!(listed["repositories"].as_array().expect("array").len(), 0);
 }
 
@@ -213,7 +209,7 @@ async fn repo_add_parses_a_fetched_second_list() {
     })
     .await;
     let dir = data_dir("list-url-success");
-    let output = cli(&dir)
+    let output = cli(dir.path())
         .arg("--json")
         .arg("repo")
         .arg("add")
@@ -258,19 +254,19 @@ async fn a_later_fingerprint_change_is_reported_and_the_pin_is_kept() {
     });
     let dir = data_dir("trust-change");
     let url = format!("http://{address}/index.pb");
-    let first = cli(&dir)
+    let first = cli(dir.path())
         .arg("repo")
         .arg("add")
         .arg(&url)
         .output()
         .expect("first add");
-    let second = cli(&dir)
+    let second = cli(dir.path())
         .arg("repo")
         .arg("add")
         .arg(&url)
         .output()
         .expect("second add");
-    let third = cli(&dir)
+    let third = cli(dir.path())
         .arg("--json")
         .arg("repo")
         .arg("add")
@@ -297,7 +293,7 @@ async fn a_later_fingerprint_change_is_reported_and_the_pin_is_kept() {
     assert_eq!(failure["code"], "trust_confirmation_required");
     assert_eq!(failure["ok"], false);
     assert_eq!(failure["details"], serde_json::json!({}));
-    let listed = json_output(&["repo", "list"], &dir);
+    let listed = json_output(&["repo", "list"], dir.path());
     assert_eq!(listed["repositories"][0]["fingerprint"], FINGERPRINT);
 }
 
@@ -330,13 +326,13 @@ async fn a_changed_fingerprint_wins_over_a_failing_second_fetch() {
     });
     let dir = data_dir("trust-before-second-fetch");
     let url = format!("http://{address}/index.pb");
-    let first = cli(&dir)
+    let first = cli(dir.path())
         .arg("repo")
         .arg("add")
         .arg(&url)
         .output()
         .expect("first add");
-    let second = cli(&dir)
+    let second = cli(dir.path())
         .arg("--json")
         .arg("repo")
         .arg("add")
@@ -352,7 +348,7 @@ async fn a_changed_fingerprint_wins_over_a_failing_second_fetch() {
     );
     let failure: Value = serde_json::from_slice(&second.stdout).expect("JSON failure object");
     assert_eq!(failure["code"], "trust_confirmation_required");
-    let listed = json_output(&["repo", "list"], &dir);
+    let listed = json_output(&["repo", "list"], dir.path());
     assert_eq!(listed["repositories"][0]["fingerprint"], FINGERPRINT);
 }
 
@@ -360,7 +356,7 @@ async fn a_changed_fingerprint_wins_over_a_failing_second_fetch() {
 async fn an_unconfirmed_fingerprint_exits_four_and_stores_nothing() {
     let (base, server) = serve(|_| vec![("/index.pb", NO_KEY.to_vec())]).await;
     let dir = data_dir("no-key");
-    let output = cli(&dir)
+    let output = cli(dir.path())
         .arg("--json")
         .arg("repo")
         .arg("add")
@@ -375,7 +371,7 @@ async fn an_unconfirmed_fingerprint_exits_four_and_stores_nothing() {
     );
     let failure: Value = serde_json::from_slice(&output.stdout).expect("JSON failure object");
     assert_eq!(failure["code"], "trust_confirmation_required");
-    let listed = json_output(&["repo", "list"], &dir);
+    let listed = json_output(&["repo", "list"], dir.path());
     assert_eq!(listed["repositories"].as_array().expect("array").len(), 0);
 }
 
@@ -383,13 +379,13 @@ async fn an_unconfirmed_fingerprint_exits_four_and_stores_nothing() {
 async fn repo_list_prints_a_table_with_name_url_and_fingerprint() {
     let (base, server) = serve(|_| vec![("/index.pb", INLINE.to_vec())]).await;
     let dir = data_dir("table");
-    let added = cli(&dir)
+    let added = cli(dir.path())
         .arg("repo")
         .arg("add")
         .arg(format!("{base}/index.pb"))
         .output()
         .expect("run repo add");
-    let listed = cli(&dir)
+    let listed = cli(dir.path())
         .arg("repo")
         .arg("list")
         .output()
@@ -408,7 +404,7 @@ async fn repo_list_prints_a_table_with_name_url_and_fingerprint() {
 async fn a_query_bearing_base_url_keeps_the_query_on_the_index_url() {
     let (base, server) = serve(|_| vec![("/short/index.pb?ref=main", INLINE.to_vec())]).await;
     let dir = data_dir("query-url");
-    let output = cli(&dir)
+    let output = cli(dir.path())
         .arg("repo")
         .arg("add")
         .arg(format!("{base}/short?ref=main"))
@@ -421,7 +417,7 @@ async fn a_query_bearing_base_url_keeps_the_query_on_the_index_url() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let listed = json_output(&["repo", "list"], &dir);
+    let listed = json_output(&["repo", "list"], dir.path());
     assert_eq!(
         listed["repositories"][0]["indexUrl"],
         format!("{base}/short/index.pb?ref=main")
@@ -456,7 +452,7 @@ async fn a_stalled_index_server_fails_instead_of_hanging() {
     });
     let dir = data_dir("stalled");
     let started = Instant::now();
-    let output = cli(&dir)
+    let output = cli(dir.path())
         .arg("repo")
         .arg("add")
         .arg(format!("http://{address}/index.pb"))
@@ -482,7 +478,7 @@ async fn an_oversized_index_response_is_rejected() {
     let oversized = vec![0u8; usize::try_from(MAX_INDEX_BYTES).expect("64-bit test target") + 1];
     let (base, server) = serve(|_| vec![("/index.pb", oversized)]).await;
     let dir = data_dir("oversized");
-    let output = cli(&dir)
+    let output = cli(dir.path())
         .arg("repo")
         .arg("add")
         .arg(format!("{base}/index.pb"))
@@ -502,7 +498,7 @@ async fn an_oversized_index_response_is_rejected() {
 async fn a_non_protobuf_index_is_rejected_with_a_clear_error() {
     let (base, server) = serve(|_| vec![("/index.pb", NOT_GZIP.to_vec())]).await;
     let dir = data_dir("garbage");
-    let output = cli(&dir)
+    let output = cli(dir.path())
         .arg("repo")
         .arg("add")
         .arg(format!("{base}/index.pb"))
@@ -522,7 +518,7 @@ async fn a_non_protobuf_index_is_rejected_with_a_clear_error() {
 fn repo_list_with_a_closed_stdout_exits_one_without_panicking() {
     let dir = data_dir("closed-stdout");
     {
-        let mut store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         for index in 0..2000 {
             let repository = Repository {
                 name: "Comic Repository".to_owned(),
@@ -536,7 +532,7 @@ fn repo_list_with_a_closed_stdout_exits_one_without_panicking() {
                 .expect("insert repository");
         }
     }
-    let mut child = cli(&dir)
+    let mut child = cli(dir.path())
         .arg("repo")
         .arg("list")
         .stdout(Stdio::piped())

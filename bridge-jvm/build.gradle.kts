@@ -22,8 +22,6 @@ sourceSets {
 
 configurations["integrationTestImplementation"].extendsFrom(configurations["runtimeClasspath"])
 
-// The compile-only source API is published as an AAR. Resolve that artifact explicitly and copy
-// its classes.jar into a plain jar so a JVM-only project can put the API on the fixture classpath.
 val sourceApi by configurations.creating {
     isCanBeConsumed = false
     isCanBeResolved = true

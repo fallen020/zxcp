@@ -69,7 +69,8 @@ fn tarball(entries: &[(&str, &[u8])]) -> Vec<u8> {
             let mut header = tar::Header::new_gnu();
             header.set_size(bytes.len() as u64);
             header.set_mode(0o755);
-            header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+            let name_bytes = name.as_bytes();
+            header.as_mut_bytes()[..name_bytes.len()].copy_from_slice(name_bytes);
             header.set_cksum();
             builder
                 .append(&header, Cursor::new(bytes))
@@ -100,10 +101,15 @@ fn checksum(bytes: &[u8]) -> String {
     encoded
 }
 
+fn host_response(version: &str, link: &str, checksum_value: &str) -> Vec<u8> {
+    let query = zxcp_bridge::host_asset_query().expect("host query");
+    release_response(version, link, checksum_value, query.os, query.arch)
+}
+
 fn install_fetcher(archive: &[u8], checksum_value: &str) -> MockFetcher {
     let archive = archive.to_vec();
     let link = "https://assets.example/runtime.tar.gz".to_owned();
-    let response = release_response("jdk-21.0.13+11", &link, checksum_value, "linux", "x64");
+    let response = host_response("jdk-21.0.13+11", &link, checksum_value);
     MockFetcher::new(Box::new(move |url| {
         if url == link {
             Ok(archive.clone())
@@ -130,7 +136,7 @@ fn versioned_fetcher(version: &str, archive: &[u8], checksum_value: &str) -> Moc
 fn archive_link_fetcher(link: &str, archive: &[u8]) -> MockFetcher {
     let archive = archive.to_vec();
     let link = link.to_owned();
-    let response = release_response("jdk-21.0.13+11", &link, &checksum(&archive), "linux", "x64");
+    let response = host_response("jdk-21.0.13+11", &link, &checksum(&archive));
     MockFetcher::new(Box::new(move |url| {
         if url == link {
             Ok(archive.clone())
@@ -141,7 +147,12 @@ fn archive_link_fetcher(link: &str, archive: &[u8]) -> MockFetcher {
 }
 
 fn jre_entries() -> Vec<(&'static str, &'static [u8])> {
-    vec![("jdk-21.0.13+11-jre/bin/java", b"java executable")]
+    let name = if cfg!(windows) {
+        "jdk-21.0.13+11-jre/bin/java.exe"
+    } else {
+        "jdk-21.0.13+11-jre/bin/java"
+    };
+    vec![(name, b"java executable")]
 }
 
 #[test]
@@ -174,7 +185,7 @@ fn an_asset_link_with_a_query_and_fragment_is_installed() {
     let data_dir = TempDir::new().expect("data directory");
     let archive = tarball(&jre_entries());
     let link = "https://assets.example/runtime.tar.gz?token=1#checksum";
-    let response = release_response("jdk-21.0.13+11", link, &checksum(&archive), "linux", "x64");
+    let response = host_response("jdk-21.0.13+11", link, &checksum(&archive));
     let fetcher = MockFetcher::new(Box::new(move |url| {
         if url == link {
             Ok(archive.clone())
@@ -461,12 +472,10 @@ fn empty_asset_response_is_rejected() {
 #[test]
 fn non_hex_checksum_is_rejected_before_download() {
     let data_dir = TempDir::new().expect("data directory");
-    let response = release_response(
+    let response = host_response(
         "jdk-21.0.13+11",
         "https://assets.example/runtime.tar.gz",
         "sha256:deadbeef",
-        "linux",
-        "x64",
     );
     let fetcher = MockFetcher::new(Box::new(move |_| Ok(response.clone())));
 
@@ -584,7 +593,12 @@ fn expected_host_arch() -> &'static str {
 #[test]
 fn nested_contents_home_layout_is_installed() {
     let data_dir = TempDir::new().expect("data directory");
-    let archive = tarball(&[("jdk-21-jre/Contents/Home/bin/java", b"java executable")]);
+    let java = if cfg!(windows) {
+        "jdk-21-jre/Contents/Home/bin/java.exe"
+    } else {
+        "jdk-21-jre/Contents/Home/bin/java"
+    };
+    let archive = tarball(&[(java, b"java executable")]);
     let fetcher = install_fetcher(&archive, &checksum(&archive));
 
     let installed = install_jre(data_dir.path(), &fetcher).expect("install nested runtime");
@@ -619,10 +633,20 @@ fn stale_stage_directory_does_not_block_a_later_install() {
 #[test]
 fn installing_a_new_version_replaces_the_manifest_and_previous_copy() {
     let data_dir = TempDir::new().expect("data directory");
-    let first = tarball(&[("jdk-21.0.12-jre/bin/java", b"first")]);
+    let java_12 = if cfg!(windows) {
+        "jdk-21.0.12-jre/bin/java.exe"
+    } else {
+        "jdk-21.0.12-jre/bin/java"
+    };
+    let java_13 = if cfg!(windows) {
+        "jdk-21.0.13-jre/bin/java.exe"
+    } else {
+        "jdk-21.0.13-jre/bin/java"
+    };
+    let first = tarball(&[(java_12, b"first")]);
     let first_fetcher = versioned_fetcher("jdk-21.0.12+1", &first, &checksum(&first));
     install_jre(data_dir.path(), &first_fetcher).expect("install first version");
-    let second = tarball(&[("jdk-21.0.13-jre/bin/java", b"second")]);
+    let second = tarball(&[(java_13, b"second")]);
     let second_fetcher = versioned_fetcher("jdk-21.0.13+11", &second, &checksum(&second));
 
     let installed = install_jre(data_dir.path(), &second_fetcher).expect("install second version");

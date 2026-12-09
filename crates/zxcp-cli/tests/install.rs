@@ -2,6 +2,7 @@
 
 //! Extension installation observed through CLI dispatch with a fake bridge and a local artifact.
 
+mod common;
 #[path = "../../zxcp-bridge/tests/common/respond.rs"]
 mod respond;
 
@@ -10,12 +11,9 @@ use std::{
     fmt::Write as _,
     fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
     process::Command as ToolCommand,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 use respond::{Reply, responding_factory};
@@ -34,15 +32,8 @@ use zxcp_ext::{ExtensionRecord, Repository, Store, index::NO_SIGNING_KEY};
 const PACKAGE: &str = "dev.example.alpha";
 const FINGERPRINT: &str = "9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d671a5a75d4da2";
 
-fn test_dir(name: &str) -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "zxcp-cli-install-{}-{id}-{name}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&dir).expect("create test directory");
-    dir
+fn test_dir(name: &str) -> tempfile::TempDir {
+    common::test_dir(&format!("cli-install-{name}"))
 }
 
 fn tool(program: &str, arguments: &[&str]) -> String {
@@ -60,7 +51,7 @@ fn tool(program: &str, arguments: &[&str]) -> String {
 
 fn signed_jar(name: &str, alias: &str) -> (Vec<u8>, String) {
     let dir = test_dir(name);
-    let store = dir.join(format!("{alias}.p12"));
+    let store = dir.path().join(format!("{alias}.p12"));
     let store = store.to_str().expect("keystore path");
     tool(
         "keytool",
@@ -87,10 +78,10 @@ fn signed_jar(name: &str, alias: &str) -> (Vec<u8>, String) {
             "-noprompt",
         ],
     );
-    let classes = dir.join("classes");
+    let classes = dir.path().join("classes");
     fs::create_dir_all(&classes).expect("create classes directory");
     fs::write(classes.join("data.txt"), b"extension content\n").expect("write content");
-    let jar = dir.join("extension.jar");
+    let jar = dir.path().join("extension.jar");
     tool(
         "jar",
         &[
@@ -233,7 +224,7 @@ async fn serve_artifact(body: Vec<u8>) -> (String, JoinHandle<()>) {
     (format!("http://{address}/extension.jar"), handle)
 }
 
-fn seed_store(dir: &Path, signing_key: &str, jar_url: Option<&str>) {
+fn seed_store(data_dir: &Path, signing_key: &str, jar_url: Option<&str>) {
     let repository = Repository {
         name: "Comic Repository".to_owned(),
         index_url: "http://127.0.0.1:1/index.pb".to_owned(),
@@ -249,21 +240,23 @@ fn seed_store(dir: &Path, signing_key: &str, jar_url: Option<&str>) {
         extension_lib: "1.6".to_owned(),
         jar_url: jar_url.map(str::to_owned),
     };
-    let mut store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+    let mut store = Store::open(data_dir.join("zxcp.sqlite3")).expect("open database");
     store
         .add_repository_with_extensions(&repository, &[], &[extension])
         .expect("store fixture");
 }
 
-fn unpin_store(dir: &Path) {
-    let connection = rusqlite::Connection::open(dir.join("zxcp.sqlite3")).expect("open database");
+fn unpin_store(data_dir: &Path) {
+    let connection =
+        rusqlite::Connection::open(data_dir.join("zxcp.sqlite3")).expect("open database");
     connection
         .execute("UPDATE repos SET signing_key = ?1", [NO_SIGNING_KEY])
         .expect("unpin repository");
 }
 
-fn set_library_version(dir: &Path, version: &str) {
-    let connection = rusqlite::Connection::open(dir.join("zxcp.sqlite3")).expect("open database");
+fn set_library_version(data_dir: &Path, version: &str) {
+    let connection =
+        rusqlite::Connection::open(data_dir.join("zxcp.sqlite3")).expect("open database");
     connection
         .execute("UPDATE index_extensions SET extension_lib = ?1", [version])
         .expect("set library version");
@@ -314,8 +307,8 @@ fn parse_json(stdout: &str) -> Value {
     serde_json::from_str(stdout).expect("stdout is exactly one JSON object")
 }
 
-fn no_staging_files(dir: &Path) -> bool {
-    let staging = dir.join("extensions/staging");
+fn no_staging_files(root: &Path) -> bool {
+    let staging = root.join("extensions/staging");
     !staging.exists()
         || fs::read_dir(staging)
             .expect("read staging directory")
@@ -323,8 +316,8 @@ fn no_staging_files(dir: &Path) -> bool {
             .is_none()
 }
 
-fn no_published_jar(dir: &Path) -> bool {
-    let extensions = dir.join("extensions");
+fn no_published_jar(root: &Path) -> bool {
+    let extensions = root.join("extensions");
     !extensions.exists()
         || fs::read_dir(extensions)
             .expect("read extensions directory")
@@ -337,10 +330,10 @@ async fn a_signed_extension_is_installed_with_one_json_object() {
     let dir = test_dir("signed");
     let (jar, fingerprint) = signed_jar("signed-key", "signer");
     let (url, server) = serve_artifact(jar.clone()).await;
-    seed_store(&dir, &fingerprint, Some(&url));
+    seed_store(dir.path(), &fingerprint, Some(&url));
 
     let (code, stdout, stderr) = install(
-        &dir,
+        dir.path(),
         true,
         false,
         verifying_factory(digest_map(&jar, &[&fingerprint])),
@@ -359,7 +352,7 @@ async fn a_signed_extension_is_installed_with_one_json_object() {
     assert_eq!(data["alreadyInstalled"], false);
     assert!(Path::new(data["jarPath"].as_str().expect("jar path")).exists());
     assert!(stderr.contains("installed"), "stderr: {stderr}");
-    let stored = Store::open(dir.join("zxcp.sqlite3"))
+    let stored = Store::open(dir.path().join("zxcp.sqlite3"))
         .expect("reopen database")
         .find_installed(PACKAGE)
         .expect("find row")
@@ -372,12 +365,12 @@ async fn installing_the_same_version_twice_is_a_no_op() {
     let dir = test_dir("twice");
     let (jar, fingerprint) = signed_jar("twice-key", "signer");
     let (url, server) = serve_artifact(jar.clone()).await;
-    seed_store(&dir, &fingerprint, Some(&url));
+    seed_store(dir.path(), &fingerprint, Some(&url));
     let factory = || verifying_factory(digest_map(&jar, &[&fingerprint]));
-    let (first, _, _) = install(&dir, true, false, factory()).await;
+    let (first, _, _) = install(dir.path(), true, false, factory()).await;
     assert_eq!(first, 0);
 
-    let (code, stdout, _) = install(&dir, true, false, factory()).await;
+    let (code, stdout, _) = install(dir.path(), true, false, factory()).await;
     server.abort();
 
     assert_eq!(code, 0);
@@ -389,10 +382,15 @@ async fn an_unsigned_artifact_is_rejected_without_an_installed_row() {
     let dir = test_dir("unsigned");
     let (jar, fingerprint) = signed_jar("unsigned-key", "signer");
     let (url, server) = serve_artifact(jar.clone()).await;
-    seed_store(&dir, &fingerprint, Some(&url));
+    seed_store(dir.path(), &fingerprint, Some(&url));
 
-    let (code, stdout, _) =
-        install(&dir, true, false, verifying_factory(digest_map(&jar, &[]))).await;
+    let (code, stdout, _) = install(
+        dir.path(),
+        true,
+        false,
+        verifying_factory(digest_map(&jar, &[])),
+    )
+    .await;
     server.abort();
 
     assert_eq!(code, 1);
@@ -405,14 +403,14 @@ async fn an_unsigned_artifact_is_rejected_without_an_installed_row() {
             .is_some_and(|m| m.contains("signer"))
     );
     assert!(
-        Store::open(dir.join("zxcp.sqlite3"))
+        Store::open(dir.path().join("zxcp.sqlite3"))
             .expect("reopen database")
             .find_installed(PACKAGE)
             .expect("find row")
             .is_none()
     );
-    assert!(no_published_jar(&dir));
-    assert!(no_staging_files(&dir));
+    assert!(no_published_jar(dir.path()));
+    assert!(no_staging_files(dir.path()));
 }
 
 #[tokio::test]
@@ -421,10 +419,10 @@ async fn a_signer_mismatch_exits_four_without_a_prompt() {
     let (_jar, pinned) = signed_jar("pinned-key", "signer");
     let (other, actual) = signed_jar("other-key", "other");
     let (url, server) = serve_artifact(other.clone()).await;
-    seed_store(&dir, &pinned, Some(&url));
+    seed_store(dir.path(), &pinned, Some(&url));
 
     let (code, stdout, _) = install(
-        &dir,
+        dir.path(),
         true,
         false,
         verifying_factory(digest_map(&other, &[&actual])),
@@ -440,8 +438,8 @@ async fn a_signer_mismatch_exits_four_without_a_prompt() {
             .as_str()
             .is_some_and(|m| m.contains("confirmation"))
     );
-    assert!(no_staging_files(&dir));
-    assert!(no_published_jar(&dir));
+    assert!(no_staging_files(dir.path()));
+    assert!(no_published_jar(dir.path()));
 }
 
 #[tokio::test]
@@ -450,10 +448,10 @@ async fn an_injected_confirmation_accepts_a_changed_signer_without_a_tty() {
     let (_jar, pinned) = signed_jar("injected-pinned-key", "signer");
     let (other, actual) = signed_jar("injected-other-key", "other");
     let (url, server) = serve_artifact(other.clone()).await;
-    seed_store(&dir, &pinned, Some(&url));
+    seed_store(dir.path(), &pinned, Some(&url));
 
     let (code, stdout, _) = install_with_confirmation(
-        &dir,
+        dir.path(),
         true,
         false,
         verifying_factory(digest_map(&other, &[&actual])),
@@ -472,10 +470,10 @@ async fn yes_accepts_a_changed_signer_and_pins_it() {
     let (_jar, pinned) = signed_jar("changed-pinned-key", "signer");
     let (other, actual) = signed_jar("changed-other-key", "other");
     let (url, server) = serve_artifact(other.clone()).await;
-    seed_store(&dir, &pinned, Some(&url));
+    seed_store(dir.path(), &pinned, Some(&url));
 
     let (code, stdout, _) = install(
-        &dir,
+        dir.path(),
         true,
         true,
         verifying_factory(digest_map(&other, &[&actual])),
@@ -485,7 +483,7 @@ async fn yes_accepts_a_changed_signer_and_pins_it() {
 
     assert_eq!(code, 0, "stdout: {stdout}");
     assert_eq!(parse_json(&stdout)["signerFingerprint"], actual);
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     let repository = store
         .find_repository("http://127.0.0.1:1/index.pb")
         .expect("find repository")
@@ -498,14 +496,14 @@ async fn a_repository_without_a_pinned_key_needs_yes() {
     let dir = test_dir("no-key");
     let (jar, fingerprint) = signed_jar("no-key-signer", "signer");
     let (url, server) = serve_artifact(jar.clone()).await;
-    seed_store(&dir, &fingerprint, Some(&url));
-    unpin_store(&dir);
+    seed_store(dir.path(), &fingerprint, Some(&url));
+    unpin_store(dir.path());
     let factory = || verifying_factory(digest_map(&jar, &[&fingerprint]));
 
     let seen = Arc::new(Mutex::new(String::new()));
     let capture = Arc::clone(&seen);
     let (refused, refused_stdout, refused_stderr) = install_with_confirmation(
-        &dir,
+        dir.path(),
         true,
         false,
         factory(),
@@ -529,11 +527,11 @@ async fn a_repository_without_a_pinned_key_needs_yes() {
         "stderr: {refused_stderr}"
     );
 
-    let (accepted, accepted_stdout, _) = install(&dir, true, true, factory()).await;
+    let (accepted, accepted_stdout, _) = install(dir.path(), true, true, factory()).await;
     server.abort();
 
     assert_eq!(accepted, 0, "stdout: {accepted_stdout}");
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(
         store
             .find_repository("http://127.0.0.1:1/index.pb")
@@ -549,23 +547,24 @@ async fn a_bridge_failure_exits_five_and_cleans_up_staging() {
     let dir = test_dir("bridge-down");
     let (jar, fingerprint) = signed_jar("bridge-key", "signer");
     let (url, server) = serve_artifact(jar).await;
-    seed_store(&dir, &fingerprint, Some(&url));
+    seed_store(dir.path(), &fingerprint, Some(&url));
 
-    let (code, stdout, _) = install(&dir, true, false, failing_factory()).await;
+    let (code, stdout, _) = install(dir.path(), true, false, failing_factory()).await;
     server.abort();
 
     assert_eq!(code, EXIT_BRIDGE_UNAVAILABLE);
     assert_eq!(parse_json(&stdout)["code"], "bridge_unavailable");
-    assert!(no_staging_files(&dir));
-    assert!(no_published_jar(&dir));
+    assert!(no_staging_files(dir.path()));
+    assert!(no_published_jar(dir.path()));
 }
 
 #[tokio::test]
 async fn an_extension_without_a_jar_url_reports_the_exact_message() {
     let dir = test_dir("no-jar");
-    seed_store(&dir, FINGERPRINT, None);
+    seed_store(dir.path(), FINGERPRINT, None);
 
-    let (code, stdout, _) = install(&dir, true, false, verifying_factory(HashMap::new())).await;
+    let (code, stdout, _) =
+        install(dir.path(), true, false, verifying_factory(HashMap::new())).await;
 
     assert_eq!(code, 1);
     let error = parse_json(&stdout);
@@ -576,10 +575,15 @@ async fn an_extension_without_a_jar_url_reports_the_exact_message() {
 #[tokio::test]
 async fn an_unsupported_library_version_is_refused_before_a_download() {
     let dir = test_dir("bad-library");
-    seed_store(&dir, FINGERPRINT, Some("http://127.0.0.1:1/extension.jar"));
-    set_library_version(&dir, "2.0");
+    seed_store(
+        dir.path(),
+        FINGERPRINT,
+        Some("http://127.0.0.1:1/extension.jar"),
+    );
+    set_library_version(dir.path(), "2.0");
 
-    let (code, stdout, _) = install(&dir, true, false, verifying_factory(HashMap::new())).await;
+    let (code, stdout, _) =
+        install(dir.path(), true, false, verifying_factory(HashMap::new())).await;
 
     assert_eq!(code, 1);
     let error = parse_json(&stdout);
@@ -589,8 +593,8 @@ async fn an_unsupported_library_version_is_refused_before_a_download() {
             .as_str()
             .is_some_and(|m| m.contains("library version 2.0 is not supported"))
     );
-    assert!(no_staging_files(&dir));
-    assert!(no_published_jar(&dir));
+    assert!(no_staging_files(dir.path()));
+    assert!(no_published_jar(dir.path()));
 }
 
 #[tokio::test]
@@ -598,9 +602,10 @@ async fn a_tampered_jar_reports_verification_failed() {
     let dir = test_dir("tampered");
     let (jar, fingerprint) = signed_jar("tampered-key", "signer");
     let (url, server) = serve_artifact(jar).await;
-    seed_store(&dir, &fingerprint, Some(&url));
+    seed_store(dir.path(), &fingerprint, Some(&url));
 
-    let (code, stdout, _) = install(&dir, true, false, rejecting_verification_factory()).await;
+    let (code, stdout, _) =
+        install(dir.path(), true, false, rejecting_verification_factory()).await;
     server.abort();
 
     assert_eq!(code, 1);
@@ -611,8 +616,8 @@ async fn a_tampered_jar_reports_verification_failed() {
             .as_str()
             .is_some_and(|m| m.contains("failed verification"))
     );
-    assert!(no_staging_files(&dir));
-    assert!(no_published_jar(&dir));
+    assert!(no_staging_files(dir.path()));
+    assert!(no_published_jar(dir.path()));
 }
 
 struct FailingWriter;
@@ -632,11 +637,11 @@ async fn a_closed_stderr_still_produces_one_json_object() {
     let dir = test_dir("closed-stderr");
     let (jar, fingerprint) = signed_jar("closed-key", "signer");
     let (url, server) = serve_artifact(jar.clone()).await;
-    seed_store(&dir, &fingerprint, Some(&url));
+    seed_store(dir.path(), &fingerprint, Some(&url));
     let cli = Cli {
         json: true,
         yes: false,
-        data_dir: Some(dir.clone()),
+        data_dir: Some(dir.path().to_path_buf()),
         quiet: false,
         verbose: 0,
         no_color: false,
@@ -669,10 +674,10 @@ async fn human_output_goes_to_stdout_without_json() {
     let dir = test_dir("human");
     let (jar, fingerprint) = signed_jar("human-key", "signer");
     let (url, server) = serve_artifact(jar.clone()).await;
-    seed_store(&dir, &fingerprint, Some(&url));
+    seed_store(dir.path(), &fingerprint, Some(&url));
 
     let (code, stdout, stderr) = install(
-        &dir,
+        dir.path(),
         false,
         false,
         verifying_factory(digest_map(&jar, &[&fingerprint])),

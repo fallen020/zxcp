@@ -435,6 +435,29 @@ fn generated_man_page_lists_every_command() {
 }
 
 #[test]
+fn the_parsed_command_describes_every_top_level_argument() {
+    let mut command = Cli::command();
+    command.build();
+    let options: Vec<_> = command.get_arguments().map(clap::Arg::get_id).collect();
+
+    assert_eq!(
+        options,
+        [
+            "json",
+            "data_dir",
+            "yes",
+            "quiet",
+            "verbose",
+            "no_color",
+            "no_progress",
+            "config",
+            "help",
+            "version"
+        ]
+    );
+}
+
+#[test]
 fn generated_man_page_matches_the_parsed_command() {
     let embedded = include_str!(concat!(env!("OUT_DIR"), "/zxcp.1"));
     let mut rendered = Vec::new();

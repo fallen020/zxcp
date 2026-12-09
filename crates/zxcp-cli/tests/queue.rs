@@ -2,6 +2,7 @@
 
 //! Queue scheduling observed through CLI dispatch: source overlap, exit codes and resume.
 
+mod common;
 #[path = "../../zxcp-bridge/tests/common/respond.rs"]
 mod respond;
 
@@ -10,7 +11,7 @@ use std::os::unix::fs::symlink;
 use std::{
     collections::HashMap,
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -35,12 +36,8 @@ use zxcp_ext::{ExtensionRecord, Repository, SourceRecord, Store, store::Installe
 const FINGERPRINT: &str = "9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d671a5a75d4da2";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nqueued page";
 
-fn test_dir(name: &str) -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("zxcp-queue-{}-{id}-{name}", std::process::id()));
-    fs::create_dir_all(&dir).expect("create test directory");
-    dir
+fn test_dir(name: &str) -> tempfile::TempDir {
+    common::test_dir(&format!("queue-{name}"))
 }
 
 #[derive(Clone)]
@@ -72,10 +69,10 @@ impl Spec {
     }
 }
 
-fn seed(dir: &Path, specs: &[Spec]) {
-    let mut store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+fn seed(data_dir: &Path, specs: &[Spec]) {
+    let mut store = Store::open(data_dir.join("zxcp.sqlite3")).expect("open database");
     for (index, spec) in specs.iter().enumerate() {
-        let jar = dir.join(&spec.jar_path);
+        let jar = data_dir.join(&spec.jar_path);
         fs::write(&jar, b"fixture artifact").expect("write fixture artifact");
         let package = format!("dev.example.source{}", index + 1);
         store
@@ -289,17 +286,17 @@ async fn three_sources_run_at_the_same_time() {
     }
     let (base, server) = image_server(routes, Some(Arc::clone(&barrier))).await;
     let specs: Vec<_> = (0..3).map(|index| Spec::new(index, &base, true)).collect();
-    seed(&dir, &specs);
+    seed(dir.path(), &specs);
     {
-        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         for spec in &specs {
             store
                 .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
                 .expect("queue chapter");
         }
     }
-    let output = dir.join("out");
-    let (code, stdout, stderr) = run(queue_run(&dir, &output), factory(&base, specs)).await;
+    let output = dir.path().join("out");
+    let (code, stdout, stderr) = run(queue_run(dir.path(), &output), factory(&base, specs)).await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
@@ -323,17 +320,17 @@ async fn a_mixed_run_exits_three_and_lists_the_failed_item() {
     let mut bad = Spec::new(1, &base, false);
     bad.thumbnail.clear();
     let specs = vec![good, bad.clone()];
-    seed(&dir, &specs);
+    seed(dir.path(), &specs);
     {
-        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         for spec in &specs {
             store
                 .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
                 .expect("queue chapter");
         }
     }
-    let output = dir.join("out");
-    let (code, stdout, stderr) = run(queue_run(&dir, &output), factory(&base, specs)).await;
+    let output = dir.path().join("out");
+    let (code, stdout, stderr) = run(queue_run(dir.path(), &output), factory(&base, specs)).await;
     server.abort();
 
     assert_eq!(code, 3, "stderr: {stderr}, stdout: {stdout}");
@@ -356,15 +353,16 @@ async fn an_all_failed_run_exits_one() {
     let (base, server) = image_server(HashMap::new(), None).await;
     let mut spec = Spec::new(0, &base, false);
     spec.thumbnail.clear();
-    seed(&dir, std::slice::from_ref(&spec));
+    seed(dir.path(), std::slice::from_ref(&spec));
     {
-        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         store
             .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
             .expect("queue chapter");
     }
-    let output = dir.join("out");
-    let (code, stdout, stderr) = run(queue_run(&dir, &output), factory(&base, vec![spec])).await;
+    let output = dir.path().join("out");
+    let (code, stdout, stderr) =
+        run(queue_run(dir.path(), &output), factory(&base, vec![spec])).await;
     server.abort();
 
     assert_eq!(code, 1, "stderr: {stderr}, stdout: {stdout}");
@@ -384,8 +382,9 @@ async fn an_unfinished_job_resumes_its_staged_page() {
     let (base, server) =
         image_server_with_counter(routes, Arc::clone(&calls), "/page-0.bin".to_owned()).await;
     let spec = Spec::new(0, &base, true);
-    seed(&dir, std::slice::from_ref(&spec));
+    seed(dir.path(), std::slice::from_ref(&spec));
     let series = dir
+        .path()
         .join("out")
         .join(spec.name.clone())
         .join("Series Source 1");
@@ -394,7 +393,7 @@ async fn an_unfinished_job_resumes_its_staged_page() {
     fs::write(staging.join("001.png"), PNG).expect("write staged page");
 
     let job_id = {
-        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         let id = store
             .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
             .expect("queue chapter");
@@ -414,7 +413,7 @@ async fn an_unfinished_job_resumes_its_staged_page() {
     };
 
     let (code, stdout, stderr) = run(
-        queue_run(&dir, &dir.join("out")),
+        queue_run(dir.path(), &dir.path().join("out")),
         factory(&base, vec![spec]),
     )
     .await;
@@ -426,7 +425,7 @@ async fn an_unfinished_job_resumes_its_staged_page() {
     assert_eq!(data["job"], job_id);
     assert_eq!(calls.load(Ordering::SeqCst), 0, "staged page was refetched");
     assert!(!staging.exists());
-    let store = Store::open(dir.join("zxcp.sqlite3")).expect("reopen database");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     let job = store
         .find_job(job_id)
         .expect("read job")
@@ -440,7 +439,14 @@ async fn an_unfinished_job_resumes_its_staged_page() {
     let file = fs::File::open(cbz).expect("open CBZ");
     let mut archive = ZipArchive::new(file).expect("read CBZ");
     let names: Vec<_> = (0..archive.len())
-        .map(|index| archive.by_index(index).expect("entry").name().to_owned())
+        .map(|index| {
+            archive
+                .by_index(index)
+                .expect("entry")
+                .name()
+                .expect("entry name")
+                .into_owned()
+        })
         .collect();
     assert_eq!(names, ["001.png", "ComicInfo.xml"]);
 }
@@ -530,9 +536,9 @@ async fn chapters_of_one_source_run_sequentially() {
     .await;
     let spec = Spec::new(0, &base, true);
     let second_chapter = format!("{}/2", spec.series_url);
-    seed(&dir, std::slice::from_ref(&spec));
+    seed(dir.path(), std::slice::from_ref(&spec));
     {
-        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         store
             .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
             .expect("queue first chapter");
@@ -580,8 +586,8 @@ async fn chapters_of_one_source_run_sequentially() {
         }),
         None,
     );
-    let output = dir.join("out");
-    let run = run(queue_run(&dir, &output), factory);
+    let output = dir.path().join("out");
+    let run = run(queue_run(dir.path(), &output), factory);
     tokio::pin!(run);
     tokio::select! {
         _ = &mut run => panic!("download finished before the first page request"),
@@ -821,9 +827,9 @@ async fn two_chapters_share_one_five_page_limit() {
     .await;
     let spec = Spec::new(0, &base, true);
     let second = format!("{}/2", spec.series_url);
-    seed(&dir, std::slice::from_ref(&spec));
+    seed(dir.path(), std::slice::from_ref(&spec));
     {
-        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         store
             .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
             .expect("queue first chapter");
@@ -831,9 +837,9 @@ async fn two_chapters_share_one_five_page_limit() {
             .insert_job(&second, &spec.series_url, &spec.name)
             .expect("queue second chapter");
     }
-    let output = dir.join("out");
+    let output = dir.path().join("out");
     let task = run(
-        queue_run(&dir, &output),
+        queue_run(dir.path(), &output),
         multi_page_factory(&base, &spec, &[second]),
     );
     tokio::pin!(task);
@@ -912,18 +918,18 @@ async fn a_failed_rpc_keeps_the_other_chapters_in_the_same_run() {
     let good = Spec::new(0, &base, true);
     let bad = Spec::new(1, &base, true);
     let specs = vec![good.clone(), bad.clone()];
-    seed(&dir, &specs);
+    seed(dir.path(), &specs);
     {
-        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         for spec in &specs {
             store
                 .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
                 .expect("queue chapter");
         }
     }
-    let output = dir.join("out");
+    let output = dir.path().join("out");
     let (code, stdout, stderr) = run(
-        queue_run(&dir, &output),
+        queue_run(dir.path(), &output),
         rejected_pages_factory(&base, specs, &bad.chapter_url),
     )
     .await;
@@ -984,16 +990,16 @@ async fn a_usable_thumbnail_does_not_need_the_fallback_page_list() {
     )
     .await;
     let spec = Spec::new(0, &base, true);
-    seed(&dir, std::slice::from_ref(&spec));
+    seed(dir.path(), std::slice::from_ref(&spec));
     {
-        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         store
             .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
             .expect("queue chapter");
     }
-    let output = dir.join("out");
+    let output = dir.path().join("out");
     let (code, stdout, stderr) = run(
-        queue_run(&dir, &output),
+        queue_run(dir.path(), &output),
         failing_fallback_factory(&base, &spec),
     )
     .await;
@@ -1001,6 +1007,7 @@ async fn a_usable_thumbnail_does_not_need_the_fallback_page_list() {
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
     let cover = dir
+        .path()
         .join("out")
         .join("Source 1")
         .join("Series Source 1")
@@ -1023,11 +1030,15 @@ async fn two_sources_with_the_same_name_both_run() {
     first.name = "Same Source".to_owned();
     second.name = first.name.clone();
     let specs = vec![first.clone(), second.clone()];
-    seed(&dir, &specs);
+    seed(dir.path(), &specs);
     {
-        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         for spec in &specs {
-            let jar = dir.join(&spec.jar_path).to_string_lossy().into_owned();
+            let jar = dir
+                .path()
+                .join(&spec.jar_path)
+                .to_string_lossy()
+                .into_owned();
             store
                 .insert_job_with_source(
                     &spec.chapter_url,
@@ -1039,8 +1050,8 @@ async fn two_sources_with_the_same_name_both_run() {
                 .expect("queue chapter with source identity");
         }
     }
-    let output = dir.join("out");
-    let (code, stdout, stderr) = run(queue_run(&dir, &output), factory(&base, specs)).await;
+    let output = dir.path().join("out");
+    let (code, stdout, stderr) = run(queue_run(dir.path(), &output), factory(&base, specs)).await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
@@ -1066,7 +1077,7 @@ async fn retry_delays_are_validated_and_configurable() {
 
     let dir = test_dir("invalid-delays");
     let (code, stdout, _) = run(
-        queue_run_with_delays(&dir, &dir.join("out"), "0"),
+        queue_run_with_delays(dir.path(), &dir.path().join("out"), "0"),
         respond::responding_factory(vec![], None),
     )
     .await;
@@ -1086,16 +1097,16 @@ async fn a_custom_retry_schedule_is_passed_to_the_pipeline() {
     )
     .await;
     let spec = Spec::new(0, &base, true);
-    seed(&dir, std::slice::from_ref(&spec));
+    seed(dir.path(), std::slice::from_ref(&spec));
     {
-        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         store
             .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
             .expect("queue chapter");
     }
-    let output = dir.join("out");
+    let output = dir.path().join("out");
     let (code, stdout, stderr) = run(
-        queue_run_with_delays(&dir, &output, "1,2,3"),
+        queue_run_with_delays(dir.path(), &output, "1,2,3"),
         factory(&base, vec![spec]),
     )
     .await;
@@ -1135,9 +1146,14 @@ async fn a_rerun_reuses_the_staging_left_by_a_finished_job() {
     let (base, server) =
         image_server_with_counter(routes, Arc::clone(&calls), "/page-0.bin".to_owned()).await;
     let spec = Spec::new(0, &base, true);
-    let jar = dir.join(&spec.jar_path).to_string_lossy().into_owned();
-    seed(&dir, std::slice::from_ref(&spec));
+    let jar = dir
+        .path()
+        .join(&spec.jar_path)
+        .to_string_lossy()
+        .into_owned();
+    seed(dir.path(), std::slice::from_ref(&spec));
     let series = dir
+        .path()
         .join("out")
         .join(spec.name.clone())
         .join("Series Source 1");
@@ -1145,7 +1161,7 @@ async fn a_rerun_reuses_the_staging_left_by_a_finished_job() {
     fs::create_dir_all(&staging).expect("create staging directory");
     fs::write(staging.join("001.png"), PNG).expect("write staged page");
     {
-        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         let id = store
             .insert_job_with_source(
                 &spec.chapter_url,
@@ -1163,9 +1179,9 @@ async fn a_rerun_reuses_the_staging_left_by_a_finished_job() {
             .expect("finish first job without cleanup");
     }
 
-    let output = dir.join("out");
+    let output = dir.path().join("out");
     let (code, stdout, stderr) = run(
-        url_run(&dir, &output, &spec.chapter_url, &spec.source_id),
+        url_run(dir.path(), &output, &spec.chapter_url, &spec.source_id),
         factory(&base, vec![spec]),
     )
     .await;
@@ -1191,8 +1207,9 @@ async fn a_cover_failure_does_not_duplicate_the_archive_on_rerun() {
     )
     .await;
     let spec = Spec::new(0, &base, true);
-    seed(&dir, std::slice::from_ref(&spec));
+    seed(dir.path(), std::slice::from_ref(&spec));
     let series = dir
+        .path()
         .join("out")
         .join(spec.name.clone())
         .join("Series Source 1");
@@ -1200,9 +1217,9 @@ async fn a_cover_failure_does_not_duplicate_the_archive_on_rerun() {
     let cover = series.join("cover.gif");
     symlink("/proc/self/no-such-target", &cover).expect("create broken cover link");
 
-    let output = dir.join("out");
+    let output = dir.path().join("out");
     let (code, stdout, _) = run(
-        url_run(&dir, &output, &spec.chapter_url, &spec.source_id),
+        url_run(dir.path(), &output, &spec.chapter_url, &spec.source_id),
         factory(&base, vec![spec.clone()]),
     )
     .await;
@@ -1217,8 +1234,11 @@ async fn a_cover_failure_does_not_duplicate_the_archive_on_rerun() {
         0
     );
 
-    let (code, stdout, stderr) =
-        run(queue_run(&dir, &output), factory(&base, vec![spec.clone()])).await;
+    let (code, stdout, stderr) = run(
+        queue_run(dir.path(), &output),
+        factory(&base, vec![spec.clone()]),
+    )
+    .await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
@@ -1308,15 +1328,16 @@ async fn notices_emitted_during_source_discovery_reach_stderr() {
     )
     .await;
     let spec = Spec::new(0, &base, true);
-    seed(&dir, std::slice::from_ref(&spec));
+    seed(dir.path(), std::slice::from_ref(&spec));
     {
-        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         store
             .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
             .expect("queue chapter");
     }
-    let output = dir.join("out");
-    let (code, stdout, stderr) = run(queue_run(&dir, &output), noisy_factory(&base, &spec)).await;
+    let output = dir.path().join("out");
+    let (code, stdout, stderr) =
+        run(queue_run(dir.path(), &output), noisy_factory(&base, &spec)).await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
@@ -1352,10 +1373,14 @@ async fn a_source_rename_between_queue_and_run_keeps_one_group() {
     let queued_name = spec.name.clone();
     let catalog_name = "Renamed Source".to_owned();
     let second_chapter = format!("{}/2", spec.series_url);
-    let jar = dir.join(&spec.jar_path).to_string_lossy().into_owned();
-    seed(&dir, std::slice::from_ref(&spec));
+    let jar = dir
+        .path()
+        .join(&spec.jar_path)
+        .to_string_lossy()
+        .into_owned();
+    seed(dir.path(), std::slice::from_ref(&spec));
     {
-        let store = Store::open(dir.join("zxcp.sqlite3")).expect("open database");
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         store
             .insert_job_with_source(
                 &spec.chapter_url,
@@ -1417,8 +1442,8 @@ async fn a_source_rename_between_queue_and_run_keeps_one_group() {
         None,
     );
 
-    let output = dir.join("out");
-    let task = run(queue_run(&dir, &output), factory);
+    let output = dir.path().join("out");
+    let task = run(queue_run(dir.path(), &output), factory);
     tokio::pin!(task);
     tokio::select! {
         result = &mut task => panic!("download finished before the first page request: {result:?}"),

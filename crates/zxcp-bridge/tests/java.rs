@@ -66,6 +66,10 @@ fn sources(
     )
 }
 
+fn java_name() -> &'static str {
+    if cfg!(windows) { "java.exe" } else { "java" }
+}
+
 fn write_manifest(data_dir: &Path, directory: &str) {
     let jre_dir = data_dir.join("jre");
     std::fs::create_dir_all(&jre_dir).expect("create jre directory");
@@ -128,7 +132,8 @@ async fn explicit_java_override_wins() {
 #[tokio::test]
 async fn java_home_wins_when_no_override_is_set() {
     let data_dir = TempDir::new().expect("data directory");
-    let home_java = PathBuf::from("/home/jdk-21/bin/java");
+    let home_java = PathBuf::from("/home/jdk-21").join("bin").join(java_name());
+    let path_java = PathBuf::from("/usr/bin").join(java_name());
     let sources = sources(
         None,
         Some(Path::new("/home/jdk-21")),
@@ -137,7 +142,7 @@ async fn java_home_wins_when_no_override_is_set() {
     );
     let probe = FakeProbe::new(&[
         (&home_java, "openjdk version \"21.0.13\""),
-        (Path::new("/usr/bin/java"), "openjdk version \"21.0.13\""),
+        (&path_java, "openjdk version \"21.0.13\""),
     ]);
 
     assert_eq!(
@@ -150,11 +155,15 @@ async fn java_home_wins_when_no_override_is_set() {
 async fn managed_java_wins_over_path() {
     let data_dir = TempDir::new().expect("data directory");
     write_manifest(data_dir.path(), "jdk-21.0.13_11");
-    let managed = data_dir.path().join("jre/jdk-21.0.13_11/bin/java");
+    let managed = data_dir
+        .path()
+        .join("jre/jdk-21.0.13_11/bin")
+        .join(java_name());
+    let path_java = PathBuf::from("/usr/bin").join(java_name());
     let sources = sources(None, None, &[Path::new("/usr/bin")], data_dir.path());
     let probe = FakeProbe::new(&[
         (&managed, "openjdk version \"21.0.13\""),
-        (Path::new("/usr/bin/java"), "openjdk version \"21.0.13\""),
+        (&path_java, "openjdk version \"21.0.13\""),
     ]);
 
     assert_eq!(
@@ -166,9 +175,9 @@ async fn managed_java_wins_over_path() {
 #[tokio::test]
 async fn path_java_is_the_last_resort() {
     let data_dir = TempDir::new().expect("data directory");
-    let path_java = Path::new("/usr/bin/java");
+    let path_java = PathBuf::from("/usr/bin").join(java_name());
     let sources = sources(None, None, &[Path::new("/usr/bin")], data_dir.path());
-    let probe = FakeProbe::new(&[(path_java, "openjdk version \"21.0.13\"")]);
+    let probe = FakeProbe::new(&[(&path_java, "openjdk version \"21.0.13\"")]);
 
     assert_eq!(
         resolve_java(&sources, &probe).await.expect("resolve java"),
@@ -180,6 +189,8 @@ async fn path_java_is_the_last_resort() {
 async fn explicit_java_below_21_is_rejected_without_fallback() {
     let data_dir = TempDir::new().expect("data directory");
     let old_java = Path::new("/override/bin/java");
+    let home_java = PathBuf::from("/home/jdk-21").join("bin").join(java_name());
+    let path_java = PathBuf::from("/usr/bin").join(java_name());
     let sources = sources(
         Some(old_java),
         Some(Path::new("/home/jdk-21")),
@@ -188,11 +199,8 @@ async fn explicit_java_below_21_is_rejected_without_fallback() {
     );
     let probe = FakeProbe::new(&[
         (old_java, "openjdk version \"17.0.9\""),
-        (
-            Path::new("/home/jdk-21/bin/java"),
-            "openjdk version \"21.0.13\"",
-        ),
-        (Path::new("/usr/bin/java"), "openjdk version \"25.0.1\""),
+        (&home_java, "openjdk version \"21.0.13\""),
+        (&path_java, "openjdk version \"25.0.1\""),
     ]);
 
     assert!(matches!(
@@ -207,18 +215,18 @@ async fn explicit_java_below_21_is_rejected_without_fallback() {
 async fn every_candidate_is_probed_before_reporting_no_suitable_java() {
     let data_dir = TempDir::new().expect("data directory");
     write_manifest(data_dir.path(), "jdk-17");
-    let managed = data_dir.path().join("jre/jdk-17/bin/java");
-    let path_java = Path::new("/usr/bin/java");
+    let managed = data_dir.path().join("jre/jdk-17/bin").join(java_name());
+    let path_java = PathBuf::from("/usr/bin").join(java_name());
     let sources = sources(None, None, &[Path::new("/usr/bin")], data_dir.path());
     let probe = FakeProbe::new(&[
         (&managed, "openjdk version \"17.0.9\""),
-        (path_java, "java version \"1.8.0_301\""),
+        (&path_java, "java version \"1.8.0_301\""),
     ]);
 
     let error = resolve_java(&sources, &probe)
         .await
         .expect_err("all candidates are old");
-    assert_eq!(probe.seen(), vec![managed.clone(), path_java.to_path_buf()]);
+    assert_eq!(probe.seen(), vec![managed.clone(), path_java.clone()]);
     assert!(error.to_string().contains("17"));
     assert!(error.to_string().contains('8'));
 }
