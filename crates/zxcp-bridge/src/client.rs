@@ -27,7 +27,10 @@ use crate::{
     error::BridgeError,
     frame::FrameReader,
     process::BoxedTransport,
-    source::{MangasPage, Page, PageList, SearchFilter, SeriesUpdate, SourceInfo},
+    source::{
+        FilterDefinition, MangasPage, Page, PageList, PreferenceScreenInfo, SearchFilter,
+        SeriesUpdate, SourceInfo,
+    },
 };
 
 /// Page list wire form. Older bridges return a bare array. Newer bridges
@@ -71,6 +74,11 @@ fn operation_label(method: &str) -> String {
         "getSearchManga" => "search",
         "getMangaUpdate" => "series details",
         "getPageList" => "page list",
+        "getFilterList" => "filter definitions",
+        "getImageUrl" => "image URL",
+        "getPreferenceScreen" => "preference screen",
+        "getPreferences" => "preference values",
+        "setPreference" => "store preference",
         other => other,
     }
     .to_owned()
@@ -499,6 +507,137 @@ impl BridgeClient {
                 headers: std::collections::BTreeMap::new(),
             },
         })
+    }
+
+    /// Requests the filter definitions published by one Source.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport or protocol error when the Source fails.
+    pub async fn get_filter_list(
+        &self,
+        path: &Path,
+        source_id: &str,
+    ) -> Result<Vec<FilterDefinition>, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct FiltersResult {
+            filters: Vec<FilterDefinition>,
+        }
+        let result: FiltersResult = self
+            .request_typed(
+                "getFilterList",
+                json!({
+                    "jarPath": path.to_string_lossy(),
+                    "sourceId": source_id,
+                }),
+            )
+            .await?;
+        Ok(result.filters)
+    }
+
+    /// Asks one Source to resolve the image URL of one Page.
+    ///
+    /// Returns an empty string when the extension supplies no override.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport or protocol error when the Source fails.
+    pub async fn get_image_url(
+        &self,
+        path: &Path,
+        source_id: &str,
+        page: &Page,
+    ) -> Result<String, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct ImageUrlResult {
+            #[serde(rename = "imageUrl")]
+            image_url: String,
+        }
+        let result: ImageUrlResult = self
+            .request_typed(
+                "getImageUrl",
+                json!({
+                    "jarPath": path.to_string_lossy(),
+                    "sourceId": source_id,
+                    "url": page.url,
+                    "index": page.index,
+                    "imageUrl": page.image_url,
+                }),
+            )
+            .await?;
+        Ok(result.image_url)
+    }
+
+    /// Requests the recorded preference screen of one Source.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport or protocol error when the Source fails.
+    pub async fn get_preference_screen(
+        &self,
+        path: &Path,
+        source_id: &str,
+    ) -> Result<PreferenceScreenInfo, BridgeError> {
+        self.request_typed(
+            "getPreferenceScreen",
+            json!({
+                "jarPath": path.to_string_lossy(),
+                "sourceId": source_id,
+            }),
+        )
+        .await
+    }
+
+    /// Returns the stored preference values of one Source package.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport or protocol error when the host fails.
+    pub async fn get_preferences(
+        &self,
+        path: &Path,
+        source_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, Value>, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct PreferencesResult {
+            values: std::collections::BTreeMap<String, Value>,
+        }
+        let result: PreferencesResult = self
+            .request_typed(
+                "getPreferences",
+                json!({
+                    "jarPath": path.to_string_lossy(),
+                    "sourceId": source_id,
+                }),
+            )
+            .await?;
+        Ok(result.values)
+    }
+
+    /// Stores one preference value for one Source package.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport or protocol error when the host fails.
+    pub async fn set_preference(
+        &self,
+        path: &Path,
+        source_id: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<(), BridgeError> {
+        let _result: Value = self
+            .request_typed(
+                "setPreference",
+                json!({
+                    "jarPath": path.to_string_lossy(),
+                    "sourceId": source_id,
+                    "key": key,
+                    "value": value,
+                }),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn request_typed<T: DeserializeOwned>(

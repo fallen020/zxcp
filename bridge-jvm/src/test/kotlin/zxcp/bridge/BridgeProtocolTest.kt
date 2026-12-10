@@ -7,6 +7,8 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.io.ByteArrayOutputStream
 import java.lang.reflect.InvocationTargetException
 import java.nio.file.Files
@@ -41,7 +43,11 @@ class BridgeProtocolTest {
         val directory = tempDir("manifest")
         try {
             val jar = manifestJar(directory, "2.0")
-            val params = """{"protocolVersion":1,"extensionJar":"$jar"}"""
+            val params =
+                buildJsonObject {
+                    put("protocolVersion", JsonPrimitive(1))
+                    put("extensionJar", JsonPrimitive(jar.toString()))
+                }.toString()
             val response = exchange(request(1, "initialize", params)).single()
 
             assertTrue(
@@ -139,7 +145,11 @@ class BridgeProtocolTest {
         try {
             val jar = directory.resolve("extension.jar")
             jar.toFile().writeBytes(byteArrayOf(1, 2, 3, 4))
-            val params = """{"protocolVersion":1,"extensionJar":"$jar"}"""
+            val params =
+                buildJsonObject {
+                    put("protocolVersion", JsonPrimitive(1))
+                    put("extensionJar", JsonPrimitive(jar.toString()))
+                }.toString()
             val response = exchange(request(1, "initialize", params)).single()
             val message = text(response, "error", "message")
 
@@ -209,10 +219,11 @@ class BridgeProtocolTest {
     }
 
     @Test
-    fun `reserved preference methods report that they are reserved`() {
+    fun `preference reads require a jar path`() {
         val response = exchange(request(1, "getPreferences")).single()
 
-        assertTrue(text(response, "error", "message").contains("reserved"))
+        val message = text(response, "error", "message")
+        assertTrue(message.contains("sourceId is required"), message)
     }
 
     @Test

@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import org.gradle.api.artifacts.type.ArtifactTypeDefinition
 import org.gradle.api.tasks.SourceSetContainer
 import org.gradle.jvm.tasks.Jar
 import org.gradle.kotlin.dsl.getByType
-import java.util.zip.ZipFile
 
 plugins {
     kotlin("jvm") version "2.4.10"
@@ -20,40 +18,10 @@ version = "0.1.0"
 sourceSets {
     create("fixture")
     create("integrationTest")
+    create("probe")
 }
 
 configurations["integrationTestImplementation"].extendsFrom(configurations["runtimeClasspath"])
-
-val sourceApi by configurations.creating {
-    isCanBeConsumed = false
-    isCanBeResolved = true
-    attributes.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, "aar")
-}
-
-val extractedApi = layout.buildDirectory.file("source-api/classes.jar")
-
-val extractSourceApi =
-    tasks.register("extractSourceApi") {
-        description = "Extracts the compile-only source API classes from its published AAR."
-        group = "build"
-        inputs.files(sourceApi)
-        outputs.file(extractedApi)
-        doLast {
-            val archive =
-                sourceApi.files.firstOrNull { it.name.endsWith(".aar") }
-                    ?: error("source API artifact was not published as an AAR")
-            val destination = extractedApi.get().asFile
-            destination.parentFile.mkdirs()
-            ZipFile(archive).use { zip ->
-                val entry =
-                    zip.getEntry("classes.jar")
-                        ?: error("source API archive has no classes.jar: ${archive.name}")
-                zip.getInputStream(entry).use { input ->
-                    destination.outputStream().use { output -> input.copyTo(output) }
-                }
-            }
-        }
-    }
 
 dependencies {
     implementation(project(":api"))
@@ -64,23 +32,25 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:5.5.0")
     implementation("com.squareup.okhttp3:okhttp-zstd:5.5.0")
     implementation("org.jsoup:jsoup:1.23.1")
-    implementation("com.github.mihonapp:injekt:91edab2317")
 
     testImplementation(kotlin("test"))
-    sourceApi("com.github.mihonapp:tachiyomix:1.6.0@aar")
-    "fixtureCompileOnly"(files(extractedApi))
-    "fixtureCompileOnly"(project(":standins"))
+    testImplementation("io.reactivex:rxjava:1.3.8")
+    "fixtureCompileOnly"(project(":api"))
     "fixtureCompileOnly"("org.jetbrains.kotlin:kotlin-stdlib:2.4.0")
     "fixtureCompileOnly"("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     "fixtureCompileOnly"("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
 
+    "probeCompileOnly"(project(":api"))
+    "probeCompileOnly"("org.jetbrains.kotlin:kotlin-stdlib:2.4.0")
+    "probeCompileOnly"("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
+    "probeCompileOnly"("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
+    "probeCompileOnly"("io.reactivex:rxjava:1.3.8")
+    "probeCompileOnly"("com.squareup.okhttp3:okhttp:5.5.0")
+    "probeCompileOnly"("org.jsoup:jsoup:1.23.1")
+
     "integrationTestImplementation"(sourceSets.main.get().output)
     "integrationTestImplementation"("org.jetbrains.kotlin:kotlin-test-junit5:2.4.10")
     "integrationTestImplementation"("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
-}
-
-tasks.named("compileFixtureKotlin") {
-    dependsOn(extractSourceApi)
 }
 
 kotlin {
@@ -117,8 +87,15 @@ val integrationTestTask =
                 .dir("fixtures")
                 .asFile.absolutePath,
         )
+        systemProperty(
+            "zxcp.probe.dir",
+            layout.buildDirectory
+                .dir("fixtures")
+                .get()
+                .asFile.absolutePath,
+        )
         shouldRunAfter(tasks.test)
-        dependsOn("bridgeJar")
+        dependsOn("bridgeJar", "probeHookJar", "probeFactoryJar", "probeParsedJar")
         useJUnitPlatform()
     }
 
@@ -173,4 +150,31 @@ val fixtureJar =
         from(sourceSets["fixture"].output)
         from("src/fixture/AndroidManifest.xml")
         dependsOn(tasks.named("fixtureClasses"))
+    }
+
+val probeHookJar =
+    tasks.register<Jar>("probeHookJar") {
+        archiveFileName.set("probe-hook.jar")
+        destinationDirectory.set(layout.buildDirectory.dir("fixtures"))
+        from(sourceSets["probe"].output) { include("probe/**") }
+        from("src/probe/AndroidManifest-hook.xml") { rename { "AndroidManifest.xml" } }
+        dependsOn(tasks.named("probeClasses"))
+    }
+
+val probeParsedJar =
+    tasks.register<Jar>("probeParsedJar") {
+        archiveFileName.set("probe-parsed.jar")
+        destinationDirectory.set(layout.buildDirectory.dir("fixtures"))
+        from(sourceSets["probe"].output) { include("probeparsed/**") }
+        from("src/probe/AndroidManifest-parsed.xml") { rename { "AndroidManifest.xml" } }
+        dependsOn(tasks.named("probeClasses"))
+    }
+
+val probeFactoryJar =
+    tasks.register<Jar>("probeFactoryJar") {
+        archiveFileName.set("probe-factory.jar")
+        destinationDirectory.set(layout.buildDirectory.dir("fixtures"))
+        from(sourceSets["probe"].output) { include("probefactory/**") }
+        from("src/probe/AndroidManifest-factory.xml") { rename { "AndroidManifest.xml" } }
+        dependsOn(tasks.named("probeClasses"))
     }

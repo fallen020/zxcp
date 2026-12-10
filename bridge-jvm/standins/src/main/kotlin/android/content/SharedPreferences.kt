@@ -2,7 +2,17 @@
 
 package android.content
 
+import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
+import java.nio.channels.OverlappingFileLockException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.Properties
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.LockSupport
 
 /** Key-value settings store extensions read their defaults from. */
 interface SharedPreferences {
@@ -103,9 +113,15 @@ interface SharedPreferences {
     }
 }
 
-/** Thread-safe in-memory [SharedPreferences] used by the stand-ins. */
-class InMemorySharedPreferences : SharedPreferences {
+/** Thread-safe preferences, optionally backed by one file on disk. */
+class InMemorySharedPreferences(
+    private val backingFile: File? = null,
+) : SharedPreferences {
     private val values = ConcurrentHashMap<String, Any>()
+
+    init {
+        backingFile?.let { loadFrom(it, values) }
+    }
 
     override fun getAll(): MutableMap<String, *> = synchronized(values) { values.toMutableMap() }
 
@@ -114,36 +130,58 @@ class InMemorySharedPreferences : SharedPreferences {
     override fun getString(
         key: String,
         defValue: String?,
-    ): String? = synchronized(values) { values[key] as? String ?: defValue }
+    ): String? =
+        synchronized(values) {
+            val stored = values[key] ?: return defValue
+            stored as? String ?: throw ClassCastException("preference $key does not hold a String")
+        }
 
     override fun getStringSet(
         key: String,
         defValues: MutableSet<String>?,
     ): MutableSet<String>? =
         synchronized(values) {
-            val stored = values[key] as? Set<*> ?: return defValues
-            stored.filterIsInstance<String>().toMutableSet()
+            val stored = values[key] ?: return defValues
+            val set =
+                stored as? Set<*> ?: throw ClassCastException("preference $key does not hold a string set")
+            set.filterIsInstance<String>().toMutableSet()
         }
 
     override fun getInt(
         key: String,
         defValue: Int,
-    ): Int = synchronized(values) { values[key] as? Int ?: defValue }
+    ): Int =
+        synchronized(values) {
+            val stored = values[key] ?: return defValue
+            stored as? Int ?: throw ClassCastException("preference $key does not hold a Int")
+        }
 
     override fun getLong(
         key: String,
         defValue: Long,
-    ): Long = synchronized(values) { values[key] as? Long ?: defValue }
+    ): Long =
+        synchronized(values) {
+            val stored = values[key] ?: return defValue
+            stored as? Long ?: throw ClassCastException("preference $key does not hold a Long")
+        }
 
     override fun getFloat(
         key: String,
         defValue: Float,
-    ): Float = synchronized(values) { values[key] as? Float ?: defValue }
+    ): Float =
+        synchronized(values) {
+            val stored = values[key] ?: return defValue
+            stored as? Float ?: throw ClassCastException("preference $key does not hold a Float")
+        }
 
     override fun getBoolean(
         key: String,
         defValue: Boolean,
-    ): Boolean = synchronized(values) { values[key] as? Boolean ?: defValue }
+    ): Boolean =
+        synchronized(values) {
+            val stored = values[key] ?: return defValue
+            stored as? Boolean ?: throw ClassCastException("preference $key does not hold a Boolean")
+        }
 
     override fun contains(key: String): Boolean = synchronized(values) { values.containsKey(key) }
 
@@ -201,10 +239,13 @@ class InMemorySharedPreferences : SharedPreferences {
             flush()
         }
 
-        override fun commit(): Boolean {
-            flush()
-            return true
-        }
+        override fun commit(): Boolean =
+            try {
+                flush()
+                true
+            } catch (_: IllegalStateException) {
+                false
+            }
 
         private fun stage(
             key: String,
@@ -217,16 +258,28 @@ class InMemorySharedPreferences : SharedPreferences {
 
         private fun flush() {
             synchronized(values) {
-                if (clearAll) {
-                    values.clear()
-                }
-                values.keys.removeAll(removed)
-                for ((key, value) in staged) {
-                    if (value == null) {
-                        values.remove(key)
+                withStoreLock {
+                    val merged = LinkedHashMap<String, Any>()
+                    val file = backingFile
+                    if (file != null) {
+                        loadFrom(file, merged)
                     } else {
-                        values[key] = value
+                        merged.putAll(values)
                     }
+                    if (clearAll) {
+                        merged.clear()
+                    }
+                    merged.keys.removeAll(removed)
+                    for ((key, value) in staged) {
+                        if (value == null) {
+                            merged.remove(key)
+                        } else {
+                            merged[key] = value
+                        }
+                    }
+                    persistLocked(merged)
+                    values.clear()
+                    values.putAll(merged)
                 }
                 staged.clear()
                 removed.clear()
@@ -234,4 +287,160 @@ class InMemorySharedPreferences : SharedPreferences {
             }
         }
     }
+
+    private fun loadFrom(
+        file: File,
+        target: MutableMap<String, Any>,
+    ) {
+        if (!file.isFile) {
+            return
+        }
+        val properties = Properties()
+        try {
+            file.inputStream().use { properties.load(it) }
+        } catch (error: IOException) {
+            throw IllegalStateException("cannot read preferences file ${file.path}: ${error.message}", error)
+        }
+        for (name in properties.stringPropertyNames()) {
+            val raw = properties.getProperty(name) ?: continue
+            target[name] = decodePreference(raw, file)
+        }
+    }
+
+    private fun persistLocked(snapshot: Map<String, Any>) {
+        val file = backingFile ?: return
+        val properties = Properties()
+        for ((key, value) in snapshot) {
+            properties.setProperty(key, encodePreference(value))
+        }
+        val directory = file.parentFile ?: File(".")
+        directory.mkdirs()
+        val temporary = File(directory, file.name + ".tmp-" + UUID.randomUUID().toString())
+        try {
+            temporary.outputStream().use { properties.store(it, null) }
+            moveIntoPlace(temporary, file)
+        } catch (error: IOException) {
+            temporary.delete()
+            throw IllegalStateException("cannot write preferences file ${file.path}: ${error.message}", error)
+        }
+    }
+
+    private fun withStoreLock(block: () -> Unit) {
+        val file = backingFile
+        if (file == null) {
+            block()
+            return
+        }
+        val directory = file.parentFile ?: File(".")
+        directory.mkdirs()
+        val lockFile = File(directory, file.name + ".lock")
+        try {
+            RandomAccessFile(lockFile, "rw").use { access ->
+                val channel = access.channel
+                val deadline = System.currentTimeMillis() + LOCK_WAIT_MS
+                while (true) {
+                    val lock =
+                        try {
+                            channel.tryLock()
+                        } catch (_: OverlappingFileLockException) {
+                            null
+                        }
+                    if (lock != null) {
+                        try {
+                            block()
+                        } finally {
+                            lock.release()
+                        }
+                        return
+                    }
+                    if (System.currentTimeMillis() >= deadline) {
+                        throw IllegalStateException("cannot lock preferences file ${file.path}")
+                    }
+                    LockSupport.parkNanos(LOCK_POLL_NS)
+                }
+            }
+        } catch (error: IOException) {
+            throw IllegalStateException("cannot lock preferences file ${file.path}: ${error.message}", error)
+        }
+    }
+
+    private companion object {
+        const val LOCK_WAIT_MS = 10_000L
+        const val LOCK_POLL_NS = 10_000_000L
+    }
+
+    private fun moveIntoPlace(
+        temporary: File,
+        target: File,
+    ) {
+        try {
+            Files.move(
+                temporary.toPath(),
+                target.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+}
+
+private fun encodePreference(value: Any): String =
+    when (value) {
+        is String -> "S:$value"
+        is Int -> "I:$value"
+        is Long -> "L:$value"
+        is Float -> "F:$value"
+        is Boolean -> "B:$value"
+        is Set<*> -> "SS:" + value.filterIsInstance<String>().joinToString("") { "${it.length}:$it" }
+        else -> "S:$value"
+    }
+
+private fun decodePreference(
+    raw: String,
+    file: File,
+): Any {
+    val tag = raw.substringBefore(':')
+    val payload = raw.substringAfter(':', "")
+
+    fun fail(reason: String): Nothing = throw IllegalStateException("cannot read preferences file ${file.path}: $reason")
+    return try {
+        when (tag) {
+            "S" -> payload
+            "I" -> payload.toInt()
+            "L" -> payload.toLong()
+            "F" -> payload.toFloat()
+            "B" -> payload.toBooleanStrict()
+            "SS" -> decodeStringSet(payload, file)
+            else -> fail("unsupported entry type $tag")
+        }
+    } catch (error: IllegalStateException) {
+        throw error
+    } catch (_: IllegalArgumentException) {
+        fail("malformed entry")
+    } catch (_: IndexOutOfBoundsException) {
+        fail("malformed entry")
+    }
+}
+
+private fun decodeStringSet(
+    payload: String,
+    file: File,
+): MutableSet<String> {
+    val result = mutableSetOf<String>()
+    var index = 0
+    while (index < payload.length) {
+        val separator = payload.indexOf(':', index)
+        if (separator < 0) {
+            throw IllegalStateException("cannot read preferences file ${file.path}: malformed string set")
+        }
+        val length =
+            payload.substring(index, separator).toIntOrNull()
+                ?: throw IllegalStateException("cannot read preferences file ${file.path}: malformed string set")
+        val start = separator + 1
+        result.add(payload.substring(start, start + length))
+        index = start + length
+    }
+    return result
 }

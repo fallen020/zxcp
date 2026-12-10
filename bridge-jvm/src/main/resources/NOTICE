@@ -9,3 +9,22 @@ okhttp-zstd, zstd-kmp, and zstd-kmp-okio (including the bundled native zstd
 libraries) are distributed under the Apache License, Version 2.0. Copyright
 2025 Square, Inc. The full licence text is published with the zstd-kmp
 project at https://github.com/square/zstd-kmp.
+
+RxJava 1 is distributed under the Apache License, Version 2.0. Copyright
+2012 Netflix, Inc. The full licence text is published with the RxJava
+project at https://github.com/ReactiveX/RxJava.
+
+Jsoup is distributed under the MIT License. Copyright (c) 2009-2026
+Jonathan Hedley. The full licence text is published with the Jsoup project
+at https://github.com/jhy/jsoup.
+
+The fetch bridging in the source stand-ins (Source and CatalogueSource in
+eu.kanade.tachiyomi.source, HttpSource and ParsedHttpSource in
+eu.kanade.tachiyomi.source.online, and RequestsKt, OkHttpExtensionsKt, and
+JsoupExtensionsKt in eu.kanade.tachiyomi.network and
+eu.kanade.tachiyomi.util) is adapted from the tachiyomix 1.6.0 library
+published by the Mihon Open Source Project, distributed under the Apache
+License, Version 2.0 (https://github.com/mihonapp/tachiyomix). Those
+portions remain under the Apache License, Version 2.0 inside this
+GPL-3.0-or-later project. The full licence text is published with that
+project.

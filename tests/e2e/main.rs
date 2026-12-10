@@ -263,7 +263,7 @@ fn source_page_count(
                         )
                         .await
                         .map_err(|error| zxcp_bridge::BridgeError::Java(error.to_string()))?;
-                        zxcp_bridge::spawn_bridge(&java).await
+                        zxcp_bridge::spawn_bridge(&java, Some(&dir)).await
                     })
                 });
                 let mut session = zxcp_bridge::BridgeSession::new(factory);

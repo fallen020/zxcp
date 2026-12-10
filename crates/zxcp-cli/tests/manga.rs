@@ -468,3 +468,116 @@ async fn an_empty_store_reports_that_no_source_is_available() {
             .is_some_and(|m| m.contains("no source is available"))
     );
 }
+
+const FILTERS: &str = r#"{"filters":[
+    {"name":"Author","kind":"text","value":"Smith"},
+    {"name":"Order","kind":"sort","values":["Latest","Oldest"],"value":{"index":1,"ascending":false}}
+]}"#;
+const SCREEN: &str = r#"{"configured":true,"preferences":[
+    {"kind":"switch","key":"probe_enabled","title":"Probe enabled","summary":null,"enabled":true,"visible":true,"defaultValue":false,"checked":true}
+]}"#;
+
+fn detail_factory() -> SpawnTransport {
+    responding_factory(
+        vec![
+            (
+                "source.list",
+                Reply::Result(serde_json::from_str(SOURCES).expect("source result")),
+            ),
+            (
+                "getFilterList",
+                Reply::Result(serde_json::from_str(FILTERS).expect("filter result")),
+            ),
+            (
+                "getPreferenceScreen",
+                Reply::Result(serde_json::from_str(SCREEN).expect("screen result")),
+            ),
+        ],
+        None,
+    )
+}
+
+fn filters_cli(data_dir: &Path, json: bool) -> Cli {
+    Cli {
+        json,
+        yes: false,
+        data_dir: Some(data_dir.to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
+        command: Command::Ext {
+            action: ExtCommand::Filters {
+                package: PACKAGE.to_owned(),
+                source: None,
+            },
+        },
+    }
+}
+
+fn preferences_cli(data_dir: &Path, json: bool) -> Cli {
+    Cli {
+        json,
+        yes: false,
+        data_dir: Some(data_dir.to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
+        command: Command::Ext {
+            action: ExtCommand::Preferences {
+                package: PACKAGE.to_owned(),
+                source: None,
+            },
+        },
+    }
+}
+
+#[tokio::test]
+async fn ext_filters_emits_definitions_as_json() {
+    let dir = test_dir("filters-json");
+    seed_installed(dir.path(), PACKAGE, "extension.jar");
+    let (code, stdout, stderr) = run(filters_cli(dir.path(), true), detail_factory()).await;
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["command"], "ext filters");
+    assert_eq!(data["source"]["id"], "123");
+    assert_eq!(data["filters"][0]["kind"], "text");
+    assert_eq!(data["filters"][1]["kind"], "sort");
+    assert_eq!(data["filters"][1]["value"]["index"], 1);
+    assert_eq!(data["filters"][1]["value"]["ascending"], false);
+}
+
+#[tokio::test]
+async fn ext_filters_human_output_renders_sort_direction() {
+    let dir = test_dir("filters-human");
+    seed_installed(dir.path(), PACKAGE, "extension.jar");
+    let (code, stdout, stderr) = run(filters_cli(dir.path(), false), detail_factory()).await;
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert!(
+        stdout.contains("TEXT name=Author default=Smith"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("SORT name=Order values=Latest|Oldest default=1 ascending=false"),
+        "stdout: {stdout}"
+    );
+}
+
+#[tokio::test]
+async fn ext_preferences_emits_the_recorded_screen() {
+    let dir = test_dir("preferences-json");
+    seed_installed(dir.path(), PACKAGE, "extension.jar");
+    let (code, stdout, stderr) = run(preferences_cli(dir.path(), true), detail_factory()).await;
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["command"], "ext preferences");
+    assert_eq!(data["configured"], true);
+    assert_eq!(data["preferences"][0]["key"], "probe_enabled");
+    assert_eq!(data["preferences"][0]["checked"], true);
+}

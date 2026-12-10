@@ -3,6 +3,7 @@
 package zxcp.bridge
 
 import android.app.Application
+import android.preference.PreferenceManager
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.SourceFactory
@@ -24,6 +25,7 @@ class ExtensionException(
 /** The sources published by one loaded extension. */
 class LoadedExtension(
     val sources: List<Source>,
+    val packageName: String = "",
 ) {
     /** Finds a source by its id or, ignoring case, by its name. */
     fun find(id: String): Source? {
@@ -86,11 +88,15 @@ object ExtensionLoader {
                 ?.get(1)
                 .orEmpty()
         val loader = URLClassLoader(arrayOf(File(jarPath).toURI().toURL()), javaClass.classLoader)
-        val sources = instantiate(className, packageName, loader)
+        val namespace = packageName.ifBlank { File(jarPath).nameWithoutExtension }
+        val sources =
+            PreferenceManager.withNamespace(namespace) {
+                instantiate(className, packageName, loader)
+            }
         if (sources.isEmpty()) {
             fail("extension declared no sources")
         }
-        return LoadedExtension(sources)
+        return LoadedExtension(sources, packageName)
     }
 
     private fun instantiate(

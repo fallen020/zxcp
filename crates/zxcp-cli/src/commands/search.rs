@@ -66,6 +66,7 @@ fn parse_filters(arguments: &[String]) -> Result<Vec<SearchFilter>, String> {
             Ok(SearchFilter {
                 name: name.to_owned(),
                 value: value.to_owned(),
+                ascending: None,
             })
         })
         .collect()

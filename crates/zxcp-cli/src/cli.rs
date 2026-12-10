@@ -13,7 +13,10 @@ use crate::{
     bridge::{jvm_factory, run_handshake_with, run_jre_with},
     commands::{
         download::{DownloadOptions, run_download},
-        install::{InstallOptions, run_ext, run_ext_info, run_ext_remove, run_install},
+        install::{
+            InstallOptions, run_ext, run_ext_info, run_ext_remove, run_ext_source_detail,
+            run_install,
+        },
         manga::run_manga,
         repo::{run_repo, run_repo_add, run_repo_remove, run_repo_update},
         search::{SearchOptions, run_search},
@@ -132,7 +135,7 @@ pub enum Command {
         /// Source id or name, or PACKAGE:SOURCE_ID, that limits the search.
         #[arg(long)]
         source: Option<String>,
-        /// Filter as `NAME=VALUE`; repeat for several filters.
+        /// Filter as `NAME=VALUE`; repeat for several filters. A sort filter value is the index from `ext filters`, optionally suffixed with `:asc` or `:desc` for its direction.
         #[arg(long = "filter", value_name = "NAME=VALUE")]
         filters: Vec<String>,
     },
@@ -196,6 +199,22 @@ pub enum ExtCommand {
     Info {
         /// Package identifier of the installed Extension.
         package: String,
+    },
+    /// Show the filter definitions published by one Source of an installed Extension.
+    Filters {
+        /// Package identifier of the installed Extension.
+        package: String,
+        /// Source id or name; required when the Extension publishes several Sources.
+        #[arg(long)]
+        source: Option<String>,
+    },
+    /// Show the preference screen defined by one Source of an installed Extension.
+    Preferences {
+        /// Package identifier of the installed Extension.
+        package: String,
+        /// Source id or name; required when the Extension publishes several Sources.
+        #[arg(long)]
+        source: Option<String>,
     },
     /// Replace an installed Extension with its published version.
     Update {
@@ -545,6 +564,36 @@ pub(crate) async fn run_with_streams_impl(
                 }
                 ExtCommand::Info { package } => {
                     run_ext_info(&package, json, factory, &data_dir, stdout, stderr).await
+                }
+                ExtCommand::Filters { package, source } => {
+                    run_ext_source_detail(
+                        &package,
+                        crate::commands::install::SourceDetailOptions {
+                            selector: source.as_deref(),
+                            query: crate::commands::install::SourceDetailQuery::Filters,
+                        },
+                        json,
+                        factory,
+                        &data_dir,
+                        stdout,
+                        stderr,
+                    )
+                    .await
+                }
+                ExtCommand::Preferences { package, source } => {
+                    run_ext_source_detail(
+                        &package,
+                        crate::commands::install::SourceDetailOptions {
+                            selector: source.as_deref(),
+                            query: crate::commands::install::SourceDetailQuery::Preferences,
+                        },
+                        json,
+                        factory,
+                        &data_dir,
+                        stdout,
+                        stderr,
+                    )
+                    .await
                 }
                 ExtCommand::Update { package, all } => {
                     run_ext_update(

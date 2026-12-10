@@ -88,6 +88,8 @@ Copy the generated file into the directory your shell reads for completions (for
 | `zxcp ext search <QUERY>` | Find extensions by name or source name. |
 | `zxcp ext install <PACKAGE>` | Download and verify an extension JAR artifact. |
 | `zxcp ext info <PACKAGE>` | List sources provided by an installed extension. |
+| `zxcp ext filters <PACKAGE> [--source <SOURCE>]` | Show one source's filter definitions. |
+| `zxcp ext preferences <PACKAGE> [--source <SOURCE>]` | Show one source's preference screen. |
 | `zxcp ext update [PACKAGE] [--all]` | Update one installed extension or all installed extensions. |
 | `zxcp ext remove <PACKAGE>` | Remove an installed extension. |
 | `zxcp search <QUERY> [--source <SOURCE>] [--filter <NAME=VALUE>]` | Search installed sources for series. |

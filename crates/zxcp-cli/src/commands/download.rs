@@ -258,7 +258,10 @@ fn enqueue_job(
 }
 
 fn page_image_url(page: &Page) -> &str {
-    page.image_url.as_deref().unwrap_or(&page.url)
+    page.image_url
+        .as_deref()
+        .filter(|url| !url.is_empty())
+        .unwrap_or(&page.url)
 }
 
 fn choose_cover_fallback_headers(

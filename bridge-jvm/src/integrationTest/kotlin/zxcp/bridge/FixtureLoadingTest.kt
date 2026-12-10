@@ -6,6 +6,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.io.ByteArrayOutputStream
 import java.nio.file.Path
 import kotlin.test.Test
@@ -25,7 +27,7 @@ class FixtureLoadingTest {
 
     @Test
     fun `source list over rpc returns ids names and languages`() {
-        val response = single(2, "source.list", """{"jarPath":"$jar"}""")
+        val response = single(2, "source.list", params("jarPath" to jar))
         val sources =
             response["result"]?.let { it as? JsonObject }?.get("sources") as? JsonArray
                 ?: error("source.list returned no sources")
@@ -60,7 +62,12 @@ class FixtureLoadingTest {
 
     @Test
     fun `a source without latest support reports the reason`() {
-        val params = """{"jarPath":"$jar","sourceId":"8765432109876543210","page":1}"""
+        val params =
+            buildJsonObject {
+                put("jarPath", JsonPrimitive(jar))
+                put("sourceId", JsonPrimitive("8765432109876543210"))
+                put("page", JsonPrimitive(1))
+            }
         val response = single(2, "getLatestUpdates", params)
         val message =
             (response["error"] as? JsonObject)?.get("message") as? JsonPrimitive
@@ -74,13 +81,19 @@ class FixtureLoadingTest {
         val bridge = Path.of("build/libs/bridge.jar").toAbsolutePath()
         val java = Path.of(System.getProperty("java.home"), "bin", "java")
         val frame =
-            """{"jsonrpc":"2.0","id":1,"method":"getMangaUpdate","params":""" +
-                params(
-                    "jarPath" to jar,
-                    "sourceId" to "1234567890123456789",
-                    "url" to "https://fixture.test/series",
-                ) +
-                "}"
+            buildJsonObject {
+                put("jsonrpc", JsonPrimitive("2.0"))
+                put("id", JsonPrimitive(1))
+                put("method", JsonPrimitive("getMangaUpdate"))
+                put(
+                    "params",
+                    params(
+                        "jarPath" to jar,
+                        "sourceId" to "1234567890123456789",
+                        "url" to "https://fixture.test/series",
+                    ),
+                )
+            }.toString()
 
         val process =
             ProcessBuilder(java.toString(), "-jar", bridge.toString())
@@ -108,15 +121,23 @@ class FixtureLoadingTest {
 
     private fun fixture(): Path = Path.of(System.getProperty("zxcp.fixture.dir"), "fixture.jar")
 
-    private fun params(vararg entries: Pair<String, String>): String =
-        entries.joinToString(",", "{", "}") { (key, value) -> "\"$key\":\"$value\"" }
+    private fun params(vararg entries: Pair<String, String>): JsonObject =
+        buildJsonObject {
+            entries.forEach { (key, value) -> put(key, JsonPrimitive(value)) }
+        }
 
     private fun single(
         id: Int,
         method: String,
-        params: String,
+        params: JsonObject,
     ): JsonObject {
-        val frame = """{"jsonrpc":"2.0","id":$id,"method":"$method","params":$params}"""
+        val frame =
+            buildJsonObject {
+                put("jsonrpc", JsonPrimitive("2.0"))
+                put("id", JsonPrimitive(id))
+                put("method", JsonPrimitive(method))
+                put("params", params)
+            }.toString()
         val output = ByteArrayOutputStream()
         BridgeServer().serve(frame.byteInputStream(), output)
         return output

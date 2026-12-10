@@ -16,6 +16,8 @@ class VerificationException(
 
 /** Verifies the signer identity of every entry in a JAR. */
 object JarVerifier {
+    private const val BUFFER_SIZE = 8192
+
     private val SIGNATURE_SUFFIXES = listOf(".SF", ".RSA", ".DSA", ".EC")
 
     private class SignerState {
@@ -76,7 +78,14 @@ object JarVerifier {
         entry: JarEntry,
     ) {
         try {
-            archive.getInputStream(entry).use { stream -> stream.readBytes() }
+            // Reading to the end populates the entry signers; discard in
+            // chunks so a large entry is never retained whole in memory.
+            archive.getInputStream(entry).use { stream ->
+                val buffer = ByteArray(BUFFER_SIZE)
+                while (stream.read(buffer) >= 0) {
+                    // Discard: verification happens as the stream is read.
+                }
+            }
         } catch (error: SecurityException) {
             fail("JAR entry ${entry.name} failed verification: ${error.message.orEmpty()}")
         } catch (error: IOException) {
@@ -92,9 +101,10 @@ object JarVerifier {
             fail("entry ${entry.name} has more than one signer")
         }
         val certificates = signers[0].signerCertPath.certificates
-        if (certificates.size != 1) {
-            fail("entry ${entry.name} has more than one certificate")
+        if (certificates.isEmpty()) {
+            fail("entry ${entry.name} has no signer certificate")
         }
+        // One signer may present a chain; the leaf certificate is the pinned identity.
         return hex(MessageDigest.getInstance("SHA-256").digest(certificates[0].encoded))
     }
 

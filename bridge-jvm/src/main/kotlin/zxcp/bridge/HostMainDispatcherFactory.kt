@@ -8,12 +8,16 @@ import kotlinx.coroutines.internal.MainDispatcherFactory
 import java.util.concurrent.Executors
 import kotlin.coroutines.CoroutineContext
 
+/** Factory list type named by the dispatcher factory contract. */
+@OptIn(InternalCoroutinesApi::class)
+private typealias DispatcherFactories = List<MainDispatcherFactory>
+
 /** Provides the main dispatcher extensions expect from the host application. */
 @OptIn(InternalCoroutinesApi::class)
 class HostMainDispatcherFactory : MainDispatcherFactory {
     override val loadPriority: Int = Int.MAX_VALUE
 
-    override fun createDispatcher(factories: List<MainDispatcherFactory>): MainCoroutineDispatcher = HostMainDispatcher
+    override fun createDispatcher(allFactories: DispatcherFactories): MainCoroutineDispatcher = HostMainDispatcher
 }
 
 /** Single-threaded main dispatcher backed by a daemon worker thread. */

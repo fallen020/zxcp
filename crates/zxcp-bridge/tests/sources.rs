@@ -189,10 +189,12 @@ async fn search_sends_filter_name_value_pairs() {
         SearchFilter {
             name: "Genre".to_owned(),
             value: "1".to_owned(),
+            ascending: None,
         },
         SearchFilter {
             name: "Ongoing".to_owned(),
             value: "true".to_owned(),
+            ascending: None,
         },
     ];
 
@@ -219,6 +221,153 @@ async fn search_sends_filter_name_value_pairs() {
             {"name": "Ongoing", "value": "true"},
         ])
     );
+}
+
+#[tokio::test]
+async fn filter_list_returns_typed_definitions() {
+    let (client, mut received) = client_for(vec![(
+        "getFilterList",
+        Reply::Result(json!({
+            "filters": [
+                {"name": "Author", "kind": "text", "value": "Smith"},
+                {"name": "Order", "kind": "sort", "values": ["Latest", "Oldest"], "value": {"index": 1, "ascending": false}},
+                {"name": "More", "kind": "group", "filters": [{"name": "Tag", "kind": "text", "value": ""}]},
+                {"name": "Heading", "kind": "header"}
+            ]
+        })),
+    )])
+    .await;
+
+    let filters = client
+        .get_filter_list(Path::new("/tmp/extension.jar"), "123")
+        .await
+        .expect("filter definitions are returned");
+
+    assert_eq!(filters.len(), 4);
+    match &filters[1] {
+        zxcp_bridge::FilterDefinition::Sort {
+            name,
+            values,
+            value,
+        } => {
+            assert_eq!(name, "Order");
+            assert_eq!(values, &vec!["Latest".to_owned(), "Oldest".to_owned()]);
+            assert_eq!(value.index, 1);
+            assert!(!value.ascending);
+        }
+        other => panic!("expected sort definition, got {other:?}"),
+    }
+    let _initialize = received.recv().await.expect("initialize was sent");
+    let request = received.recv().await.expect("getFilterList was sent");
+    assert_eq!(request["method"], "getFilterList");
+    assert_eq!(request["params"]["sourceId"], "123");
+}
+
+#[tokio::test]
+async fn search_sends_sort_direction_when_supplied() {
+    let (client, mut received) = client_for(vec![(
+        "getSearchManga",
+        Reply::Result(json!({"mangas": [], "hasNextPage": false})),
+    )])
+    .await;
+    let filters = vec![SearchFilter {
+        name: "Order".to_owned(),
+        value: "1".to_owned(),
+        ascending: Some(false),
+    }];
+
+    let _page = client
+        .get_search_manga(Path::new("/tmp/extension.jar"), "123", 1, "q", &filters)
+        .await
+        .expect("search results are returned");
+
+    let _initialize = received.recv().await.expect("initialize was sent");
+    let request = received.recv().await.expect("getSearchManga was sent");
+    assert_eq!(
+        request["params"]["filters"],
+        json!([{"name": "Order", "value": "1", "ascending": false}])
+    );
+}
+
+#[tokio::test]
+async fn image_url_asks_the_extension_for_one_page() {
+    let (client, mut received) = client_for(vec![(
+        "getImageUrl",
+        Reply::Result(json!({"imageUrl": "https://img.test/resolved.webp"})),
+    )])
+    .await;
+    let page = zxcp_bridge::Page {
+        index: 2,
+        url: "https://img.test/viewer/2".to_owned(),
+        image_url: None,
+        headers: std::collections::BTreeMap::new(),
+    };
+
+    let url = client
+        .get_image_url(Path::new("/tmp/extension.jar"), "123", &page)
+        .await
+        .expect("image url is returned");
+
+    assert_eq!(url, "https://img.test/resolved.webp");
+    let _initialize = received.recv().await.expect("initialize was sent");
+    let request = received.recv().await.expect("getImageUrl was sent");
+    assert_eq!(request["params"]["url"], "https://img.test/viewer/2");
+    assert_eq!(request["params"]["index"], 2);
+}
+
+#[tokio::test]
+async fn preference_screen_and_values_round_trip() {
+    let (client, mut received) = client_for(vec![
+        (
+            "getPreferenceScreen",
+            Reply::Result(json!({
+                "configured": true,
+                "preferences": [
+                    {"kind": "switch", "key": "probe_enabled", "title": "Probe enabled", "summary": null, "enabled": true, "visible": true, "defaultValue": false, "checked": true, "summaryOn": null, "summaryOff": null},
+                    {"kind": "editText", "key": "probe_domain", "title": null, "summary": null, "enabled": true, "visible": true, "defaultValue": null, "text": "example.test"}
+                ]
+            })),
+        ),
+        (
+            "setPreference",
+            Reply::Result(json!({"key": "probe_enabled"})),
+        ),
+        (
+            "getPreferences",
+            Reply::Result(json!({"values": {"probe_enabled": true, "probe_mode": "full", "tags": ["a", "b"]}})),
+        ),
+    ])
+    .await;
+
+    let screen = client
+        .get_preference_screen(Path::new("/tmp/extension.jar"), "123")
+        .await
+        .expect("preference screen is returned");
+    assert!(screen.configured);
+    assert_eq!(screen.preferences[0].key.as_deref(), Some("probe_enabled"));
+    assert_eq!(screen.preferences[0].checked, Some(true));
+    assert_eq!(screen.preferences[1].text.as_deref(), Some("example.test"));
+
+    client
+        .set_preference(
+            Path::new("/tmp/extension.jar"),
+            "123",
+            "probe_enabled",
+            &serde_json::Value::Bool(true),
+        )
+        .await
+        .expect("preference is stored");
+
+    let values = client
+        .get_preferences(Path::new("/tmp/extension.jar"), "123")
+        .await
+        .expect("preference values are returned");
+    assert_eq!(values["probe_enabled"], serde_json::Value::Bool(true));
+    assert_eq!(values["probe_mode"], serde_json::json!("full"));
+
+    let _initialize = received.recv().await.expect("initialize was sent");
+    let request = received.recv().await.expect("getPreferenceScreen was sent");
+    assert_eq!(request["method"], "getPreferenceScreen");
 }
 
 #[tokio::test]

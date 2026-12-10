@@ -14,8 +14,8 @@ class FilterListBinaryCompatibilityTest {
         val text = Filter.Text("Author", "")
         val filters = FilterList(listOf(text))
 
-        assertEquals(1, filters.getSize())
-        assertEquals(filters.getList(), filters.component1())
+        assertEquals(1, filters.size)
+        assertEquals(filters.list, filters.component1())
         assertSame(text, filters.component1()[0])
     }
 
@@ -25,8 +25,18 @@ class FilterListBinaryCompatibilityTest {
 
         val copy = filters.copy(listOf(Filter.CheckBox("Ongoing", false)))
 
-        assertEquals(1, copy.getSize())
-        assertEquals("Ongoing", (copy.getList()[0] as Filter.CheckBox).name)
+        assertEquals(1, copy.size)
+        assertEquals("Ongoing", (copy.list[0] as Filter.CheckBox).name)
+    }
+
+    @Test
+    fun `copy with no arguments keeps the published filters`() {
+        val filters = FilterList(listOf(Filter.Text("Author", "")))
+
+        val copy = filters.copy()
+
+        assertEquals(1, copy.size)
+        assertEquals("Author", (copy.list[0] as Filter.Text).name)
     }
 
     @Test

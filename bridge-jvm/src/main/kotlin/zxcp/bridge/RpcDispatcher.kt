@@ -16,51 +16,35 @@ import kotlinx.serialization.json.putJsonArray
 class RpcDispatcher {
     private val json = Json
     private val sources = SourceDispatcher()
+    private val preferences = PreferenceRpc { params -> loadSource(params) }
 
     suspend fun dispatch(
         method: String,
         params: JsonObject?,
     ): JsonElement =
         when (method) {
-            "initialize" -> {
-                initialize(params)
-            }
+            "initialize" -> initialize(params)
+            "verifyJar" -> verify(params)
+            "source.list" -> listSources(params)
+            else -> dispatchSource(method, params) ?: throw ExtensionException("unknown method: $method")
+        }
 
-            "verifyJar" -> {
-                verify(params)
-            }
-
-            "source.list" -> {
-                listSources(params)
-            }
-
-            "getPopularManga" -> {
-                sources.popular(params)
-            }
-
-            "getLatestUpdates" -> {
-                sources.latest(params)
-            }
-
-            "getSearchManga" -> {
-                sources.search(params)
-            }
-
-            "getMangaUpdate" -> {
-                sources.update(params)
-            }
-
-            "getPageList" -> {
-                sources.pageList(params)
-            }
-
-            "getPreferences", "setPreference" -> {
-                throw ExtensionException("$method is reserved; this build uses defaults")
-            }
-
-            else -> {
-                throw ExtensionException("unknown method: $method")
-            }
+    private suspend fun dispatchSource(
+        method: String,
+        params: JsonObject?,
+    ): JsonElement? =
+        when (method) {
+            "getPopularManga" -> sources.popular(params)
+            "getLatestUpdates" -> sources.latest(params)
+            "getSearchManga" -> sources.search(params)
+            "getMangaUpdate" -> sources.update(params)
+            "getPageList" -> sources.pageList(params)
+            "getFilterList" -> sources.filterList(params)
+            "getImageUrl" -> sources.imageUrl(params)
+            "getPreferenceScreen" -> preferences.preferenceScreen(params)
+            "getPreferences" -> preferences.preferences(params)
+            "setPreference" -> preferences.setPreference(params)
+            else -> null
         }
 
     private fun initialize(params: JsonObject?): JsonObject {

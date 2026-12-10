@@ -97,6 +97,49 @@ class JarVerifierTest {
         }
     }
 
+    @Test
+    fun `jar signed with a certificate chain uses the leaf digest`() {
+        val directory = tempDir("chain")
+        try {
+            val (jar, leafCertificate) = chainSignedJar(directory)
+            val expected =
+                java.security.MessageDigest
+                    .getInstance("SHA-256")
+                    .digest(Files.readAllBytes(leafCertificate))
+                    .joinToString("") { "%02x".format(it) }
+
+            assertEquals(listOf(expected), JarVerifier.signerDigests(jar.toString()))
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `jar with a large entry verifies and tampering is rejected`() {
+        val directory = tempDir("large")
+        try {
+            val store = generateKey(directory, "signer")
+            val jar = directory.resolve("extension.jar")
+            ZipOutputStream(Files.newOutputStream(jar)).use { archive ->
+                archive.putNextEntry(ZipEntry("content.bin"))
+                archive.write(ByteArray(2 * 1024 * 1024) { index -> (index % 251).toByte() })
+                archive.closeEntry()
+            }
+            sign(jar, store, "signer")
+
+            assertEquals(1, JarVerifier.signerDigests(jar.toString()).size)
+
+            val tamperedJar = directory.resolve("tampered.jar")
+            java.util.zip
+                .ZipFile(jar.toFile())
+                .use { source -> copyEntries(source, tamperedJar, "content.bin") }
+            Files.move(tamperedJar, jar, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            assertFailsWith<VerificationException> { JarVerifier.signerDigests(jar.toString()) }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
     private fun rpcDigests(path: String): List<String> {
         val frame = """{"jsonrpc":"2.0","id":1,"method":"verifyJar","params":{"jarPath":"$path"}}"""
         val output = ByteArrayOutputStream()
@@ -128,9 +171,10 @@ class JarVerifierTest {
     private fun copyEntries(
         source: java.util.zip.ZipFile,
         copy: Path,
+        tamperedEntry: String = "content.txt",
     ) {
         ZipOutputStream(Files.newOutputStream(copy)).use { target ->
-            source.stream().forEach { entry -> copyEntry(source, target, entry) }
+            source.stream().forEach { entry -> copyEntry(source, target, entry, tamperedEntry) }
         }
     }
 
@@ -138,9 +182,10 @@ class JarVerifierTest {
         source: java.util.zip.ZipFile,
         target: ZipOutputStream,
         entry: ZipEntry,
+        tamperedEntry: String,
     ) {
         val bytes =
-            if (entry.name == "content.txt") {
+            if (entry.name == tamperedEntry) {
                 "tampered content".toByteArray()
             } else {
                 source.getInputStream(entry).readBytes()
@@ -148,6 +193,134 @@ class JarVerifierTest {
         target.putNextEntry(ZipEntry(entry.name))
         target.write(bytes)
         target.closeEntry()
+    }
+
+    private fun keytool(vararg arguments: String) {
+        run(listOf("keytool") + arguments.toList())
+    }
+
+    private data class ChainPaths(
+        val caStore: Path,
+        val leafStore: Path,
+        val request: Path,
+        val leafCertificate: Path,
+        val caCertificate: Path,
+    )
+
+    private fun genKeyPair(
+        store: Path,
+        alias: String,
+        extension: String? = null,
+    ) {
+        val arguments =
+            mutableListOf(
+                "-genkeypair",
+                "-alias",
+                alias,
+                "-keyalg",
+                "RSA",
+                "-keysize",
+                "2048",
+                "-validity",
+                "365",
+                "-dname",
+                "CN=$alias",
+                "-keystore",
+                store.toString(),
+                "-storetype",
+                "PKCS12",
+                "-storepass",
+                STORE_PASSWORD,
+                "-noprompt",
+            )
+        if (extension != null) {
+            arguments += listOf("-ext", extension)
+        }
+        keytool(*arguments.toTypedArray())
+    }
+
+    private fun createChain(directory: Path): ChainPaths {
+        Files.createDirectories(directory)
+        val paths =
+            ChainPaths(
+                caStore = directory.resolve("ca.p12"),
+                leafStore = directory.resolve("leaf.p12"),
+                request = directory.resolve("leaf.csr"),
+                leafCertificate = directory.resolve("leaf.crt"),
+                caCertificate = directory.resolve("ca.crt"),
+            )
+        genKeyPair(paths.caStore, "ca", "BasicConstraints:critical=ca:true")
+        genKeyPair(paths.leafStore, "leaf")
+        keytool(
+            "-certreq",
+            "-alias",
+            "leaf",
+            "-keystore",
+            paths.leafStore.toString(),
+            "-storepass",
+            STORE_PASSWORD,
+            "-file",
+            paths.request.toString(),
+        )
+        return paths
+    }
+
+    private fun chainSignedJar(directory: Path): Pair<Path, Path> {
+        val paths = createChain(directory)
+        keytool(
+            "-gencert",
+            "-alias",
+            "ca",
+            "-keystore",
+            paths.caStore.toString(),
+            "-storepass",
+            STORE_PASSWORD,
+            "-infile",
+            paths.request.toString(),
+            "-outfile",
+            paths.leafCertificate.toString(),
+            "-validity",
+            "365",
+            "-ext",
+            "BasicConstraints:critical=ca:false",
+        )
+        keytool(
+            "-exportcert",
+            "-alias",
+            "ca",
+            "-keystore",
+            paths.caStore.toString(),
+            "-storepass",
+            STORE_PASSWORD,
+            "-file",
+            paths.caCertificate.toString(),
+        )
+        keytool(
+            "-importcert",
+            "-alias",
+            "ca",
+            "-keystore",
+            paths.leafStore.toString(),
+            "-storepass",
+            STORE_PASSWORD,
+            "-file",
+            paths.caCertificate.toString(),
+            "-noprompt",
+        )
+        keytool(
+            "-importcert",
+            "-alias",
+            "leaf",
+            "-keystore",
+            paths.leafStore.toString(),
+            "-storepass",
+            STORE_PASSWORD,
+            "-file",
+            paths.leafCertificate.toString(),
+        )
+        val jar = createJar(directory.resolve("extension.jar"), "content.txt")
+        sign(jar, paths.leafStore, "leaf")
+        return jar to paths.leafCertificate
     }
 
     private fun signedJar(

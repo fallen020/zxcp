@@ -283,7 +283,7 @@ pub(crate) fn jvm_factory(data_dir: PathBuf) -> SpawnTransport {
             let java = resolve_java(&sources, &CommandProbe::default())
                 .await
                 .map_err(|error| BridgeError::Java(error.to_string()))?;
-            spawn_bridge(&java).await
+            spawn_bridge(&java, Some(&data_dir)).await
         })
     })
 }

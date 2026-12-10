@@ -37,5 +37,6 @@ pub use process::{
 };
 pub use session::BridgeSession;
 pub use source::{
-    Chapter, MangasPage, Page, PageList, SearchFilter, Series, SeriesUpdate, SourceInfo,
+    Chapter, FilterDefinition, MangasPage, Page, PageList, PreferenceInfo, PreferenceScreenInfo,
+    SearchFilter, Series, SeriesUpdate, SortSelection, SourceInfo,
 };

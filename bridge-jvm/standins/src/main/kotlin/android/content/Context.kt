@@ -35,7 +35,9 @@ open class Context {
         mode: Int,
     ): SharedPreferences = PreferenceManager.getSharedPreferences(this, name)
 
-    private companion object {
+    companion object {
+        const val MODE_PRIVATE = 0
+
         const val PACKAGE_NAME = "zxcp"
     }
 }

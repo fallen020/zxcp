@@ -194,14 +194,18 @@ where
 ///
 /// Returns [`BridgeError::JarNotEmbedded`] when this build has no JAR, or
 /// [`BridgeError::Unavailable`] when the Java process cannot be started.
-pub async fn spawn_bridge(java: &Path) -> Result<BoxedTransport, BridgeError> {
+pub async fn spawn_bridge(
+    java: &Path,
+    data_dir: Option<&Path>,
+) -> Result<BoxedTransport, BridgeError> {
     // The owned task keeps the JAR directory and child even if the caller
     // times out and drops this future; dropping the completed transport in
     // that case goes through normal reaping instead of leaking the directory.
     let (sender, receiver) = oneshot::channel();
     let owned_java = java.to_path_buf();
+    let owned_data_dir = data_dir.map(Path::to_path_buf);
     tokio::spawn(async move {
-        let result = spawn_bridge_inner(&owned_java).await;
+        let result = spawn_bridge_inner(&owned_java, owned_data_dir.as_deref()).await;
         let _ = sender.send(result);
     });
     match receiver.await {
@@ -212,14 +216,17 @@ pub async fn spawn_bridge(java: &Path) -> Result<BoxedTransport, BridgeError> {
     }
 }
 
-async fn spawn_bridge_inner(java: &Path) -> Result<BoxedTransport, BridgeError> {
+async fn spawn_bridge_inner(
+    java: &Path,
+    data_dir: Option<&Path>,
+) -> Result<BoxedTransport, BridgeError> {
     let jar = crate::embedded_jar().ok_or(BridgeError::JarNotEmbedded)?;
     let directory = tokio::task::spawn_blocking(move || prepare_bridge_jar(jar))
         .await
         .map_err(|error| BridgeError::Unavailable(format!("bridge JAR setup failed: {error}")))??;
     let jar_path = directory.join("bridge.jar");
 
-    let spawned = spawn_child(java, &jar_path);
+    let spawned = spawn_child(java, &jar_path, data_dir);
     let (child, stdin, stdout, stderr_task) = match spawned {
         Ok(parts) => parts,
         Err(error) => {
@@ -244,10 +251,14 @@ async fn spawn_bridge_inner(java: &Path) -> Result<BoxedTransport, BridgeError> 
 fn spawn_child(
     java: &Path,
     jar_path: &Path,
+    data_dir: Option<&Path>,
 ) -> Result<(Child, ChildStdin, ChildStdout, JoinHandle<()>), BridgeError> {
-    let mut child = Command::new(java)
-        .arg("-jar")
-        .arg(jar_path)
+    let mut command = Command::new(java);
+    command.arg("-jar").arg(jar_path);
+    if let Some(data_dir) = data_dir {
+        command.env("ZXCP_DATA_DIR", data_dir);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

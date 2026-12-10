@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import java.util.ArrayDeque
 
 /** Applies supplied name and value pairs, leaving unsupplied filters at their defaults. */
 internal fun applyFilters(
@@ -17,28 +18,85 @@ internal fun applyFilters(
     if (requested == null) return
     val remaining = filterValues(requested)
     applyTo(filters, remaining)
-    if (remaining.isNotEmpty()) {
-        fail("unknown filter: ${remaining.keys.first()}")
+    val leftover = remaining.entries.firstOrNull { it.value.isNotEmpty() }
+    if (leftover != null) {
+        fail("unknown filter: ${leftover.key}")
     }
 }
 
-private fun filterValues(requested: JsonElement): MutableMap<String, JsonPrimitive> {
+private const val ASC_SUFFIX_LENGTH = 4
+private const val DESC_SUFFIX_LENGTH = 5
+
+private data class SuppliedFilter(
+    val value: JsonPrimitive,
+    val ascending: Boolean?,
+) {
+    /** Parses this value as a sort choice, honoring an explicit direction field first. */
+    fun sortSelection(
+        size: Int,
+        fallbackAscending: Boolean,
+        name: String,
+    ): Filter.Sort.Selection {
+        var suffixAscending: Boolean? = null
+        var indexText = value.content
+        if (value.isString) {
+            when {
+                indexText.endsWith(":asc") -> {
+                    suffixAscending = true
+                    indexText = indexText.dropLast(ASC_SUFFIX_LENGTH)
+                }
+
+                indexText.endsWith(":desc") -> {
+                    suffixAscending = false
+                    indexText = indexText.dropLast(DESC_SUFFIX_LENGTH)
+                }
+            }
+        }
+        val index = indexText.toIntOrNull() ?: fail("filter $name needs an index")
+        if (index !in 0 until size) {
+            fail("filter $name index $index is outside 0 until $size")
+        }
+        return Filter.Sort.Selection(index, ascending ?: suffixAscending ?: fallbackAscending)
+    }
+}
+
+private fun filterValues(requested: JsonElement): MutableMap<String, ArrayDeque<SuppliedFilter>> {
     val entries = requested as? JsonArray ?: fail("filters must be an array")
-    val remaining = LinkedHashMap<String, JsonPrimitive>()
+    val remaining = LinkedHashMap<String, ArrayDeque<SuppliedFilter>>()
     for (entry in entries) {
         val pair = entry as? JsonObject ?: fail("each filter needs an object")
         val name = JsonParams.string(pair["name"]) ?: fail("filter name is required")
         val value = pair["value"] as? JsonPrimitive ?: fail("filter value is required for $name")
-        remaining[name] = value
+        val ascendingElement = pair["ascending"]
+        val ascendingPrimitive = ascendingElement as? JsonPrimitive
+        val ascending =
+            when {
+                ascendingElement == null -> {
+                    null
+                }
+
+                ascendingPrimitive == null || ascendingPrimitive.isString ||
+                    (ascendingPrimitive.content != "true" && ascendingPrimitive.content != "false") -> {
+                    fail("filter $name ascending needs true or false")
+                }
+
+                else -> {
+                    ascendingPrimitive.content.toBoolean()
+                }
+            }
+        remaining.getOrPut(name) { ArrayDeque() }.addLast(SuppliedFilter(value, ascending))
     }
     return remaining
 }
 
 private fun applyTo(
     filters: FilterList,
-    remaining: MutableMap<String, JsonPrimitive>,
+    remaining: MutableMap<String, ArrayDeque<SuppliedFilter>>,
 ) {
     for (filter in filters) {
+        if (remaining[filter.name]?.peekFirst()?.ascending != null && filter !is Filter.Sort) {
+            fail("filter ${filter.name} ascending applies only to a sort filter")
+        }
         if (!applyStructural(filter, remaining)) {
             applyValue(filter, remaining)
         }
@@ -47,11 +105,11 @@ private fun applyTo(
 
 private fun applyStructural(
     filter: Filter<*>,
-    remaining: MutableMap<String, JsonPrimitive>,
+    remaining: MutableMap<String, ArrayDeque<SuppliedFilter>>,
 ): Boolean =
     when (filter) {
         is Filter.Group<*> -> {
-            if (remaining.remove(filter.name) != null) {
+            if (!remaining[filter.name].isNullOrEmpty()) {
                 fail("filter ${filter.name} is structural and takes no value")
             }
             applyTo(FilterList(filter.filters.filterIsInstance<Filter<*>>()), remaining)
@@ -59,7 +117,7 @@ private fun applyStructural(
         }
 
         is Filter.Header -> {
-            if (remaining.remove(filter.name) != null) {
+            if (!remaining[filter.name].isNullOrEmpty()) {
                 fail("filter ${filter.name} is structural and takes no value")
             }
             true
@@ -76,36 +134,39 @@ private fun applyStructural(
 
 private fun applyValue(
     filter: Filter<*>,
-    remaining: MutableMap<String, JsonPrimitive>,
+    remaining: MutableMap<String, ArrayDeque<SuppliedFilter>>,
 ) {
+    fun poll(): SuppliedFilter? = remaining[filter.name]?.poll()
+
     when (filter) {
         is Filter.Text -> {
-            remaining.remove(filter.name)?.let { filter.state = textValue(it, filter.name) }
+            poll()?.let { filter.state = textValue(it.value, filter.name) }
         }
 
         is Filter.Select<*> -> {
-            remaining.remove(filter.name)?.let {
-                filter.state = indexValue(it, filter.name, filter.values.size)
+            poll()?.let {
+                filter.state = indexValue(it.value, filter.name, filter.values.size)
             }
         }
 
         is Filter.Sort -> {
-            remaining.remove(filter.name)?.let {
-                val index = indexValue(it, filter.name, filter.values.size)
-                filter.state = Filter.Sort.Selection(index, filter.state.ascending)
+            poll()?.let { supplied ->
+                filter.state = supplied.sortSelection(filter.values.size, filter.state.ascending, filter.name)
             }
         }
 
         is Filter.CheckBox -> {
-            remaining.remove(filter.name)?.let { filter.state = booleanValue(it, filter.name) }
+            poll()?.let { filter.state = booleanValue(it.value, filter.name) }
         }
 
         is Filter.TriState -> {
-            remaining.remove(filter.name)?.let { filter.state = triStateValue(it, filter.name) }
+            poll()?.let { filter.state = triStateValue(it.value, filter.name) }
         }
 
         else -> {
-            fail("unsupported filter type")
+            if (!remaining[filter.name].isNullOrEmpty()) {
+                fail("unsupported filter type for ${filter.name} (${filter.javaClass.simpleName})")
+            }
         }
     }
 }

@@ -25,6 +25,11 @@ class NetworkHelper(
             .addInterceptor(BrotliInterceptor)
             .build()
 
+    /** Client for requests that need the bot-protection interceptor path. */
+    @Deprecated("The provided regular client should have cloudflare handling capability")
+    val cloudflareClient: OkHttpClient
+        get() = client
+
     companion object {
         const val DEFAULT_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +

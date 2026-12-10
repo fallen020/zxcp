@@ -12,7 +12,7 @@ object ModelMapping {
         SeriesInfo(
             url = manga.url,
             title = manga.title,
-            thumbnailUrl = manga.getThumbnail_url(),
+            thumbnailUrl = manga.thumbnail_url,
             artist = manga.artist,
             author = manga.author,
             status = manga.status,
@@ -25,8 +25,8 @@ object ModelMapping {
         ChapterInfo(
             url = chapter.url,
             name = chapter.name,
-            chapterNumber = chapter.getChapter_number(),
+            chapterNumber = chapter.chapter_number,
             scanlator = chapter.scanlator,
-            dateUpload = chapter.getDate_upload(),
+            dateUpload = chapter.date_upload,
         )
 }

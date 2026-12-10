@@ -65,8 +65,12 @@ abstract class Filter<T>(
     /** Filter grouping related filters under one heading. */
     open class Group<V>(
         name: String,
-        val filters: List<V>,
-    ) : Filter<List<V>>(name, filters)
+        filters: List<V>,
+    ) : Filter<List<V>>(name, filters) {
+        /** The grouped filters. Reads the current state, so reassignment stays visible. */
+        val filters: List<V>
+            get() = state
+    }
 
     /** Filter choosing a sort order from a list. */
     open class Sort(

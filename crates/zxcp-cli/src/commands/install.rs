@@ -5,7 +5,7 @@
 use std::{fs, io::Write, path::Path, sync::Arc};
 
 use serde_json::{Value, json};
-use zxcp_bridge::{SourceInfo, SpawnTransport};
+use zxcp_bridge::{FilterDefinition, PreferenceInfo, SourceInfo, SpawnTransport};
 use zxcp_ext::{BrowseExtension, Store, install as ext_install};
 
 use crate::{
@@ -66,6 +66,325 @@ pub(crate) async fn run_ext_info(
     let code = emit_sources(package, &sources, json, stdout, stderr);
     client.close().await;
     code
+}
+
+/// Which source detail a command asks the bridge for.
+pub(crate) enum SourceDetailQuery {
+    /// Filter definitions.
+    Filters,
+    /// Recorded preference screen.
+    Preferences,
+}
+
+/// Options for one source detail request.
+pub(crate) struct SourceDetailOptions<'a> {
+    /// Source id or name selector.
+    pub(crate) selector: Option<&'a str>,
+    /// Which detail to read.
+    pub(crate) query: SourceDetailQuery,
+}
+
+/// Shows filter definitions or a preference screen for one source of an installed extension.
+pub(crate) async fn run_ext_source_detail(
+    package: &str,
+    options: SourceDetailOptions<'_>,
+    json: bool,
+    factory: SpawnTransport,
+    data_dir: &Path,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+) -> i32 {
+    let SourceDetailOptions { selector, query } = options;
+    if package.trim().is_empty() {
+        return Failure::Usage.report(stdout, stderr, "package must not be empty", json);
+    }
+    let database = data_dir.join(DATABASE_FILE);
+    let store = match Store::open(&database) {
+        Ok(store) => store,
+        Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
+    };
+    let installed = match store.find_installed(package) {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return Failure::Error.report(
+                stdout,
+                stderr,
+                &format!("extension is not installed: {package}"),
+                json,
+            );
+        }
+        Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
+    };
+    let declared = (!installed.extension_lib.is_empty()).then(|| installed.extension_lib.clone());
+    let mut client = match connect_client(factory, declared.as_deref(), None).await {
+        Ok(client) => client,
+        Err(error) => {
+            return Failure::BridgeUnavailable.report(stdout, stderr, &error.to_string(), json);
+        }
+    };
+    let sources = match sources_for_installed(&client, &installed).await {
+        Ok(sources) => sources,
+        Err(error) => {
+            let message = format!(
+                "cannot list sources for {package} ({}): {error}",
+                installed.jar_path
+            );
+            let failure = failure_for_bridge_error(&error);
+            client.close().await;
+            return failure.report(stdout, stderr, &message, json);
+        }
+    };
+    let source = match select_source(&sources, selector) {
+        Ok(source) => source.clone(),
+        Err((message, failure)) => {
+            client.close().await;
+            return failure.report(stdout, stderr, &message, json);
+        }
+    };
+    let jar_path = Path::new(&installed.jar_path);
+    let code = match query {
+        SourceDetailQuery::Filters => match client.get_filter_list(jar_path, &source.id).await {
+            Ok(definitions) => emit_filters(package, &source, &definitions, json, stdout, stderr),
+            Err(error) => report_detail_error(
+                &format!(
+                    "cannot read filters for {} ({}): {error}",
+                    source.name, source.id
+                ),
+                &error,
+                json,
+                stdout,
+                stderr,
+            ),
+        },
+        SourceDetailQuery::Preferences => {
+            match client.get_preference_screen(jar_path, &source.id).await {
+                Ok(screen) => emit_preferences(package, &source, &screen, json, stdout, stderr),
+                Err(error) => report_detail_error(
+                    &format!(
+                        "cannot read preferences for {} ({}): {error}",
+                        source.name, source.id
+                    ),
+                    &error,
+                    json,
+                    stdout,
+                    stderr,
+                ),
+            }
+        }
+    };
+    client.close().await;
+    code
+}
+
+fn select_source<'a>(
+    sources: &'a [SourceInfo],
+    selector: Option<&str>,
+) -> Result<&'a SourceInfo, (String, Failure)> {
+    let matches: Vec<&SourceInfo> = match selector {
+        Some(value) => sources
+            .iter()
+            .filter(|source| source.id == value || source.name.eq_ignore_ascii_case(value))
+            .collect(),
+        None => sources.iter().collect(),
+    };
+    match matches.as_slice() {
+        [only] => Ok(only),
+        [] => Err((
+            match selector {
+                Some(value) => format!("no source matches {value}"),
+                None => "extension publishes no sources".to_owned(),
+            },
+            Failure::Usage,
+        )),
+        many => {
+            let candidates: Vec<_> = many
+                .iter()
+                .map(|source| format!("{} ({})", source.name, source.id))
+                .collect();
+            Err((
+                format!(
+                    "source is ambiguous; pass --source with one of: {}",
+                    candidates.join(", ")
+                ),
+                Failure::Error,
+            ))
+        }
+    }
+}
+
+fn report_detail_error(
+    message: &str,
+    error: &zxcp_bridge::BridgeError,
+    json: bool,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+) -> i32 {
+    failure_for_bridge_error(error).report(stdout, stderr, message, json)
+}
+
+fn source_json(source: &SourceInfo) -> Value {
+    json!({
+        "id": source.id,
+        "name": source.name,
+        "language": source.language,
+    })
+}
+
+fn emit_filters(
+    package: &str,
+    source: &SourceInfo,
+    definitions: &[FilterDefinition],
+    json: bool,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+) -> i32 {
+    let data = json!({
+        "ok": true,
+        "command": "ext filters",
+        "package": package,
+        "source": source_json(source),
+        "filters": definitions,
+    });
+    let mut lines = Vec::new();
+    filter_lines(definitions, "", &mut lines);
+    if lines.is_empty() {
+        lines.push("no filters".to_owned());
+    }
+    let human = lines.join("\n");
+    write_detail(&data, &human, json, stdout, stderr)
+}
+
+fn filter_lines(definitions: &[FilterDefinition], indent: &str, lines: &mut Vec<String>) {
+    for definition in definitions {
+        match definition {
+            FilterDefinition::Header { name } => {
+                lines.push(format!("{indent}HEADER name={name}"));
+            }
+            FilterDefinition::Separator { name } => {
+                lines.push(format!("{indent}SEPARATOR name={name}"));
+            }
+            FilterDefinition::Text { name, value } => {
+                lines.push(format!("{indent}TEXT name={name} default={value}"));
+            }
+            FilterDefinition::Select {
+                name,
+                values,
+                value,
+            } => {
+                lines.push(format!(
+                    "{indent}SELECT name={name} values={} default={value}",
+                    values.join("|")
+                ));
+            }
+            FilterDefinition::CheckBox { name, value } => {
+                lines.push(format!("{indent}CHECKBOX name={name} default={value}"));
+            }
+            FilterDefinition::TriState { name, value } => {
+                lines.push(format!("{indent}TRISTATE name={name} default={value}"));
+            }
+            FilterDefinition::Sort {
+                name,
+                values,
+                value,
+            } => {
+                lines.push(format!(
+                    "{indent}SORT name={name} values={} default={} ascending={}",
+                    values.join("|"),
+                    value.index,
+                    value.ascending
+                ));
+            }
+            FilterDefinition::Group { name, filters } => {
+                lines.push(format!("{indent}GROUP name={name}"));
+                filter_lines(filters, &format!("{indent}  "), lines);
+            }
+            FilterDefinition::Unsupported { name } => {
+                lines.push(format!("{indent}UNSUPPORTED name={name}"));
+            }
+        }
+    }
+}
+
+fn emit_preferences(
+    package: &str,
+    source: &SourceInfo,
+    screen: &zxcp_bridge::PreferenceScreenInfo,
+    json: bool,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+) -> i32 {
+    let data = json!({
+        "ok": true,
+        "command": "ext preferences",
+        "package": package,
+        "source": source_json(source),
+        "configured": screen.configured,
+        "preferences": screen.preferences,
+    });
+    let human = if screen.preferences.is_empty() {
+        "no preferences".to_owned()
+    } else {
+        screen
+            .preferences
+            .iter()
+            .map(preference_line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    write_detail(&data, &human, json, stdout, stderr)
+}
+
+fn preference_line(preference: &PreferenceInfo) -> String {
+    let mut parts = vec![format!("kind={}", preference.kind)];
+    if let Some(key) = &preference.key {
+        parts.push(format!("key={key}"));
+    }
+    if let Some(title) = &preference.title {
+        parts.push(format!("title={title}"));
+    }
+    if let Some(summary) = &preference.summary {
+        parts.push(format!("summary={summary}"));
+    }
+    parts.push(format!("enabled={}", preference.enabled));
+    parts.push(format!("visible={}", preference.visible));
+    if let Some(checked) = preference.checked {
+        parts.push(format!("checked={checked}"));
+    }
+    if let Some(text) = &preference.text {
+        parts.push(format!("text={text}"));
+    }
+    if let Some(value) = &preference.value {
+        parts.push(format!("value={value}"));
+    }
+    if let Some(values) = &preference.values {
+        parts.push(format!("values={}", values.join(",")));
+    }
+    if let Some(entries) = &preference.entries {
+        parts.push(format!("entries={}", entries.join("|")));
+    }
+    if let Some(entry_values) = &preference.entry_values {
+        parts.push(format!("entryValues={}", entry_values.join("|")));
+    }
+    format!("PREFERENCE {}", parts.join(" "))
+}
+
+fn write_detail(
+    data: &Value,
+    human: &str,
+    json: bool,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+) -> i32 {
+    let written = if json {
+        let _ = writeln!(stderr, "{human}");
+        writeln!(stdout, "{data}")
+    } else {
+        writeln!(stdout, "{human}")
+    };
+    match written {
+        Ok(()) => 0,
+        Err(error) => Failure::Error.report_write_failure(stderr, &error.to_string(), json),
+    }
 }
 
 fn emit_sources(
@@ -143,6 +462,8 @@ pub(crate) fn run_ext(
                 ExtCommand::Search { query } => ("ext search", Some(query.as_str())),
                 ExtCommand::Install { .. } => ("ext install", None),
                 ExtCommand::Info { .. } => ("ext info", None),
+                ExtCommand::Filters { .. } => ("ext filters", None),
+                ExtCommand::Preferences { .. } => ("ext preferences", None),
                 ExtCommand::Update { .. } => ("ext update", None),
                 ExtCommand::Remove { .. } => ("ext remove", None),
             };

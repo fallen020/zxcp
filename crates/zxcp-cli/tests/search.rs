@@ -811,3 +811,63 @@ async fn an_empty_store_reports_that_no_source_is_available() {
             .is_some_and(|message| message.contains("no source is available"))
     );
 }
+
+#[tokio::test]
+async fn search_sort_filter_sends_its_direction() {
+    let dir = test_dir("sort-direction");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let factory = search_factory(
+        vec![("alpha.jar", ALPHA_SOURCES)],
+        vec![("123", page(ALPHA_PAGE))],
+        Some(requests),
+    );
+    let (code, stdout, stderr) = run(
+        search("alpha", None, &["Order=1:desc"], dir.path()),
+        factory,
+    )
+    .await;
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let mut search_request = None;
+    while let Ok(request) = received.try_recv() {
+        if request["method"] == "getSearchManga" {
+            search_request = Some(request);
+        }
+    }
+    let request = search_request.expect("search request was sent");
+    assert_eq!(
+        request["params"]["filters"],
+        json!([{"name": "Order", "value": "1:desc"}])
+    );
+}
+
+#[tokio::test]
+async fn search_text_filter_keeps_a_desc_suffix_literally() {
+    let dir = test_dir("text-suffix");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let factory = search_factory(
+        vec![("alpha.jar", ALPHA_SOURCES)],
+        vec![("123", page(ALPHA_PAGE))],
+        Some(requests),
+    );
+    let (code, stdout, stderr) = run(
+        search("alpha", None, &["Author=Smith:desc"], dir.path()),
+        factory,
+    )
+    .await;
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let mut search_request = None;
+    while let Ok(request) = received.try_recv() {
+        if request["method"] == "getSearchManga" {
+            search_request = Some(request);
+        }
+    }
+    let request = search_request.expect("search request was sent");
+    assert_eq!(
+        request["params"]["filters"],
+        json!([{"name": "Author", "value": "Smith:desc"}])
+    );
+}

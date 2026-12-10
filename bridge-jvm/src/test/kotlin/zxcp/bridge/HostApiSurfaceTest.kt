@@ -44,6 +44,23 @@ class HostApiSurfaceTest {
     }
 
     @Test
+    fun `page builds with the published default arguments`() {
+        assertEquals("https://example.invalid/1.png", Page(0, "https://example.invalid/1.png").url)
+        assertEquals(null, Page(0, "https://example.invalid/1.png").imageUrl)
+        assertEquals("https://img.invalid/1.png", Page(1, "p", "https://img.invalid/1.png").imageUrl)
+    }
+
+    @Test
+    fun `mangas page exposes components and copy defaults`() {
+        val page = MangasPage(emptyList(), true)
+
+        assertEquals(emptyList(), page.component1())
+        assertEquals(true, page.component2())
+        assertEquals(true, page.copy().hasNextPage)
+        assertEquals(false, page.copy(hasNextPage = false).hasNextPage)
+    }
+
+    @Test
     fun `http source id uses the versioned lowercase name`() {
         val source = IdSource("Comic Asura", "en")
 

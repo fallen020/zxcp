@@ -11,6 +11,145 @@ pub struct SearchFilter {
     pub name: String,
     /// Value to apply, carried as text on the wire.
     pub value: String,
+    /// Sort direction for a sort filter; omitted on the wire when not supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ascending: Option<bool>,
+}
+
+/// One sort choice published by a source filter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SortSelection {
+    /// Index of the chosen sort value.
+    pub index: i32,
+    /// Whether the chosen order runs ascending.
+    pub ascending: bool,
+}
+
+/// One filter definition published by a source, with its current default state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum FilterDefinition {
+    /// Structural heading with no value.
+    Header {
+        /// Heading text.
+        name: String,
+    },
+    /// Structural separator with no value.
+    Separator {
+        /// Separator text, empty by default.
+        name: String,
+    },
+    /// Free-text filter.
+    Text {
+        /// Filter name.
+        name: String,
+        /// Current text value.
+        value: String,
+    },
+    /// Filter choosing one value from a list.
+    Select {
+        /// Filter name.
+        name: String,
+        /// Values the user can choose.
+        values: Vec<String>,
+        /// Index of the current value.
+        value: i32,
+    },
+    /// Boolean filter.
+    CheckBox {
+        /// Filter name.
+        name: String,
+        /// Current value.
+        value: bool,
+    },
+    /// Three-state filter value.
+    TriState {
+        /// Filter name.
+        name: String,
+        /// Current state code.
+        value: i32,
+    },
+    /// Filter choosing a sort order and direction.
+    Sort {
+        /// Filter name.
+        name: String,
+        /// Sort values the user can choose.
+        values: Vec<String>,
+        /// Current choice and direction.
+        value: SortSelection,
+    },
+    /// Group of related filters under one heading.
+    Group {
+        /// Group name.
+        name: String,
+        /// Nested filter definitions.
+        filters: Vec<FilterDefinition>,
+    },
+    /// A filter kind this host does not render or apply.
+    Unsupported {
+        /// Filter name.
+        name: String,
+    },
+}
+
+/// One preference definition recorded from a source preference screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreferenceInfo {
+    /// Preference kind, such as `switch`, `editText`, or `list`.
+    pub kind: String,
+    /// Stored preference key, when the preference has one.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Title shown for the preference.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Summary shown under the title.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Whether the preference can be changed.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Whether the preference is shown.
+    #[serde(default)]
+    pub visible: bool,
+    /// Default value recorded for the preference.
+    #[serde(default)]
+    pub default_value: Option<serde_json::Value>,
+    /// Current state of a two-state preference.
+    #[serde(default)]
+    pub checked: Option<bool>,
+    /// Summary shown while a two-state preference is on.
+    #[serde(default)]
+    pub summary_on: Option<String>,
+    /// Summary shown while a two-state preference is off.
+    #[serde(default)]
+    pub summary_off: Option<String>,
+    /// Current text of a text preference.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Current value of a list preference.
+    #[serde(default)]
+    pub value: Option<serde_json::Value>,
+    /// Currently stored values of a multi-select preference.
+    #[serde(default)]
+    pub values: Option<Vec<String>>,
+    /// Labels of a list preference.
+    #[serde(default)]
+    pub entries: Option<Vec<String>>,
+    /// Stored values of a list preference.
+    #[serde(default)]
+    pub entry_values: Option<Vec<String>>,
+}
+
+/// A recorded preference screen of one source.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreferenceScreenInfo {
+    /// Whether the source defines a preference screen.
+    pub configured: bool,
+    /// Recorded preference definitions in display order.
+    pub preferences: Vec<PreferenceInfo>,
 }
 
 /// One source published by an Extension.
