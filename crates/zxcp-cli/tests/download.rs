@@ -410,7 +410,11 @@ impl Write for SharedStream {
 }
 
 fn series_dir(output: &Path) -> PathBuf {
-    output.join("Alpha Source").join("Alpha Series")
+    // Production canonicalizes the series directory, so expected paths
+    // must canonicalize the output prefix when the temp directory is
+    // reached through a symlink.
+    let base = fs::canonicalize(output).unwrap_or_else(|_| output.to_path_buf());
+    base.join("Alpha Source").join("Alpha Series")
 }
 
 fn staging_entries(root: &Path) -> Vec<PathBuf> {
