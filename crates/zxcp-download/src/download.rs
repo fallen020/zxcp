@@ -18,6 +18,8 @@ use tokio::{
     time::sleep,
 };
 
+use zxcp_core::{sync_file, sync_parent_dir};
+
 use crate::{
     ComicChapter, ComicSeries, StagedPage, chapter_file_name, comic_info_xml, sanitize_segment,
     sniff_image_extension, unique_path, write_cbz,
@@ -293,27 +295,6 @@ struct PublishedArchive {
     page_urls: Vec<String>,
 }
 
-fn sync_file(path: &Path) -> Result<(), String> {
-    fs::File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| error.to_string())
-}
-
-fn sync_parent_dir(path: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    let _ = path;
-    #[cfg(not(windows))]
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::File::open(parent)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(())
-}
-
 fn write_published_marker(
     staging: &Path,
     destination: &Path,
@@ -340,8 +321,8 @@ fn write_published_marker(
     }
     let marker = staging.join(".published");
     fs::write(&marker, text).map_err(|error| error.to_string())?;
-    sync_file(&marker)?;
-    sync_parent_dir(&marker)
+    sync_file(&marker).map_err(|error| error.to_string())?;
+    sync_parent_dir(&marker).map_err(|error| error.to_string())
 }
 
 fn read_published_archive(staging: &Path) -> Option<PublishedArchive> {
@@ -1118,16 +1099,5 @@ mod tests {
                 .expect("read root")
                 .any(|entry| entry.is_ok_and(|entry| entry.file_name() == "CON"))
         );
-    }
-
-    #[test]
-    fn sync_helpers_flush_files_and_report_missing_paths() {
-        let root = tempfile::tempdir().expect("temporary directory");
-        let file = root.path().join(".published");
-        fs::write(&file, b"intent").expect("write marker");
-
-        super::sync_file(&file).expect("sync existing file");
-        super::sync_parent_dir(&file).expect("sync parent directory");
-        assert!(super::sync_file(&root.path().join("missing")).is_err());
     }
 }

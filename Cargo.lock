@@ -1492,6 +1492,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "zip",
+ "zxcp-core",
 ]
 
 [[package]]

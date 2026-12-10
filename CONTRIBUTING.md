@@ -1,14 +1,21 @@
 # Contributing
 
-Thanks for taking the time to contribute! Every thoughtful bug report, documentation improvement, and code change makes this project better.
-
 By contributing, you agree that your contribution is licensed under the project's GPL-3.0-or-later license.
 
 Please read and follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Development setup
 
-You need a Rust toolchain, a Java 21 JDK, and Python 3.11 or newer. The Kotlin host uses the committed Gradle wrapper in `bridge-jvm/`.
+Install these tools first:
+
+- Rust 1.89+ ([Install Rust](https://rust-lang.org/tools/install/)).
+- Java 21 ([Adoptium Temurin 21](https://adoptium.net/temurin/releases/?version=21)).
+- Python 3.11+ ([Python downloads](https://www.python.org/downloads/)).
+- [`uv`](https://docs.astral.sh/uv/), which runs the pinned Ruff from `scripts/pyproject.toml` during the gate.
+
+Detekt 1.23.8 fails on JDK 25, so the JVM gate runs on Java 21. The Kotlin host uses the committed Gradle wrapper in `bridge-jvm/`, so no system Gradle install is needed.
+
+The workflow lint downloads a pinned actionlint build on Linux x86_64 when none is installed. On other platforms, put actionlint 1.7.12 on your `PATH` first.
 
 Build the bridge JAR before running a build or tests that need it:
 
@@ -22,7 +29,7 @@ The code lives in five crates under `crates/`:
 
 | Crate | Responsibility |
 |---|---|
-| `zxcp-core` | Domain types, path sanitizing, config, and shared errors. |
+| `zxcp-core` | Protocol version, supported extension library versions, exit codes, and the file sync helpers shared by extension install and download publication. Path sanitizing lives in `zxcp-download`, and config resolution lives in `zxcp-cli`. |
 | `zxcp-bridge` | Java runtime discovery, bridge process supervision, and the JSON-RPC client. |
 | `zxcp-ext` | Repository indexes, extension install and update, trust, and SQLite storage. |
 | `zxcp-download` | Download queue, page pipeline, CBZ output, and metadata files. |
@@ -61,7 +68,14 @@ Run the full local gate before opening a pull request:
 python3 scripts/check.py
 ```
 
-The script runs Rust format, Clippy, tests, and `cargo doc`, then Kotlin/Gradle `ktlintCheck`, `detekt`, `test`, and `build`, then Python Ruff checks when script changes are detected. Workflow YAML files are linted when the `workflow` scope is selected.
+The script runs the scopes in this order:
+
+- Python. Ruff format and lint run when a Python check file changed (a direct `scripts/*.py` file, a module under `scripts/tests/`, `scripts/pyproject.toml`, or `scripts/.gitignore`). The unit tests in `scripts/tests/` run whenever the python scope runs.
+- Rust. `cargo fmt --check`, Clippy with warnings denied, `cargo test`, and `cargo doc`.
+- JVM. `ktlintCheck`, `detekt`, `test`, and `build` in one Gradle call.
+- Workflow. `actionlint` over `.github/workflows/*.yml` and `*.yaml`.
+
+A failing step stops the run. The default run includes every scope, workflow linting included. Use `--only` to run a subset in the same order.
 
 For more gate options, run:
 

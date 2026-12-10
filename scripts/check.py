@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import os
 import platform
 import shutil
@@ -182,8 +183,8 @@ def _actionlint_archive_name() -> str:
             f"{system}/{machine}; install actionlint {ACTIONLINT_VERSION} "
             f"or use a supported platform ({supported})"
         )
-    suffix = {"x86_64": "amd64", "aarch64": "arm64"}[machine]
-    name = {"Linux": "linux", "Darwin": "darwin"}[system]
+    suffix = {"x86_64": "amd64"}[machine]
+    name = {"Linux": "linux"}[system]
     return f"actionlint_{ACTIONLINT_VERSION}_{name}_{suffix}.tar.gz"
 
 
@@ -258,7 +259,13 @@ def run_workflow_checks(root: Path) -> int:
         return 0
     try:
         binary, temp = resolve_actionlint()
-    except (OSError, RuntimeError, tarfile.TarError, urllib.error.URLError) as error:
+    except (
+        OSError,
+        RuntimeError,
+        tarfile.TarError,
+        urllib.error.URLError,
+        http.client.HTTPException,
+    ) as error:
         if isinstance(error, (TimeoutError, socket.timeout)):
             print(
                 f"FAIL: actionlint (download timed out after {ACTIONLINT_DOWNLOAD_TIMEOUT_SECONDS}s: {error})",
@@ -277,18 +284,6 @@ def run_workflow_checks(root: Path) -> int:
     finally:
         if temp is not None:
             temp.cleanup()
-
-
-def gate_commands(root: Path) -> list[tuple[list[str], Path]]:
-    """Return all quality gate commands in their documented order.
-
-    Args:
-        root: Repository root directory.
-
-    Returns:
-        Rust gates followed by the JVM gate, each with its directory.
-    """
-    return rust_commands(root) + jvm_commands(root)
 
 
 def run_command(command: list[str], cwd: Path) -> int:
@@ -312,6 +307,39 @@ def run_command(command: list[str], cwd: Path) -> int:
     return result.returncode
 
 
+def _git_text(root: Path, args: list[str]) -> str | None:
+    """Run a git command and return its decoded stdout.
+
+    Decoding uses surrogateescape, so a path whose bytes are not valid
+    UTF-8 in the locale comes back with surrogate escapes instead of
+    raising. Callers only test ASCII prefixes and suffixes on paths,
+    so escaped bytes are harmless.
+
+    Args:
+        root: Repository root directory.
+        args: Arguments after ``git``.
+
+    Returns:
+        Stdout on success, or ``None`` when git is unavailable or
+        the command fails.
+    """
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            check=False,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout
+
+
 def _git_lines(root: Path, args: list[str]) -> list[str] | None:
     """Run a git command and return its output lines.
 
@@ -323,19 +351,32 @@ def _git_lines(root: Path, args: list[str]) -> list[str] | None:
         Output lines on success, or ``None`` when git is unavailable or
         the command fails.
     """
-    try:
-        result = subprocess.run(
-            ["git", *args],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError:
+    text = _git_text(root, args)
+    if text is None:
         return None
-    if result.returncode != 0:
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def _git_paths(root: Path, args: list[str]) -> list[str] | None:
+    """Run a git command that lists paths and return the raw paths.
+
+    Callers pass ``-z`` so Git reports paths NUL-terminated and without
+    the display quoting it applies to unusual names. Entries are
+    returned exactly as Git reports them; no stripping happens, so a
+    name with spaces survives intact.
+
+    Args:
+        root: Repository root directory.
+        args: Arguments after ``git``, including ``-z``.
+
+    Returns:
+        Paths on success, or ``None`` when git is unavailable or
+        the command fails.
+    """
+    text = _git_text(root, args)
+    if text is None:
         return None
-    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return [path for path in text.split("\0") if path]
 
 
 PYTHON_TOOLING_FILES: tuple[str, ...] = ("pyproject.toml", ".gitignore")
@@ -454,22 +495,29 @@ def changed_python_scripts(
             git_responded = True
         return lines
 
+    def collect_paths(args: list[str]) -> list[str] | None:
+        nonlocal git_responded
+        paths = _git_paths(root, args)
+        if paths is not None:
+            git_responded = True
+        return paths
+
     base_sha, notes = _merge_base(root, explicit_base, environ, collect)
     undetected = False
     if base_sha is not None:
-        committed = collect(
-            ["diff", "--name-only", base_sha, "HEAD", "--no-renames", "--", "scripts"]
+        committed = collect_paths(
+            ["diff", "-z", "--name-only", base_sha, "HEAD", "--no-renames", "--", "scripts"]
         )
         if committed is None:
             undetected = True
         elif committed:
             changed.update(committed)
     for args in (
-        ["diff", "--name-only", "--no-renames", "--", "scripts"],
-        ["diff", "--cached", "--name-only", "--no-renames", "--", "scripts"],
-        ["ls-files", "--others", "--exclude-standard", "--", "scripts"],
+        ["diff", "-z", "--name-only", "--no-renames", "--", "scripts"],
+        ["diff", "-z", "--cached", "--name-only", "--no-renames", "--", "scripts"],
+        ["ls-files", "-z", "--others", "--exclude-standard", "--", "scripts"],
     ):
-        lines = collect(args)
+        lines = collect_paths(args)
         if lines is None:
             undetected = True
         elif lines:

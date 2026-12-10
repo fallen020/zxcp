@@ -23,6 +23,14 @@ fn cli() -> Command {
     Command::cargo_bin("zxcp").expect("zxcp binary")
 }
 
+/// Remove the platform executable suffix clap copies from the argv0 file name.
+///
+/// On Windows the binary file is `zxcp.exe`, so help renders
+/// `Usage: zxcp.exe ...`. The snapshot records the canonical name.
+fn normalize_help_for_snapshot(text: String) -> String {
+    text.replacen("Usage: zxcp.exe", "Usage: zxcp", 1)
+}
+
 fn config_file(dir: &TempDir, body: &Value) -> std::path::PathBuf {
     let path = dir.path().join("config.json");
     std::fs::write(&path, serde_json::to_vec(body).expect("serialize config"))
@@ -360,7 +368,24 @@ fn failure_code_set_is_snapshotted() {
 fn top_level_help_is_snapshotted() {
     let output = cli().arg("--help").output().expect("run --help");
     assert!(output.status.success());
-    assert_snapshot!(String::from_utf8(output.stdout).expect("help is UTF-8"));
+    let text = String::from_utf8(output.stdout).expect("help is UTF-8");
+    assert_snapshot!(normalize_help_for_snapshot(text));
+}
+
+#[test]
+fn help_snapshot_normalizes_the_executable_suffix() {
+    let rendered = "Usage: zxcp.exe [OPTIONS] <COMMAND>\n\nCommands:\n";
+    assert_eq!(
+        normalize_help_for_snapshot(rendered.to_owned()),
+        "Usage: zxcp [OPTIONS] <COMMAND>\n\nCommands:\n"
+    );
+    let plain = "Usage: zxcp [OPTIONS] <COMMAND>\n";
+    assert_eq!(normalize_help_for_snapshot(plain.to_owned()), plain);
+    let elsewhere = "Usage: zxcp.exe [OPTIONS] <COMMAND>\nRun zxcp.exe --help later.\n";
+    assert_eq!(
+        normalize_help_for_snapshot(elsewhere.to_owned()),
+        "Usage: zxcp [OPTIONS] <COMMAND>\nRun zxcp.exe --help later.\n"
+    );
 }
 
 #[test]
@@ -371,8 +396,11 @@ fn every_documented_exit_code_is_observed() {
     let bad_flag = cli().arg("--not-a-flag").output().expect("bad flag");
     assert_eq!(bad_flag.status.code(), Some(2));
 
+    let data = TempDir::new().expect("data directory");
     let general = cli()
-        .args(["--json", "search", "nothing"])
+        .args(["--json", "--data-dir"])
+        .arg(data.path())
+        .args(["search", "nothing"])
         .output()
         .expect("search without a source");
     assert_eq!(general.status.code(), Some(1));

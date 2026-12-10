@@ -3,7 +3,9 @@
 //! Shared vocabulary for ZXCP.
 //!
 //! This crate owns the values both sides of the CLI-to-bridge boundary agree on, including the
-//! ZXCP Protocol Version and the set of Extension Library Versions this build understands.
+//! ZXCP Protocol Version and the set of Extension Library Versions this build understands. It
+//! also owns the file durability helpers shared by extension installation and download
+//! publication, so a crash-safety fix lands in one place.
 
 #![deny(missing_docs)]
 
@@ -44,6 +46,41 @@ pub const EXIT_TRUST_CONFIRMATION_REQUIRED: i32 = 4;
 /// Exit code returned when the bridge is missing, incompatible, or unrecoverable.
 pub const EXIT_BRIDGE_UNAVAILABLE: i32 = 5;
 
+/// Flush a file's contents to storage.
+///
+/// # Errors
+///
+/// Returns the OS error when the file cannot be opened or flushed.
+pub fn sync_file(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::File::open(path).and_then(|file| file.sync_all())
+}
+
+/// Flush the directory holding a file to storage, so a rename or create
+/// of that file survives a crash.
+///
+/// Windows has no directory flush, so this is a no-op there.
+///
+/// # Errors
+///
+/// Returns the OS error when the directory cannot be opened or flushed.
+pub fn sync_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let _ = path;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::File::open(parent).and_then(|dir| dir.sync_all())?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,5 +117,22 @@ mod tests {
     #[test]
     fn trust_confirmation_exit_code_is_four() {
         assert_eq!(EXIT_TRUST_CONFIRMATION_REQUIRED, 4);
+    }
+
+    #[test]
+    fn sync_helpers_flush_files_and_report_missing_paths() {
+        let dir = std::env::temp_dir().join(format!("zxcp-core-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create sync test directory");
+        let file = dir.join("marker.txt");
+        std::fs::write(&file, b"intent").expect("write file");
+
+        sync_file(&file).expect("sync existing file");
+        sync_parent_dir(&file).expect("sync parent directory");
+        assert!(sync_file(&dir.join("missing.txt")).is_err());
+        #[cfg(unix)]
+        assert!(sync_parent_dir(&dir.join("missing-dir").join("file.txt")).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

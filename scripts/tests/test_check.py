@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import importlib.util
 import io
 import os
@@ -35,7 +36,13 @@ check = load_check()
 def completed(
     command: list[str], returncode: int = 0, stdout: str = ""
 ) -> subprocess.CompletedProcess[str]:
-    """Build a completed-process result for a mocked subprocess call."""
+    """Build a completed-process result for a mocked subprocess call.
+
+    Canned path lists are written newline-separated; a command that
+    passes ``-z`` receives the same list NUL-separated, as Git does.
+    """
+    if "-z" in command:
+        stdout = stdout.replace("\n", "\x00")
     return subprocess.CompletedProcess(
         args=command,
         returncode=returncode,
@@ -87,8 +94,10 @@ def fake_git(
             return completed(command, stdout=untracked)
         if "--cached" in command:
             return completed(command, stdout=staged)
-        if "HEAD" in command and len(command) > 3 and command[3] in committed:
-            return completed(command, stdout=committed[command[3]])
+        if "HEAD" in command and len(command) > 3:
+            sha = command[command.index("HEAD") - 1]
+            if sha in committed:
+                return completed(command, stdout=committed[sha])
         if "diff" in command and "HEAD" in command:
             return completed(command)
         return completed(command, stdout=unstaged)
@@ -377,6 +386,55 @@ class ChangedPythonScriptsTests(unittest.TestCase):
         self.assertTrue(used_base)
         self.assertTrue(any("missing-base" in note for note in notes))
 
+    def test_path_lists_are_read_without_display_quoting(self) -> None:
+        """Path lists use NUL termination so quoted names stay raw."""
+
+        def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if "merge-base" in command:
+                return completed(command, stdout="sha1\n")
+            if "rev-parse" in command:
+                return completed(command, returncode=128)
+            if "diff" in command and "HEAD" in command:
+                if "-z" in command:
+                    return completed(command, stdout="scripts/café.py\x00scripts/my file.py\x00")
+                return completed(
+                    command,
+                    stdout='"scripts/caf\\303\\251.py"\n"scripts/my file.py"\n',
+                )
+            return completed(command)
+
+        with mock.patch.object(check.subprocess, "run", side_effect=run):
+            changed, _used_base, _notes = check.changed_python_scripts(
+                Path("repo"), environ={"ZXCP_CHECK_BASE": "devbase"}
+            )
+        self.assertEqual(changed, {"scripts/café.py", "scripts/my file.py"})
+
+    def test_non_utf8_path_survives_path_decoding(self) -> None:
+        """A Latin-1 path byte is escaped, not a decode traceback."""
+
+        def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if "merge-base" in command:
+                return completed(command, stdout="sha1\n")
+            if "rev-parse" in command:
+                return completed(command, returncode=128)
+            if "diff" in command and "HEAD" in command:
+                raw = b"scripts/caf\xe9.py\x00"
+                encoding = kwargs.get("encoding") or "utf-8"
+                errors = kwargs.get("errors") or "strict"
+                assert isinstance(encoding, str)
+                assert isinstance(errors, str)
+                stdout = raw.decode(encoding, errors)
+                return subprocess.CompletedProcess(
+                    args=command, returncode=0, stdout=stdout, stderr=""
+                )
+            return completed(command)
+
+        with mock.patch.object(check.subprocess, "run", side_effect=run):
+            changed, _used_base, _notes = check.changed_python_scripts(
+                Path("repo"), environ={"ZXCP_CHECK_BASE": "devbase"}
+            )
+        self.assertEqual(changed, {"scripts/caf\udce9.py"})
+
 
 class ScopeSelectionTests(unittest.TestCase):
     """Check pure scope selection for the --only option."""
@@ -443,42 +501,41 @@ class WorkflowGateTests(unittest.TestCase):
                 ],
             )
 
+    def test_truncated_actionlint_download_is_a_clean_failure(self) -> None:
+        """A truncated download reports FAIL instead of a traceback."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            (workflows / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(
+                    check,
+                    "resolve_actionlint",
+                    side_effect=http.client.IncompleteRead(b"partial"),
+                ),
+                contextlib.redirect_stderr(stderr),
+            ):
+                result = check.run_workflow_checks(root)
+        self.assertEqual(result, 1)
+        self.assertIn("FAIL: actionlint", stderr.getvalue())
+
+    def test_unsupported_platform_fails_with_a_clear_message(self) -> None:
+        """An unpinned platform names the supported platform instead of guessing."""
+        with (
+            mock.patch.object(check.platform, "system", return_value="Darwin"),
+            mock.patch.object(check.platform, "machine", return_value="arm64"),
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            check._actionlint_archive_name()
+        message = str(raised.exception)
+        self.assertIn("no pinned actionlint archive for Darwin/arm64", message)
+        self.assertIn("Linux/x86_64", message)
+
 
 class GateCommandTests(unittest.TestCase):
-    """Check the gate list and its order."""
-
-    def test_gate_commands_run_in_documented_order(self) -> None:
-        """The five gates are formatting, lint, test, docs, and JVM build."""
-        wrapper = "gradlew.bat" if sys.platform == "win32" else "gradlew"
-        jvm_command = [str(Path("repo") / "bridge-jvm" / wrapper)]
-        if sys.platform == "win32":
-            jvm_command = [
-                os.environ.get("COMSPEC", "cmd.exe"),
-                "/c",
-                wrapper,
-            ]
-        jvm_command += ["ktlintCheck", "detekt", "test", "build"]
-        commands = [command for command, _cwd in check.gate_commands(Path("repo"))]
-        self.assertEqual(
-            commands,
-            [
-                ["cargo", "fmt", "--all", "--check"],
-                [
-                    "cargo",
-                    "clippy",
-                    "--workspace",
-                    "--all-targets",
-                    "--all-features",
-                    "--locked",
-                    "--",
-                    "-D",
-                    "warnings",
-                ],
-                ["cargo", "test", "--workspace", "--locked"],
-                ["cargo", "doc", "--workspace", "--no-deps", "--locked"],
-                jvm_command,
-            ],
-        )
+    """Check the JVM gate command and its working directory."""
 
     def test_windows_jvm_command_uses_command_interpreter(self) -> None:
         """The Windows branch runs the batch wrapper through ``COMSPEC``."""
@@ -499,8 +556,45 @@ class GateCommandTests(unittest.TestCase):
 
     def test_jvm_gate_runs_in_bridge_project(self) -> None:
         """The JVM gate runs with the bridge project as working directory."""
-        gates = check.gate_commands(Path("repo"))
+        gates = check.jvm_commands(Path("repo"))
         self.assertEqual(gates[-1][1], Path("repo") / "bridge-jvm")
+
+    def test_rust_gate_commands_are_pinned(self) -> None:
+        """The Rust gate is format, Clippy, test, and docs, in that order."""
+        gates = check.rust_commands(Path("repo"))
+        self.assertEqual(
+            [command for command, _cwd in gates],
+            [
+                ["cargo", "fmt", "--all", "--check"],
+                [
+                    "cargo",
+                    "clippy",
+                    "--workspace",
+                    "--all-targets",
+                    "--all-features",
+                    "--locked",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+                ["cargo", "test", "--workspace", "--locked"],
+                ["cargo", "doc", "--workspace", "--no-deps", "--locked"],
+            ],
+        )
+        self.assertTrue(all(cwd == Path("repo") for _command, cwd in gates))
+
+    def test_jvm_gate_command_is_pinned(self) -> None:
+        """The JVM gate is one wrapper call with the four pinned tasks."""
+        wrapper = "gradlew.bat" if sys.platform == "win32" else "gradlew"
+        expected = [str(Path("repo") / "bridge-jvm" / wrapper)]
+        if sys.platform == "win32":
+            expected = [os.environ.get("COMSPEC", "cmd.exe"), "/c", wrapper]
+        expected += ["ktlintCheck", "detekt", "test", "build"]
+        gates = check.jvm_commands(Path("repo"))
+        self.assertEqual(len(gates), 1)
+        command, cwd = gates[0]
+        self.assertEqual(command, expected)
+        self.assertEqual(cwd, Path("repo") / "bridge-jvm")
 
 
 if __name__ == "__main__":

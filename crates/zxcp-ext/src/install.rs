@@ -11,7 +11,7 @@ use std::{
 
 use sha2::Digest as _;
 
-use zxcp_core::library_version_supported;
+use zxcp_core::{library_version_supported, sync_file, sync_parent_dir};
 
 use crate::{
     error::{Error, Result, io_error},
@@ -269,8 +269,8 @@ fn publish(database: &Path, pending: &PendingInstall, fingerprint: &str) -> Resu
         && pending.final_path.exists()
     {
         fs::copy(&pending.final_path, backup).map_err(|error| io_error(&error))?;
-        sync_file(backup)?;
-        sync_parent_dir(backup)?;
+        sync_file(backup).map_err(|error| io_error(&error))?;
+        sync_parent_dir(backup).map_err(|error| io_error(&error))?;
         backup_path = Some(backup.clone());
     }
     let intent = PublishIntent {
@@ -346,9 +346,9 @@ fn publish(database: &Path, pending: &PendingInstall, fingerprint: &str) -> Resu
 }
 
 fn publish_artifact(pending: &PendingInstall) -> Result<()> {
-    sync_file(&pending.staging_path)?;
+    sync_file(&pending.staging_path).map_err(|error| io_error(&error))?;
     fs::rename(&pending.staging_path, &pending.final_path).map_err(|error| io_error(&error))?;
-    sync_parent_dir(&pending.final_path)
+    sync_parent_dir(&pending.final_path).map_err(|error| io_error(&error))
 }
 
 fn rollback_to_previous(
@@ -374,27 +374,6 @@ fn rollback_to_previous(
     } else {
         store.remove_installed(package)?;
         remove_path(intended_path)?;
-    }
-    Ok(())
-}
-
-fn sync_file(path: &Path) -> Result<()> {
-    fs::File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| io_error(&error))
-}
-
-fn sync_parent_dir(path: &Path) -> Result<()> {
-    #[cfg(windows)]
-    let _ = path;
-    #[cfg(not(windows))]
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::File::open(parent)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|error| io_error(&error))?;
     }
     Ok(())
 }
@@ -477,8 +456,8 @@ fn write_publish_marker(marker_path: &Path, intent: &PublishIntent) -> Result<()
         intent.expected_pin,
     );
     fs::write(marker_path, text).map_err(|error| io_error(&error))?;
-    sync_file(marker_path)?;
-    sync_parent_dir(marker_path)
+    sync_file(marker_path).map_err(|error| io_error(&error))?;
+    sync_parent_dir(marker_path).map_err(|error| io_error(&error))
 }
 
 fn read_publish_marker(marker_path: &Path) -> Option<PublishIntent> {
@@ -531,12 +510,12 @@ fn restore_backup(backup: &Path, target: &Path) -> Result<()> {
     }
     let temporary = target.with_extension(format!("jar.restore-{}", unique_id()));
     fs::copy(backup, &temporary).map_err(|error| io_error(&error))?;
-    sync_file(&temporary)?;
+    sync_file(&temporary).map_err(|error| io_error(&error))?;
     if let Err(error) = fs::rename(&temporary, target) {
         let _ = fs::remove_file(&temporary);
         return Err(io_error(&error));
     }
-    sync_parent_dir(target)
+    sync_parent_dir(target).map_err(|error| io_error(&error))
 }
 
 fn reconcile_publish_markers(extensions_dir: &Path, store: &Store) -> Result<()> {
@@ -1155,16 +1134,5 @@ mod tests {
         );
         assert!(!marker.exists(), "publish marker survived recovery");
         assert!(!backup.exists(), "backup survived recovery");
-    }
-
-    #[test]
-    fn sync_helpers_flush_files_and_report_missing_paths() {
-        let dir = tempfile::tempdir().expect("temporary directory");
-        let file = dir.path().join("marker.txt");
-        fs::write(&file, b"intent").expect("write file");
-
-        sync_file(&file).expect("sync existing file");
-        sync_parent_dir(&file).expect("sync parent directory");
-        assert!(sync_file(&dir.path().join("missing.txt")).is_err());
     }
 }

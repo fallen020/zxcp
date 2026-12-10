@@ -96,10 +96,24 @@ class CommandShapeTests(unittest.TestCase):
     def test_live_platform_is_linux_x64_only(self) -> None:
         """Only Linux x64 counts as a supported live platform."""
         self.assertTrue(release_e2e.supported_live_platform("Linux", "x86_64"))
-        self.assertTrue(release_e2e.supported_live_platform("Linux", "AMD64"))
+        self.assertFalse(release_e2e.supported_live_platform("Linux", "AMD64"))
         self.assertFalse(release_e2e.supported_live_platform("Darwin", "arm64"))
         self.assertFalse(release_e2e.supported_live_platform("Linux", "aarch64"))
         self.assertFalse(release_e2e.supported_live_platform("Windows", "AMD64"))
+
+    def test_binary_path_honors_cargo_target_dir(self) -> None:
+        """A relocated Cargo target directory is where the binary is."""
+        root = Path("root")
+        absolute = release_e2e.binary_path(
+            root, "Linux", environ={"CARGO_TARGET_DIR": "/elsewhere/target"}
+        )
+        self.assertEqual(absolute, Path("/elsewhere/target") / "release" / "zxcp")
+        relative = release_e2e.binary_path(
+            root, "Linux", environ={"CARGO_TARGET_DIR": "custom-target"}
+        )
+        self.assertEqual(relative, root / "custom-target" / "release" / "zxcp")
+        default = release_e2e.binary_path(root, "Linux", environ={})
+        self.assertEqual(default, root / "target" / "release" / "zxcp")
 
     def test_smoke_commands_run_the_binary_directly(self) -> None:
         """Smoke commands cover help, version, and one JSON state command."""

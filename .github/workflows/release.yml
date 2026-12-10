@@ -19,7 +19,53 @@ on:
       - 'v**[0-9]+.[0-9]+.[0-9]+*'
 
 jobs:
-  plan:
+  plan-pr:
+    if: ${{ github.event_name == 'pull_request' }}
+    timeout-minutes: 15
+    runs-on: "ubuntu-22.04"
+    permissions:
+      contents: read
+    outputs:
+      val: ${{ steps.plan.outputs.manifest }}
+      tag: ${{ !github.event.pull_request && github.ref_name || '' }}
+      publishing: ${{ !github.event.pull_request }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Install dist
+        shell: bash
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh -o "$RUNNER_TEMP/cargo-dist-installer.sh"
+          echo "abb014a8486f08a3c2d9dd8bbf2c646c62fab61b1f1c9ff5bf2811ab305d17b1  $RUNNER_TEMP/cargo-dist-installer.sh" | sha256sum -c -
+          sh "$RUNNER_TEMP/cargo-dist-installer.sh"
+      - name: Cache dist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cargo-dist-cache
+          path: ~/.cargo/bin/dist
+          if-no-files-found: error
+          retention-days: 3
+      - id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          dist plan --output-format=json > plan-dist-manifest.json
+          echo "dist ran successfully"
+          cat plan-dist-manifest.json
+          echo "manifest=$(jq -c "." plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
+      - name: "Upload dist-manifest.json"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: artifacts-plan-dist-manifest
+          path: plan-dist-manifest.json
+          if-no-files-found: error
+          retention-days: 3
+
+  plan-release:
+    if: ${{ !github.event.pull_request }}
     timeout-minutes: 15
     runs-on: "ubuntu-22.04"
     permissions:
@@ -34,7 +80,6 @@ jobs:
           persist-credentials: false
           submodules: recursive
       - name: Validate release tag
-        if: ${{ !github.event.pull_request }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -90,14 +135,9 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
           TAG: ${{ github.ref_name }}
         run: |
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            dist plan --output-format=json > plan-dist-manifest.json
-          else
-            dist host --steps=create --tag="$TAG" --output-format=json > plan-dist-manifest.json
-          fi
+          dist host --steps=create --tag="$TAG" --output-format=json > plan-dist-manifest.json
           echo "dist ran successfully"
           cat plan-dist-manifest.json
           echo "manifest=$(jq -c "." plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
@@ -108,6 +148,22 @@ jobs:
           path: plan-dist-manifest.json
           if-no-files-found: error
           retention-days: 3
+
+  plan:
+    needs:
+      - plan-pr
+      - plan-release
+    if: ${{ always() && (needs.plan-pr.result == 'success' || needs.plan-release.result == 'success') }}
+    timeout-minutes: 15
+    runs-on: "ubuntu-22.04"
+    permissions:
+      contents: read
+    outputs:
+      val: ${{ needs.plan-pr.outputs.val || needs.plan-release.outputs.val }}
+      tag: ${{ needs.plan-pr.outputs.tag || needs.plan-release.outputs.tag }}
+      publishing: ${{ needs.plan-pr.outputs.publishing || needs.plan-release.outputs.publishing }}
+    steps:
+      - run: echo "plan outputs resolved"
 
   build-local-artifacts:
     name: build-local-artifacts (${{ join(matrix.targets, ', ') }})
@@ -131,13 +187,6 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
-      - name: Install Rust non-interactively if not already installed
-        if: ${{ matrix.container }}
-        run: |
-          if ! command -v cargo > /dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          fi
       - name: "Build bridge JAR"
         uses: "./.github/actions/bridge-jar"
       - name: Install dist
@@ -321,16 +370,3 @@ jobs:
           prerelease_args=()
           if [ -n "$PRERELEASE_FLAG" ]; then prerelease_args=(--prerelease); fi
           gh release create "$TAG" --target "$RELEASE_COMMIT" "${prerelease_args[@]}" --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*
-
-  announce:
-    needs:
-      - plan
-      - host
-    if: ${{ always() && needs.host.result == 'success' }}
-    timeout-minutes: 15
-    runs-on: "ubuntu-22.04"
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
-          submodules: recursive

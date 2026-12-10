@@ -218,6 +218,56 @@ jobs:
       - name: Plan release
         shell: bash
         run: dist plan
+      - name: Check release workflow invariants
+        shell: bash
+        run: |
+          ruby -ryaml -e '
+            text = File.read(".github/workflows/release.yml")
+            wf = YAML.load(text)
+            jobs = wf["jobs"] or abort("release workflow has no jobs")
+            abort "announce job must not exist" if jobs.key?("announce")
+            runs = lambda { |job| (job["steps"] || []).map { |s| s["run"].to_s }.join("\n") }
+            uses = lambda { |job| (job["steps"] || []).map { |s| s["uses"].to_s } }
+            norm = lambda { |v| v.to_s.delete(39.chr).gsub(/\s+/, " ").strip.sub("$", "").delete("{}").strip }
+            pr = jobs["plan-pr"] or abort "plan-pr job missing"
+            abort "plan-pr gate changed" unless norm.call(pr["if"]) == "github.event_name == pull_request"
+            prp = pr["permissions"] || {}
+            abort "plan-pr must be read-only" unless prp["contents"] == "read" && !prp.value?("write")
+            rel = jobs["plan-release"] or abort "plan-release job missing"
+            abort "plan-release gate changed" unless norm.call(rel["if"]) == "!github.event.pull_request"
+            relp = rel["permissions"] || {}
+            abort "plan-release must keep write for dist host create" unless relp["contents"] == "write"
+            plan = jobs["plan"] or abort "plan aggregator missing"
+            abort "plan gate changed" unless norm.call(plan["if"]) == "always() && (needs.plan-pr.result == success || needs.plan-release.result == success)"
+            abort "plan aggregator must not hold write" if (plan["permissions"] || {}).value?("write")
+            needs = (plan["needs"] || []).sort
+            abort "plan must need exactly the two plan jobs" unless needs == ["plan-pr", "plan-release"]
+            abort "plan outputs must be val, tag, publishing" unless (plan["outputs"] || {}).keys.sort == ["publishing", "tag", "val"]
+            host = jobs["host"] or abort "host job missing"
+            abort "host must keep write" unless (host["permissions"] || {})["contents"] == "write"
+            abort "host must not carry a job-level token" if (host["env"] || {}).key?("GH_TOKEN")
+            sh_hash = "abb014a8486f08a3c2d9dd8bbf2c646c62fab61b1f1c9ff5bf2811ab305d17b1"
+            ps1_hash = "71ba4767a6fc2c0a553bb098cfab3c233e23558d2a21b598e2feb56427b113d3"
+            ["plan-pr", "plan-release"].each do |name|
+              run = runs.call(jobs[name])
+              abort "#{name} dist installer is not checksum-verified" unless run.include?(sh_hash) && run.include?("sha256sum -c")
+            end
+            local = runs.call(jobs["build-local-artifacts"])
+            abort "build-local dist installer is not checksum-verified" unless local.include?(sh_hash) && local.include?(ps1_hash) && local.include?("sha256sum") && local.include?("Get-FileHash")
+            abort "plan-release must run dist host create" unless runs.call(rel).include?("dist host --steps=create")
+            abort "plan-release tag validation step missing" unless (rel["steps"] || []).any? { |s| s["name"] == "Validate release tag" }
+            ["plan-pr", "plan-release"].each do |name|
+              steps = jobs[name]["steps"] || []
+              abort "#{name} dist cache upload missing" unless steps.any? { |s| s["with"] && s["with"]["name"] == "cargo-dist-cache" }
+            end
+            ["build-local-artifacts", "build-global-artifacts"].each do |name|
+              abort "#{name} bridge JAR step missing" unless uses.call(jobs[name]).any? { |u| u.include?("bridge-jar") }
+            end
+            code = text.lines.reject { |l| l.strip.start_with?("#") }.join.gsub(/\\\n/, " ")
+            abort "unverified curl-to-shell installer found" if code.match?(/curl[^\n]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh)\b/)
+            abort "rustup installer script must not be used" if code.include?("sh.rustup.rs")
+            puts "release workflow invariants OK"
+          '
 
   verify-rust:
     name: verify-rust

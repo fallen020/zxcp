@@ -43,18 +43,36 @@ def binary_name(system: str | None = None) -> str:
     return "zxcp"
 
 
-def binary_path(root: Path, system: str | None = None) -> Path:
+def binary_path(
+    root: Path, system: str | None = None, environ: Mapping[str, str] | None = None
+) -> Path:
     """Return the expected release binary path under a checkout root.
+
+    Cargo writes to ``CARGO_TARGET_DIR`` when it is set, so the binary
+    is looked for there. A relative value resolves against the
+    checkout root, matching how Cargo resolves it for a build run
+    from the root.
 
     Args:
         root: Repository root directory.
         system: Operating system name used to select the file name.
             Defaults to the current operating system.
+        environ: Environment mapping to read ``CARGO_TARGET_DIR``
+            from. Defaults to the process environment.
 
     Returns:
-        The path ``target/release/zxcp`` (or the Windows executable name).
+        The path ``target/release/zxcp`` (or the Windows executable
+        name), under ``CARGO_TARGET_DIR`` when that is set.
     """
-    return root / "target" / "release" / binary_name(system)
+    if environ is None:
+        environ = os.environ
+    raw = environ.get("CARGO_TARGET_DIR", "")
+    if not raw:
+        target_dir = root / "target"
+    else:
+        configured = Path(raw)
+        target_dir = configured if configured.is_absolute() else root / configured
+    return target_dir / "release" / binary_name(system)
 
 
 def bridge_jar_path(root: Path) -> Path:
@@ -181,7 +199,7 @@ def supported_live_platform(system: str | None = None, machine: str | None = Non
     """
     os_name = system if system is not None else platform.system()
     arch = machine if machine is not None else platform.machine()
-    return os_name == "Linux" and arch in ("x86_64", "AMD64")
+    return os_name == "Linux" and arch == "x86_64"
 
 
 def _exit_code(result: int) -> int:
