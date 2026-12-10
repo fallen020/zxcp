@@ -14,7 +14,7 @@ use std::{
         LazyLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,76 @@ use crate::java::java_executable_name;
 pub const JRE_DIR: &str = "jre";
 /// Name of the manifest that records the installed runtime.
 pub const MANIFEST_FILE: &str = "manifest.json";
+
+const MANIFEST_LOCK_FILE: &str = ".manifest.lock";
+const MANIFEST_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// An exclusive lock file over the managed-runtime manifest.
+///
+/// Install and remove hold it while they read the prior manifest, publish a new
+/// runtime, and delete the old one. The lock is never broken automatically: a holder
+/// that was killed leaves the file behind, and waiting expires with an error naming
+/// the file instead of racing a live holder.
+struct ManifestLock {
+    path: PathBuf,
+    pid: u32,
+}
+
+impl ManifestLock {
+    fn acquire(data_dir: &Path, timeout: Duration) -> Result<Self, JreError> {
+        let path = data_dir.join(MANIFEST_LOCK_FILE);
+        fs::create_dir_all(data_dir)
+            .map_err(|error| JreError::Io(format!("{}: {error}", data_dir.display())))?;
+        let started = Instant::now();
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write as _;
+                    let pid = std::process::id();
+                    let _ = write!(file, "{pid}");
+                    return Ok(Self { path, pid });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if started.elapsed() > timeout {
+                        let holder = fs::read_to_string(&path)
+                            .map(|text| text.trim().to_owned())
+                            .unwrap_or_default();
+                        let holder_note = if holder.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (holder pid {holder})")
+                        };
+                        return Err(JreError::Io(format!(
+                            "timed out waiting for the runtime manifest lock at {}{holder_note}; \
+                             if no install or remove is running, remove the lock file and retry",
+                            path.display()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(error) => {
+                    return Err(JreError::Io(format!("{}: {error}", path.display())));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ManifestLock {
+    fn drop(&mut self) {
+        // Remove only our own lock: if the file now names another holder, a
+        // successor acquired it after ours was taken away.
+        let ours =
+            fs::read_to_string(&self.path).is_ok_and(|text| text.trim() == self.pid.to_string());
+        if ours {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
 
 const MAX_LINK_STEPS: usize = 128;
 const ASSET_ENDPOINT: &str = "https://api.adoptium.net/v3/assets/latest/21/hotspot";
@@ -266,6 +336,7 @@ fn install_jre_inner(
         });
     }
 
+    let _manifest_lock = ManifestLock::acquire(data_dir, MANIFEST_LOCK_TIMEOUT)?;
     let root = data_dir.join(JRE_DIR);
     fs::create_dir_all(&root)
         .map_err(|error| JreError::Io(format!("{}: {error}", root.display())))?;
@@ -356,6 +427,7 @@ pub fn list_jre(data_dir: &Path) -> Result<Option<ManagedJre>, JreError> {
 ///
 /// Returns a [`JreError`] when the runtime or manifest cannot be removed.
 pub fn remove_jre(data_dir: &Path) -> Result<bool, JreError> {
+    let _manifest_lock = ManifestLock::acquire(data_dir, MANIFEST_LOCK_TIMEOUT)?;
     let Some(manifest) = read_manifest(data_dir)? else {
         return Ok(false);
     };
@@ -1064,6 +1136,54 @@ mod tests {
     const TEST_MODULE_LICENSE_PATH: &str = "jdk-21-jre/legal/module/LICENSE";
     const TEST_CHAIN_LINK_PATH: &str = "jdk-21-jre/a/b/c";
     const TEST_EVIL_LINK_PATH: &str = "jdk-21-jre/evil";
+    #[test]
+    fn manifest_lock_blocks_a_second_acquirer_until_released() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let lock = ManifestLock::acquire(dir.path(), Duration::from_secs(5)).expect("acquire lock");
+
+        let blocked = ManifestLock::acquire(dir.path(), Duration::from_millis(50));
+
+        assert!(
+            matches!(blocked, Err(JreError::Io(_))),
+            "second acquirer was not blocked"
+        );
+        drop(lock);
+        let again = ManifestLock::acquire(dir.path(), Duration::from_secs(5));
+        assert!(again.is_ok(), "lock was not released on drop");
+    }
+
+    #[test]
+    fn a_stale_manifest_lock_error_names_the_holder_and_the_remedy() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        fs::write(dir.path().join(".manifest.lock"), "999999").expect("seed stale lock");
+
+        let result = ManifestLock::acquire(dir.path(), Duration::from_millis(50));
+
+        match result {
+            Err(JreError::Io(detail)) => {
+                assert!(detail.contains("999999"), "holder pid missing: {detail}");
+                assert!(
+                    detail.contains("remove the lock file"),
+                    "remedy missing: {detail}"
+                );
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+            Ok(_) => panic!("stale lock was acquired"),
+        }
+    }
+
+    #[test]
+    fn manifest_lock_drop_keeps_a_successors_lock_file() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let lock = ManifestLock::acquire(dir.path(), Duration::from_secs(5)).expect("acquire lock");
+        let lock_path = dir.path().join(".manifest.lock");
+        fs::write(&lock_path, "424242").expect("replace holder with a successor");
+
+        drop(lock);
+
+        assert!(lock_path.exists(), "drop removed the successor's lock");
+    }
+
     const TEST_JAVA_BYTES: &[u8] = b"java executable";
     const TEST_LICENSE_BYTES: &[u8] = b"license text";
     const TEST_LICENSE_TARGET: &str = "../java.base/LICENSE";

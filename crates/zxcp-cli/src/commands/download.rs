@@ -37,11 +37,25 @@ use crate::{
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const NOTIFICATION_QUEUE: usize = 64;
 const MAX_ACTIVE_SOURCES: usize = 3;
+// The store claim lease is 1800 seconds; refresh well inside it.
+const CLAIM_HEARTBEAT: Duration = Duration::from_secs(300);
 
 /// Handle that writes job state from a blocking worker.
 struct StoredJob {
     store: Arc<Mutex<Store>>,
     id: i64,
+    token: Mutex<Option<String>>,
+    heartbeat: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl StoredJob {
+    fn stop_heartbeat(&self) {
+        if let Ok(mut slot) = self.heartbeat.lock()
+            && let Some(handle) = slot.take()
+        {
+            handle.abort();
+        }
+    }
 }
 
 fn blocking_result<T>(
@@ -60,10 +74,11 @@ impl JobHandle for StoredJob {
         staging: &Path,
     ) -> impl std::future::Future<Output = Result<(), String>> + Send {
         let store = Arc::clone(&self.store);
+        let heartbeat_store = Arc::clone(&self.store);
         let id = self.id;
         let staging = staging.to_string_lossy().into_owned();
         async move {
-            blocking_result(
+            let claimed = blocking_result(
                 tokio::task::spawn_blocking(move || {
                     let store = store.lock().map_err(|error| error.to_string())?;
                     store
@@ -71,7 +86,36 @@ impl JobHandle for StoredJob {
                         .map_err(|error| error.to_string())
                 })
                 .await,
-            )
+            )?;
+            let mut held = self.token.lock().map_err(|error| error.to_string())?;
+            *held = Some(claimed.clone());
+            drop(held);
+            // Renew the claim while the download runs so it cannot expire under a
+            // live owner and be taken over mid-download.
+            let heartbeat = tokio::spawn(async move {
+                let mut tick = tokio::time::interval(CLAIM_HEARTBEAT);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    let refreshed = {
+                        let store = Arc::clone(&heartbeat_store);
+                        let token = claimed.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let store = store.lock().map_err(|error| error.to_string())?;
+                            store
+                                .refresh_job_claim(id, &token)
+                                .map_err(|error| error.to_string())
+                        })
+                        .await
+                    };
+                    if !matches!(refreshed, Ok(Ok(()))) {
+                        break;
+                    }
+                }
+            });
+            let mut slot = self.heartbeat.lock().map_err(|error| error.to_string())?;
+            *slot = Some(heartbeat);
+            Ok(())
         }
     }
 
@@ -85,12 +129,22 @@ impl JobHandle for StoredJob {
         let id = self.id;
         let staging = staging.to_string_lossy().into_owned();
         async move {
+            self.stop_heartbeat();
+            let token = self
+                .token
+                .lock()
+                .map_err(|error| error.to_string())?
+                .clone()
+                .ok_or_else(|| {
+                    format!("job {id} was not started by this run; retry the download")
+                })?;
             blocking_result(
                 tokio::task::spawn_blocking(move || {
                     let store = store.lock().map_err(|error| error.to_string())?;
                     store
-                        .finish_job(
+                        .finish_job_claimed(
                             id,
+                            &token,
                             &staging,
                             i64::try_from(total).unwrap_or(i64::MAX),
                             i64::try_from(downloaded).unwrap_or(i64::MAX),
@@ -114,12 +168,24 @@ impl JobHandle for StoredJob {
         let staging = staging.map_or_else(String::new, |path| path.to_string_lossy().into_owned());
         let message = error.to_owned();
         async move {
+            self.stop_heartbeat();
+            // Without a claim held by this run there is nothing to record: writing the
+            // failure would overwrite the state of the run that owns the job.
+            let token = self
+                .token
+                .lock()
+                .map_err(|error| error.to_string())?
+                .clone();
+            let Some(token) = token else {
+                return Ok(());
+            };
             blocking_result(
                 tokio::task::spawn_blocking(move || {
                     let store = store.lock().map_err(|error| error.to_string())?;
                     store
-                        .fail_job(
+                        .fail_job_claimed(
                             id,
+                            &token,
                             &staging,
                             i64::try_from(total).unwrap_or(i64::MAX),
                             i64::try_from(downloaded).unwrap_or(i64::MAX),
@@ -138,13 +204,8 @@ fn prepare_download(database: &Path) -> Result<(Vec<InstalledExtension>, Vec<Str
     let installed = store.list_installed().map_err(|error| error.to_string())?;
     let declared = installed
         .iter()
-        .filter_map(|row| {
-            store
-                .find_extension(&row.package)
-                .ok()
-                .flatten()
-                .map(|indexed| indexed.extension.extension_lib)
-        })
+        .filter(|row| !row.extension_lib.is_empty())
+        .map(|row| row.extension_lib.clone())
         .collect();
     Ok((installed, declared))
 }
@@ -508,9 +569,19 @@ async fn run_source_group(
         let handle = StoredJob {
             store: Arc::clone(&store),
             id: job.id,
+            token: Mutex::new(None),
+            heartbeat: Mutex::new(None),
         };
-        let mut resume = resume_directory(job.staging_path.as_deref()).await;
-        if resume.is_none() {
+        // A job still marked downloading belongs to the run that claimed it. This run
+        // may take it over only after the claim lease expires, and then it must not
+        // write into the other run's staging directory: start with no resume so the
+        // download layer allocates a fresh one.
+        let mut resume = if job.state == "downloading" {
+            None
+        } else {
+            resume_directory(job.staging_path.as_deref()).await
+        };
+        if resume.is_none() && job.state != "downloading" {
             let chapter_url = job.chapter_url.clone();
             let source_id = job.source_id.clone();
             let jar_path = job.jar_path.clone();
@@ -1081,9 +1152,15 @@ pub(crate) async fn run_download(
                 let staging = job.staging_path.clone().unwrap_or_default();
                 move || {
                     let store = Store::open(database).map_err(|error| error.to_string())?;
-                    store
-                        .fail_job(id, &staging, 0, 0, &message)
-                        .map_err(|error| error.to_string())
+                    // Claim before recording: a job this run does not hold stays
+                    // untouched for the run that owns it.
+                    match store.mark_job_downloading(id, &staging) {
+                        Ok(token) => store
+                            .fail_job_claimed(id, &token, &staging, 0, 0, &message)
+                            .map_err(|error| error.to_string()),
+                        Err(zxcp_ext::Error::JobAlreadyClaimed { .. }) => Ok(()),
+                        Err(error) => Err(error.to_string()),
+                    }
                 }
             })
             .await;

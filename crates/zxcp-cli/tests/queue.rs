@@ -397,12 +397,13 @@ async fn an_unfinished_job_resumes_its_staged_page() {
         let id = store
             .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
             .expect("queue chapter");
-        store
+        let token = store
             .mark_job_downloading(id, &staging.to_string_lossy())
             .expect("record first attempt");
         store
-            .fail_job(
+            .fail_job_claimed(
                 id,
+                &token,
                 &staging.to_string_lossy(),
                 1,
                 1,
@@ -1171,11 +1172,11 @@ async fn a_rerun_reuses_the_staging_left_by_a_finished_job() {
                 Some(&jar),
             )
             .expect("queue first job");
-        store
+        let token = store
             .mark_job_downloading(id, &staging.to_string_lossy())
             .expect("start first job");
         store
-            .finish_job(id, &staging.to_string_lossy(), 1, 1)
+            .finish_job_claimed(id, &token, &staging.to_string_lossy(), 1, 1)
             .expect("finish first job without cleanup");
     }
 

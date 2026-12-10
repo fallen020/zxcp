@@ -140,6 +140,43 @@ pub enum Error {
         detail: String,
     },
 
+    /// The store file exists but is empty, truncated, or not a readable database.
+    #[error("store file is damaged: {path}: {detail}")]
+    DamagedStore {
+        /// Path of the store file that could not be opened.
+        path: String,
+        /// Why the file was refused.
+        detail: String,
+    },
+
+    /// A queued job is already claimed by another run.
+    #[error("job {id} is already being processed by another run; wait or retry later")]
+    JobAlreadyClaimed {
+        /// Identifier of the claimed job.
+        id: i64,
+    },
+
+    /// No queued job has the requested identifier.
+    #[error("job {id} does not exist")]
+    JobNotFound {
+        /// Identifier that was requested.
+        id: i64,
+    },
+
+    /// A job already reached a finished state and cannot be claimed again.
+    #[error("job {id} is already finished and cannot be claimed again")]
+    JobAlreadyFinished {
+        /// Identifier of the finished job.
+        id: i64,
+    },
+
+    /// A job result was not recorded because the caller no longer holds its claim.
+    #[error("job {id} result was not recorded because this run no longer holds the claim on it")]
+    JobClaimLost {
+        /// Identifier of the job whose claim was lost.
+        id: i64,
+    },
+
     /// A SQLite operation failed.
     #[error("database error: {0}")]
     Database(#[from] rusqlite::Error),

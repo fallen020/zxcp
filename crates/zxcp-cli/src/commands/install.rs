@@ -2,12 +2,7 @@
 
 //! Extension install, removal, and browsing commands.
 
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{fs, io::Write, path::Path, sync::Arc};
 
 use serde_json::{Value, json};
 use zxcp_bridge::{BridgeError, SourceInfo, SpawnTransport};
@@ -51,11 +46,7 @@ pub(crate) async fn run_ext_info(
         }
         Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
     };
-    let declared = store
-        .find_extension(package)
-        .ok()
-        .flatten()
-        .map(|indexed| indexed.extension.extension_lib);
+    let declared = (!installed.extension_lib.is_empty()).then(|| installed.extension_lib.clone());
     let client = match connect_client(factory, declared.as_deref(), None).await {
         Ok(client) => client,
         Err(error) => {
@@ -255,18 +246,6 @@ pub(crate) async fn run_install(
     }
 }
 
-fn jar_under_data_dir(data_dir: &Path, jar_path: &str) -> Option<PathBuf> {
-    let root = fs::canonicalize(data_dir).ok()?;
-    let path = Path::new(jar_path);
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root.join(path)
-    };
-    let resolved = fs::canonicalize(path).ok()?;
-    resolved.starts_with(&root).then_some(resolved)
-}
-
 pub(crate) async fn run_ext_remove(
     package: &str,
     json: bool,
@@ -325,17 +304,10 @@ pub(crate) async fn run_ext_remove(
                 detail: "installed extension changed during confirmation".to_owned(),
             });
         }
-        let jar = jar_under_data_dir(&remove_dir, &installed.jar_path).ok_or_else(|| {
-            zxcp_ext::Error::InstallIo {
-                detail: "JAR path is outside the data directory".to_owned(),
-            }
-        })?;
+        // Files first: a failed deletion leaves the row in place so the removal can
+        // be retried instead of orphaning the artifact with no way back.
+        ext_install::remove_package_artifacts(&remove_dir, &installed)?;
         store.remove_installed(&requested)?;
-        if jar.exists() {
-            fs::remove_file(&jar).map_err(|error| zxcp_ext::Error::InstallIo {
-                detail: error.to_string(),
-            })?;
-        }
         Ok::<_, zxcp_ext::Error>(installed)
     })
     .await;

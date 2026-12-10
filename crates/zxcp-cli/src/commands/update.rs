@@ -153,8 +153,14 @@ async fn prepare_update(
     let prepare_database = database.clone();
     let prepare_dir = data_dir.clone();
     let prepare_package = package.clone();
+    let expected = indexed.clone();
     let prepared = tokio::task::spawn_blocking(move || {
-        ext_install::prepare(&prepare_dir, &prepare_database, &prepare_package)
+        ext_install::prepare_with_expected(
+            &prepare_dir,
+            &prepare_database,
+            &prepare_package,
+            &expected,
+        )
     })
     .await;
     let pending = match prepared {

@@ -2,7 +2,11 @@
 
 //! Embedded SQLite migrations and repository metadata storage.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use rusqlite::{
     Connection, OptionalExtension, Row, TransactionBehavior, functions::FunctionFlags, params,
@@ -80,6 +84,36 @@ const MIGRATIONS_SLICE: &[M<'static>] = &[
          ALTER TABLE queue ADD COLUMN jar_path TEXT;",
     ),
     M::up("ALTER TABLE installed_extensions ADD COLUMN extension_lib TEXT;"),
+    M::up(
+        "DELETE FROM queue
+         WHERE state IN ('queued', 'downloading', 'error')
+           AND source_id IS NOT NULL AND jar_path IS NOT NULL
+           AND id NOT IN (
+               SELECT MIN(id) FROM queue
+               WHERE state IN ('queued', 'downloading', 'error')
+                 AND source_id IS NOT NULL AND jar_path IS NOT NULL
+               GROUP BY chapter_url, source_id, jar_path
+           );
+         CREATE UNIQUE INDEX queue_unfinished_identity
+             ON queue (chapter_url, source_id, jar_path)
+             WHERE state IN ('queued', 'downloading', 'error')
+               AND source_id IS NOT NULL AND jar_path IS NOT NULL;",
+    ),
+    M::up(
+        "ALTER TABLE queue ADD COLUMN claim_token TEXT;
+         ALTER TABLE queue ADD COLUMN claimed_at INTEGER;",
+    ),
+    M::up(
+        "DELETE FROM queue
+         WHERE state IN ('queued', 'downloading', 'error')
+           AND source_id IS NULL AND jar_path IS NULL
+           AND id NOT IN (
+               SELECT MIN(id) FROM queue
+               WHERE state IN ('queued', 'downloading', 'error')
+                 AND source_id IS NULL AND jar_path IS NULL
+               GROUP BY chapter_url, source
+           );",
+    ),
 ];
 const MIGRATIONS: Migrations<'static> = Migrations::from_slice(MIGRATIONS_SLICE);
 const LOWER_FUNCTION: &str = "zxcp_lower";
@@ -194,17 +228,136 @@ pub struct DownloadJob {
 /// An opened metadata database with migrations already applied.
 pub struct Store {
     connection: Connection,
+    path: PathBuf,
+}
+
+// A running download refreshes its claim well inside this window through
+// refresh_job_claim; expiry frees only jobs whose owner stopped refreshing.
+const CLAIM_LEASE_SECS: i64 = 1_800;
+
+fn warn_missing_jar(package: &str, jar_path: &str) {
+    use std::sync::{Mutex, OnceLock};
+
+    static WARNED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    let key = format!("{package}\0{jar_path}");
+    let fresh = warned.lock().is_ok_and(|mut set| set.insert(key));
+    if fresh {
+        eprintln!(
+            "warning: installed extension {package} cannot be found at {jar_path}; \
+             the extension stays installed"
+        );
+    }
+}
+
+/// Points unfinished jobs whose recorded artifact has the same file name as `old_path`
+/// at `new_path`. A job that would duplicate an existing unfinished job for the same
+/// chapter and source is deleted instead of being left pointing at a removed artifact.
+fn rewrite_queue_locked(connection: &Connection, old_path: &str, new_path: &str) -> Result<()> {
+    let Some(old_name) = Path::new(old_path).file_name() else {
+        return Ok(());
+    };
+    let rows: Vec<(i64, String)> = {
+        let mut statement = connection.prepare(
+            "SELECT id, jar_path FROM queue
+             WHERE state IN ('queued', 'downloading', 'error') AND jar_path IS NOT NULL",
+        )?;
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, path) in rows {
+        if path == new_path || Path::new(&path).file_name() != Some(old_name) {
+            continue;
+        }
+        let updated = connection.execute(
+            "UPDATE OR IGNORE queue SET jar_path = ?2 WHERE id = ?1 AND jar_path = ?3",
+            params![id, new_path, path],
+        )?;
+        if updated == 0 {
+            // Either the identity now collides with a newer job (delete the stale
+            // duplicate) or the row changed under us (leave it alone).
+            let current: Option<String> = connection
+                .query_row(
+                    "SELECT jar_path FROM queue WHERE id = ?1",
+                    params![id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if current.as_deref() == Some(path.as_str()) {
+                connection.execute("DELETE FROM queue WHERE id = ?1", params![id])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn damaged(path: &Path, detail: String) -> Error {
+    Error::DamagedStore {
+        path: path.display().to_string(),
+        detail,
+    }
+}
+
+pub(crate) fn canonical_or_self(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
+fn claim_token(job_id: i64) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!("{}-{job_id}-{nanos}", std::process::id())
 }
 
 impl Store {
     /// Opens the database at `path` and applies any pending migrations.
     ///
+    /// An existing empty file is refused instead of being treated as a fresh database: it
+    /// means the store was truncated, and silently starting over would discard every
+    /// repository, extension, and job. The file is left untouched so it can be restored
+    /// from a backup. A brief wait covers a peer process that created the file and has
+    /// not written yet.
+    ///
+    /// Opening also reconciles installed rows: a JAR found under this data directory's
+    /// `extensions/` folder replaces a stale absolute path (and queued jobs are pointed
+    /// at the same file), while a genuinely missing JAR keeps its row and prints one
+    /// warning per package to stderr per process.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::Database`] if the file cannot be opened or [`Error::Migration`] if the
-    /// embedded schema cannot be applied. Calling this twice on the same path is safe.
+    /// Returns [`Error::DamagedStore`] naming `path` when an existing file is empty or
+    /// cannot be read as a database, [`Error::Database`] for other connection failures, or
+    /// [`Error::Migration`] if the embedded schema cannot be applied. Calling this twice on
+    /// the same path is safe.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let mut connection = Connection::open(path)?;
+        let path = path.as_ref();
+        let mut empty_waits = 0;
+        while let Ok(metadata) = std::fs::metadata(path)
+            && metadata.is_file()
+            && metadata.len() == 0
+        {
+            if empty_waits >= 40 {
+                return Err(damaged(path, "file is empty".to_owned()));
+            }
+            empty_waits += 1;
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let mut connection =
+            Connection::open(path).map_err(|error| damaged(path, error.to_string()))?;
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(|error| damaged(path, error.to_string()))?;
         connection.create_scalar_function(
             LOWER_FUNCTION,
             1,
@@ -212,39 +365,68 @@ impl Store {
             |context| Ok(context.get::<String>(0)?.to_lowercase()),
         )?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
+        let integrity: String = connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .map_err(|error| damaged(path, error.to_string()))?;
+        if integrity != "ok" {
+            return Err(damaged(path, integrity));
+        }
         MIGRATIONS.to_latest(&mut connection)?;
-        let mut store = Self { connection };
+        let mut store = Self {
+            connection,
+            path: path.to_path_buf(),
+        };
         store.reconcile_installed()?;
         Ok(store)
     }
 
     fn reconcile_installed(&mut self) -> Result<()> {
-        let stale: Vec<String> = {
+        let rows: Vec<(String, String)> = {
             let mut statement = self.connection.prepare(
                 "SELECT package, jar_path FROM installed_extensions
                  WHERE jar_path IS NOT NULL AND jar_path <> ''",
             )?;
-            let rows = statement
+            statement
                 .query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows.into_iter()
-                .filter(|(_, path)| !Path::new(path).exists())
-                .map(|(package, _)| package)
-                .collect()
+                .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        if stale.is_empty() {
+        let data_dir = self.path.parent().unwrap_or_else(|| Path::new(""));
+        // (package, stored path, relocated path)
+        let mut relocations: Vec<(String, String, String)> = Vec::new();
+        for (package, jar_path) in &rows {
+            let relocated = data_dir
+                .join("extensions")
+                .join(Path::new(jar_path).file_name().unwrap_or_default());
+            if relocated.exists()
+                && canonical_or_self(&relocated) != canonical_or_self(Path::new(jar_path))
+            {
+                relocations.push((
+                    package.clone(),
+                    jar_path.clone(),
+                    canonical_or_self(&relocated).to_string_lossy().into_owned(),
+                ));
+            } else if !Path::new(jar_path).exists() {
+                warn_missing_jar(package, jar_path);
+            }
+        }
+        if relocations.is_empty() {
             return Ok(());
         }
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for package in &stale {
-            transaction.execute(
-                "DELETE FROM installed_extensions WHERE package = ?1",
-                params![package],
+        for (package, old_path, new_path) in &relocations {
+            // Guard on the path that was read: a row published meanwhile keeps its path.
+            let updated = transaction.execute(
+                "UPDATE installed_extensions SET jar_path = ?3
+                 WHERE package = ?1 AND jar_path = ?2",
+                params![package, old_path, new_path],
             )?;
+            if updated == 1 {
+                rewrite_queue_locked(&transaction, old_path, new_path)?;
+            }
         }
         transaction.commit()?;
         Ok(())
@@ -266,7 +448,7 @@ impl Store {
         repository: &Repository,
         sources: &[SourceRecord],
     ) -> Result<()> {
-        self.store_repository(repository, sources, None)
+        self.store_repository(repository, sources, None, None)
     }
 
     /// Stores a repository with the extensions published by its index.
@@ -286,7 +468,7 @@ impl Store {
         sources: &[SourceRecord],
         extensions: &[ExtensionRecord],
     ) -> Result<()> {
-        self.store_repository(repository, sources, Some(extensions))
+        self.store_repository(repository, sources, Some(extensions), None)
     }
 
     fn store_repository(
@@ -294,6 +476,7 @@ impl Store {
         repository: &Repository,
         sources: &[SourceRecord],
         extensions: Option<&[ExtensionRecord]>,
+        expected_pin: Option<&str>,
     ) -> Result<()> {
         validate_signing_key(&repository.signing_key)?;
         let transaction = self
@@ -308,7 +491,15 @@ impl Store {
             .optional()?;
 
         let repo_id = match existing {
-            Some((id, pinned)) if pinned == repository.signing_key => {
+            Some((id, pinned)) => {
+                let matches = pinned == repository.signing_key
+                    && expected_pin.is_none_or(|expected| pinned == expected);
+                if !matches {
+                    return Err(Error::FingerprintChanged {
+                        pinned,
+                        actual: repository.signing_key.clone(),
+                    });
+                }
                 transaction.execute(
                     "UPDATE repos SET name = ?2, badge = ?3, website = ?4 WHERE id = ?1",
                     params![id, repository.name, repository.badge, repository.website],
@@ -316,13 +507,12 @@ impl Store {
                 transaction.execute("DELETE FROM sources WHERE repo_id = ?1", params![id])?;
                 id
             }
-            Some((_, pinned)) => {
-                return Err(Error::FingerprintChanged {
-                    pinned,
-                    actual: repository.signing_key.clone(),
-                });
-            }
             None => {
+                if expected_pin.is_some() {
+                    return Err(Error::RepositoryNotFound {
+                        url: repository.index_url.clone(),
+                    });
+                }
                 transaction.execute(
                     "INSERT INTO repos (name, index_url, badge, website, signing_key)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -343,15 +533,42 @@ impl Store {
         Ok(())
     }
 
+    /// Replaces a repository's rows only while it still exists under the expected pin.
+    ///
+    /// A refresh that fetched its index while the repository was removed or repinned fails
+    /// instead of recreating the repository or overwriting the new pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::RepositoryNotFound`] when no repository has the index URL,
+    /// [`Error::FingerprintChanged`] when the stored pin no longer matches
+    /// `expected_signing_key`, or [`Error::Database`] when a statement fails.
+    pub fn replace_repository_if_current(
+        &mut self,
+        repository: &Repository,
+        sources: &[SourceRecord],
+        extensions: &[ExtensionRecord],
+        expected_signing_key: &str,
+    ) -> Result<()> {
+        self.store_repository(
+            repository,
+            sources,
+            Some(extensions),
+            Some(expected_signing_key),
+        )
+    }
+
     /// Confirms a new signing fingerprint and replaces the repository's index rows together.
     ///
     /// The pin and the source and extension rows change in one transaction, so a failed write
-    /// leaves the old pin and the old index intact.
+    /// leaves the old pin and the old index intact. The confirmation applies only while the
+    /// stored pin still equals `expected_pin`, the pin seen when confirmation was requested.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidIndex`] or [`Error::TrustConfirmationRequired`] for an unusable
-    /// fingerprint, [`Error::RepositoryNotFound`] for an unknown index URL, or [`Error::Database`]
+    /// fingerprint, [`Error::FingerprintChanged`] when the pin moved since `expected_pin` was
+    /// read, [`Error::RepositoryNotFound`] for an unknown index URL, or [`Error::Database`]
     /// when a statement fails.
     pub fn confirm_key_and_store(
         &mut self,
@@ -359,39 +576,47 @@ impl Store {
         sources: &[SourceRecord],
         extensions: &[ExtensionRecord],
         fingerprint: &str,
+        expected_pin: &str,
     ) -> Result<()> {
         validate_signing_key(fingerprint)?;
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<i64> = transaction
-            .query_row(
-                "SELECT id FROM repos WHERE index_url = ?1",
-                params![repository.index_url],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let repo_id = match existing {
-            Some(id) => {
-                transaction.execute(
-                    "UPDATE repos SET name = ?2, badge = ?3, website = ?4, signing_key = ?5
-                     WHERE id = ?1",
-                    params![
-                        id,
-                        repository.name,
-                        repository.badge,
-                        repository.website,
-                        fingerprint
-                    ],
-                )?;
-                id
-            }
-            None => {
-                return Err(Error::RepositoryNotFound {
+        let updated = transaction.execute(
+            "UPDATE repos SET name = ?2, badge = ?3, website = ?4, signing_key = ?5
+             WHERE index_url = ?1 AND signing_key = ?6",
+            params![
+                repository.index_url,
+                repository.name,
+                repository.badge,
+                repository.website,
+                fingerprint,
+                expected_pin
+            ],
+        )?;
+        if updated == 0 {
+            let current: Option<String> = transaction
+                .query_row(
+                    "SELECT signing_key FROM repos WHERE index_url = ?1",
+                    params![repository.index_url],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            return Err(match current {
+                Some(actual) => Error::FingerprintChanged {
+                    pinned: expected_pin.to_owned(),
+                    actual,
+                },
+                None => Error::RepositoryNotFound {
                     url: repository.index_url.clone(),
-                });
-            }
-        };
+                },
+            });
+        }
+        let repo_id: i64 = transaction.query_row(
+            "SELECT id FROM repos WHERE index_url = ?1",
+            params![repository.index_url],
+            |row| row.get(0),
+        )?;
         write_index_rows(&transaction, repo_id, sources, Some(extensions))?;
         transaction.commit()?;
         Ok(())
@@ -495,20 +720,81 @@ impl Store {
     /// [`Error::AmbiguousRepositoryName`] when several do, or [`Error::Database`] when a statement
     /// fails.
     pub fn remove_repository(&self, name: &str) -> Result<()> {
-        let matches = self.repositories_by_name(name)?;
-        if matches.is_empty() {
-            return Err(Error::RepositoryNotFound {
-                url: name.to_owned(),
-            });
-        }
-        if matches.len() > 1 {
-            return Err(Error::AmbiguousRepositoryName {
-                name: name.to_owned(),
-            });
-        }
-        self.connection
-            .execute("DELETE FROM repos WHERE name = ?1", params![name])?;
+        self.transact(|connection| {
+            let mut statement =
+                connection.prepare("SELECT id FROM repos WHERE name = ?1 ORDER BY index_url")?;
+            let ids = statement
+                .query_map(params![name], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            match ids.len() {
+                0 => Err(Error::RepositoryNotFound {
+                    url: name.to_owned(),
+                }),
+                1 => {
+                    connection.execute("DELETE FROM repos WHERE id = ?1", params![ids[0]])?;
+                    Ok(())
+                }
+                _ => Err(Error::AmbiguousRepositoryName {
+                    name: name.to_owned(),
+                }),
+            }
+        })
+    }
+
+    pub(crate) fn begin_immediate(&self) -> Result<()> {
+        self.connection.execute_batch("BEGIN IMMEDIATE;")?;
         Ok(())
+    }
+
+    /// Begins an immediate transaction only when the store is free right now.
+    ///
+    /// Returns `false` when another connection holds the write lock, which means a live
+    /// publisher owns any in-flight work. The busy timeout is restored before returning.
+    pub(crate) fn begin_immediate_if_free(&self) -> Result<bool> {
+        self.connection.busy_timeout(Duration::ZERO)?;
+        let begun = self.connection.execute_batch("BEGIN IMMEDIATE;");
+        let _ = self.connection.busy_timeout(Duration::from_secs(5));
+        match begun {
+            Ok(()) => Ok(true),
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ffi::ErrorCode::DatabaseBusy =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(Error::from(error)),
+        }
+    }
+
+    pub(crate) fn finish_immediate(&self, commit: bool) -> Result<()> {
+        if commit {
+            self.connection.execute_batch("COMMIT;")?;
+        } else {
+            self.connection.execute_batch("ROLLBACK;")?;
+        }
+        Ok(())
+    }
+
+    /// Points unfinished jobs at a replacement artifact. Matching is by file name,
+    /// so a job recorded before a data-directory move still follows its artifact.
+    pub(crate) fn rewrite_queue_jar_path(&self, old_path: &str, new_path: &str) -> Result<()> {
+        rewrite_queue_locked(&self.connection, old_path, new_path)
+    }
+
+    fn transact<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.connection.execute_batch("BEGIN IMMEDIATE;")?;
+        match work(&self.connection) {
+            Ok(value) => match self.connection.execute_batch("COMMIT;") {
+                Ok(()) => Ok(value),
+                Err(error) => {
+                    let _ = self.connection.execute_batch("ROLLBACK;");
+                    Err(Error::from(error))
+                }
+            },
+            Err(error) => {
+                let _ = self.connection.execute_batch("ROLLBACK;");
+                Err(error)
+            }
+        }
     }
 
     /// Lists the sources stored for an index URL.
@@ -625,7 +911,9 @@ impl Store {
     /// Records an installation and confirms the signer fingerprint for its repository.
     ///
     /// Replacing an earlier version of the same package keeps one installed row. The repository
-    /// fingerprint is updated so an accepted identity stays trusted on later operations.
+    /// fingerprint is updated so an accepted identity stays trusted on later operations. Both
+    /// writes happen in one transaction: a repository that cannot be confirmed leaves no
+    /// installed row behind.
     ///
     /// # Errors
     ///
@@ -637,8 +925,34 @@ impl Store {
         installed: &InstalledExtension,
         index_url: &str,
     ) -> Result<()> {
-        self.insert_installed(installed)?;
-        self.confirm_signing_key(index_url, &installed.signer_fingerprint)
+        validate_signing_key(&installed.signer_fingerprint)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = transaction.execute(
+            "UPDATE repos SET signing_key = ?2 WHERE index_url = ?1",
+            params![index_url, installed.signer_fingerprint],
+        )?;
+        if updated == 0 {
+            return Err(Error::RepositoryNotFound {
+                url: index_url.to_owned(),
+            });
+        }
+        transaction.execute(
+            "INSERT OR REPLACE INTO installed_extensions
+                (package, version_code, version_name, jar_path, signer_fingerprint, extension_lib)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                installed.package,
+                installed.version_code,
+                installed.version_name,
+                installed.jar_path,
+                installed.signer_fingerprint,
+                installed.extension_lib
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Inserts or replaces the installed row for a package without changing repository trust.
@@ -675,27 +989,6 @@ impl Store {
             "DELETE FROM installed_extensions WHERE package = ?1",
             params![package],
         )?;
-        Ok(())
-    }
-
-    /// Confirms a signer fingerprint for the repository at `index_url`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::TrustConfirmationRequired`] or [`Error::InvalidIndex`] for an unusable
-    /// fingerprint, [`Error::RepositoryNotFound`] for an unknown repository, or [`Error::Database`]
-    /// on a failed statement.
-    pub fn confirm_signing_key(&self, index_url: &str, fingerprint: &str) -> Result<()> {
-        validate_signing_key(fingerprint)?;
-        let updated = self.connection.execute(
-            "UPDATE repos SET signing_key = ?2 WHERE index_url = ?1",
-            params![index_url, fingerprint],
-        )?;
-        if updated == 0 {
-            return Err(Error::RepositoryNotFound {
-                url: index_url.to_owned(),
-            });
-        }
         Ok(())
     }
 
@@ -842,6 +1135,10 @@ impl Store {
 
     /// Queues one Chapter together with the Source identity that serves it.
     ///
+    /// An unfinished job for the same chapter, source identity, and artifact is reused instead
+    /// of duplicated. The lookup and the insert happen in one immediate transaction, and a
+    /// unique index over unfinished identities is the database-level backstop.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Database`] when the insert fails.
@@ -853,47 +1150,116 @@ impl Store {
         source_id: Option<&str>,
         jar_path: Option<&str>,
     ) -> Result<i64> {
-        self.connection.execute(
-            "INSERT INTO queue (chapter_url, manga_url, source, state, source_id, jar_path)
-             VALUES (?1, ?2, ?3, 'queued', ?4, ?5)",
-            params![chapter_url, manga_url, source, source_id, jar_path],
-        )?;
-        Ok(self.connection.last_insert_rowid())
+        self.transact(|connection| {
+            let existing: Option<i64> = connection
+                .query_row(
+                    "SELECT id FROM queue
+                     WHERE state IN ('queued', 'downloading', 'error')
+                       AND chapter_url = ?1 AND source_id IS ?2 AND jar_path IS ?3
+                     ORDER BY id LIMIT 1",
+                    params![chapter_url, source_id, jar_path],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(id) = existing {
+                return Ok(id);
+            }
+            connection.execute(
+                "INSERT INTO queue (chapter_url, manga_url, source, state, source_id, jar_path)
+                 VALUES (?1, ?2, ?3, 'queued', ?4, ?5)",
+                params![chapter_url, manga_url, source, source_id, jar_path],
+            )?;
+            Ok(connection.last_insert_rowid())
+        })
     }
 
     /// Marks a queued job as downloading and records its staging directory.
     ///
+    /// The claim applies only to a job that is queued, failed, or held under a stale claim
+    /// (no claim timestamp, or older than the claim lease). It returns the claim token the
+    /// caller must present to record the outcome. The state change and the staging record
+    /// commit together or not at all.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::Database`] when a statement fails.
-    pub fn mark_job_downloading(&self, job_id: i64, staging_path: &str) -> Result<()> {
-        self.connection.execute(
-            "UPDATE queue SET state = 'downloading', attempts = attempts + 1 WHERE id = ?1",
-            params![job_id],
+    /// Returns [`Error::JobAlreadyClaimed`] when another run holds a fresh claim,
+    /// [`Error::JobAlreadyFinished`] for a downloaded job, [`Error::JobNotFound`] for an
+    /// unknown job, or [`Error::Database`] when a statement fails.
+    pub fn mark_job_downloading(&self, job_id: i64, staging_path: &str) -> Result<String> {
+        let token = claim_token(job_id);
+        let now = unix_now_secs();
+        self.transact(|connection| {
+            let state: Option<String> = connection
+                .query_row(
+                    "SELECT state FROM queue WHERE id = ?1",
+                    params![job_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(state) = state else {
+                return Err(Error::JobNotFound { id: job_id });
+            };
+            if state == "downloaded" {
+                return Err(Error::JobAlreadyFinished { id: job_id });
+            }
+            let claimed = connection.execute(
+                "UPDATE queue SET state = 'downloading', attempts = attempts + 1,
+                    claim_token = ?2, claimed_at = ?3
+                 WHERE id = ?1
+                   AND (state IN ('queued', 'error')
+                        OR (state = 'downloading'
+                            AND (claimed_at IS NULL OR claimed_at <= ?3 - ?4)))",
+                params![job_id, token, now, CLAIM_LEASE_SECS],
+            )?;
+            if claimed == 0 {
+                return Err(Error::JobAlreadyClaimed { id: job_id });
+            }
+            connection.execute(
+                "INSERT INTO downloads (job_id, staging_path) VALUES (?1, ?2)
+                 ON CONFLICT(job_id) DO UPDATE SET staging_path = excluded.staging_path,
+                     error = NULL",
+                params![job_id, staging_path],
+            )?;
+            Ok(token.clone())
+        })
+    }
+
+    /// Renews a running job claim so another run cannot take the job over.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::JobClaimLost`] when the claim is no longer held by `token`, or
+    /// [`Error::Database`] when a statement fails.
+    pub fn refresh_job_claim(&self, job_id: i64, token: &str) -> Result<()> {
+        let updated = self.connection.execute(
+            "UPDATE queue SET claimed_at = ?3
+             WHERE id = ?1 AND claim_token IS ?2 AND state = 'downloading'",
+            params![job_id, token, unix_now_secs()],
         )?;
-        self.connection.execute(
-            "INSERT INTO downloads (job_id, staging_path) VALUES (?1, ?2)
-             ON CONFLICT(job_id) DO UPDATE SET staging_path = excluded.staging_path,
-                 error = NULL",
-            params![job_id, staging_path],
-        )?;
+        if updated == 0 {
+            return Err(Error::JobClaimLost { id: job_id });
+        }
         Ok(())
     }
 
-    /// Records a successful download with its final page counts.
+    /// Records a successful download for a job claimed with `token`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Database`] when a statement fails.
-    pub fn finish_job(
+    /// Returns [`Error::JobClaimLost`] when the claim is no longer held by `token`,
+    /// [`Error::JobNotFound`] for an unknown job, or [`Error::Database`] when a statement
+    /// fails.
+    pub fn finish_job_claimed(
         &self,
         job_id: i64,
+        token: &str,
         staging_path: &str,
         total_pages: i64,
         downloaded_pages: i64,
     ) -> Result<()> {
         self.record_job_result(
             job_id,
+            token,
             "downloaded",
             staging_path,
             total_pages,
@@ -902,14 +1268,18 @@ impl Store {
         )
     }
 
-    /// Records a failed download with the page counts reached before the failure.
+    /// Records a failed download for a job claimed with `token`, keeping the page counts
+    /// reached before the failure.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Database`] when a statement fails.
-    pub fn fail_job(
+    /// Returns [`Error::JobClaimLost`] when the claim is no longer held by `token`,
+    /// [`Error::JobNotFound`] for an unknown job, or [`Error::Database`] when a statement
+    /// fails.
+    pub fn fail_job_claimed(
         &self,
         job_id: i64,
+        token: &str,
         staging_path: &str,
         total_pages: i64,
         downloaded_pages: i64,
@@ -917,6 +1287,7 @@ impl Store {
     ) -> Result<()> {
         self.record_job_result(
             job_id,
+            token,
             "error",
             staging_path,
             total_pages,
@@ -925,31 +1296,53 @@ impl Store {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one row update carries the job state, claim, and download counters together"
+    )]
     fn record_job_result(
         &self,
         job_id: i64,
+        claim_token: &str,
         state: &str,
         staging_path: &str,
         total_pages: i64,
         downloaded_pages: i64,
         error: Option<&str>,
     ) -> Result<()> {
-        self.connection.execute(
-            "UPDATE queue SET state = ?2 WHERE id = ?1",
-            params![job_id, state],
-        )?;
-        self.connection.execute(
-            "INSERT INTO downloads
-                (job_id, staging_path, total_pages, downloaded_pages, error)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(job_id) DO UPDATE SET
-                 staging_path = excluded.staging_path,
-                 total_pages = excluded.total_pages,
-                 downloaded_pages = excluded.downloaded_pages,
-                 error = excluded.error",
-            params![job_id, staging_path, total_pages, downloaded_pages, error],
-        )?;
-        Ok(())
+        self.transact(|connection| {
+            let updated = connection.execute(
+                "UPDATE queue SET state = ?2, claim_token = NULL, claimed_at = NULL
+                 WHERE id = ?1 AND claim_token IS ?3",
+                params![job_id, state, claim_token],
+            )?;
+            if updated == 0 {
+                let exists: Option<i64> = connection
+                    .query_row(
+                        "SELECT id FROM queue WHERE id = ?1",
+                        params![job_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                return Err(if exists.is_none() {
+                    Error::JobNotFound { id: job_id }
+                } else {
+                    Error::JobClaimLost { id: job_id }
+                });
+            }
+            connection.execute(
+                "INSERT INTO downloads
+                    (job_id, staging_path, total_pages, downloaded_pages, error)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(job_id) DO UPDATE SET
+                     staging_path = excluded.staging_path,
+                     total_pages = excluded.total_pages,
+                     downloaded_pages = excluded.downloaded_pages,
+                     error = excluded.error",
+                params![job_id, staging_path, total_pages, downloaded_pages, error],
+            )?;
+            Ok(())
+        })
     }
 
     /// Reads one queued job with its persisted download details.

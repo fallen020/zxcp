@@ -191,7 +191,48 @@ fn a_failed_publication_discards_staging_and_records_nothing() {
 }
 
 #[test]
-fn a_row_pointing_at_a_missing_artifact_is_removed_on_open() {
+fn a_stale_expected_version_is_refused_before_download() {
+    let dir = test_dir("stale-snapshot");
+    // Port 1 has no listener: reaching the download would fail as a download
+    // error instead, so the refusal below proves no fetch was attempted.
+    let database = store_with(
+        dir.path(),
+        FINGERPRINT,
+        Some("http://127.0.0.1:1/extension.jar".to_owned()),
+    );
+    let mut expected = extension(Some("http://127.0.0.1:1/extension.jar".to_owned()));
+    expected.version_code = 106_000;
+
+    let error = install::prepare_with_expected(dir.path(), &database, PACKAGE, &expected)
+        .expect_err("changed published version is refused");
+
+    assert!(
+        matches!(&error, zxcp_ext::Error::InstallIo { detail } if detail.contains("changed during the update")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_matching_expected_version_is_downloaded() {
+    let dir = test_dir("matching-snapshot");
+    let (url, server) = serve_once(b"artifact".to_vec());
+    let database = store_with(dir.path(), FINGERPRINT, Some(url.clone()));
+    let expected = extension(Some(url));
+
+    let prepared = install::prepare_with_expected(dir.path(), &database, PACKAGE, &expected)
+        .expect("stage artifact against the validated snapshot");
+
+    match prepared {
+        Preparation::Install(pending) => install::discard(&pending),
+        Preparation::AlreadyInstalled(row) => {
+            panic!("expected a fresh download, got already installed: {row:?}")
+        }
+    }
+    server.join().expect("server thread");
+}
+
+#[test]
+fn a_row_pointing_at_a_missing_artifact_is_kept_on_open() {
     let dir = test_dir("stale-row");
     let database = dir.path().join("zxcp.sqlite3");
     let missing = dir
@@ -222,7 +263,7 @@ fn a_row_pointing_at_a_missing_artifact_is_removed_on_open() {
 
     let store = Store::open(&database).expect("reopen database");
 
-    assert!(store.find_installed(PACKAGE).expect("find row").is_none());
+    assert!(store.find_installed(PACKAGE).expect("find row").is_some());
 }
 
 #[test]

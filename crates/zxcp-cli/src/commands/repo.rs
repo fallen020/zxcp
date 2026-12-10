@@ -153,7 +153,12 @@ fn refresh_repository(
     }
     let sources = loaded.sources();
     let records: Vec<ExtensionRecord> = loaded.extensions.iter().map(Into::into).collect();
-    store.add_repository_with_extensions(&loaded.repository, &sources, &records)?;
+    store.replace_repository_if_current(
+        &loaded.repository,
+        &sources,
+        &records,
+        &repository.signing_key,
+    )?;
     Ok(RefreshResult::Updated(diff))
 }
 
@@ -161,6 +166,7 @@ fn accept_repository(
     database: &Path,
     loaded: &LoadedRepository,
     mut diff: RepositoryDiff,
+    expected_pin: &str,
 ) -> Result<RepositoryDiff, zxcp_ext::Error> {
     let mut store = Store::open(database)?;
     let sources = loaded.sources();
@@ -171,6 +177,7 @@ fn accept_repository(
         &sources,
         &records,
         &loaded.repository.signing_key,
+        expected_pin,
     )?;
     Ok(diff)
 }
@@ -249,8 +256,9 @@ pub(crate) async fn run_repo_update(
                 let accepted = identity_confirmed(&error, yes, stderr, confirmation).await;
                 if accepted {
                     let accept_database = database.clone();
+                    let expected_pin = repository.signing_key.clone();
                     match tokio::task::spawn_blocking(move || {
-                        accept_repository(&accept_database, &loaded, diff)
+                        accept_repository(&accept_database, &loaded, diff, &expected_pin)
                     })
                     .await
                     {

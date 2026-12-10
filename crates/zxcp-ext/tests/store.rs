@@ -167,7 +167,7 @@ fn a_download_job_tracks_its_state_staging_path_and_page_counts() {
     assert_eq!(queued.state, "queued");
     assert_eq!(queued.attempts, 0);
 
-    store
+    let token = store
         .mark_job_downloading(id, "/tmp/staging")
         .expect("mark downloading");
     let active = store
@@ -178,7 +178,7 @@ fn a_download_job_tracks_its_state_staging_path_and_page_counts() {
     assert_eq!(active.staging_path.as_deref(), Some("/tmp/staging"));
 
     store
-        .finish_job(id, "/tmp/staging", 3, 3)
+        .finish_job_claimed(id, &token, "/tmp/staging", 3, 3)
         .expect("finish job");
     let finished = store
         .find_job(id)
@@ -201,8 +201,18 @@ fn a_failed_download_job_keeps_the_error_and_partial_counts() {
             "Alpha Source",
         )
         .expect("insert job");
+    let token = store
+        .mark_job_downloading(id, "/tmp/staging")
+        .expect("mark downloading");
     store
-        .fail_job(id, "/tmp/staging", 2, 1, "page could not be fetched")
+        .fail_job_claimed(
+            id,
+            &token,
+            "/tmp/staging",
+            2,
+            1,
+            "page could not be fetched",
+        )
         .expect("fail job");
 
     let job = store
@@ -243,11 +253,17 @@ fn unfinished_jobs_exclude_finished_jobs_and_can_be_found_by_chapter_url() {
     store
         .mark_job_downloading(first, "/tmp/staging-1")
         .expect("start first job");
+    let second_token = store
+        .mark_job_downloading(second, "/tmp/staging-2")
+        .expect("start second job");
     store
-        .fail_job(second, "/tmp/staging-2", 2, 1, "page failed")
+        .fail_job_claimed(second, &second_token, "/tmp/staging-2", 2, 1, "page failed")
         .expect("fail second job");
+    let finished_token = store
+        .mark_job_downloading(finished, "/tmp/staging-3")
+        .expect("start finished job");
     store
-        .finish_job(finished, "/tmp/staging-3", 1, 1)
+        .finish_job_claimed(finished, &finished_token, "/tmp/staging-3", 1, 1)
         .expect("finish third job");
 
     let unfinished = store.find_unfinished_jobs().expect("list unfinished jobs");
@@ -280,11 +296,11 @@ fn resuming_a_job_keeps_its_staging_path_and_increments_attempts() {
             "Alpha Source",
         )
         .expect("insert job");
-    store
+    let token = store
         .mark_job_downloading(id, "/tmp/staging-resume")
         .expect("first attempt");
     store
-        .fail_job(id, "/tmp/staging-resume", 3, 2, "page failed")
+        .fail_job_claimed(id, &token, "/tmp/staging-resume", 3, 2, "page failed")
         .expect("record failure");
 
     store
@@ -350,11 +366,11 @@ fn a_job_records_its_source_identity_and_finished_staging_path() {
     assert_eq!(reused.source_id.as_deref(), Some("102"));
     assert_eq!(reused.jar_path.as_deref(), Some("/tmp/extension-2.jar"));
 
-    store
+    let token = store
         .mark_job_downloading(id, "/tmp/finished-staging")
         .expect("start job");
     store
-        .finish_job(id, "/tmp/finished-staging", 1, 1)
+        .finish_job_claimed(id, &token, "/tmp/finished-staging", 1, 1)
         .expect("finish job");
     assert_eq!(
         store
@@ -591,6 +607,7 @@ fn confirming_a_new_key_updates_the_pin_and_index_rows_together() {
             &[],
             &[extension("dev.example.beta", 2)],
             changed,
+            FINGERPRINT,
         )
         .expect("confirm new key");
 
@@ -608,12 +625,677 @@ fn confirming_a_new_key_updates_the_pin_and_index_rows_together() {
 }
 
 #[test]
+fn duplicate_unfinished_jobs_for_one_chapter_are_reused() {
+    let (_dir, path) = temp_db("duplicate-job");
+    let store = Store::open(&path).expect("open database");
+
+    let first = store
+        .insert_job_with_source(
+            "https://series.test/a/30",
+            "https://series.test/a",
+            "Alpha Source",
+            Some("101"),
+            Some("/tmp/extension-1.jar"),
+        )
+        .expect("queue first job");
+    let second = store
+        .insert_job_with_source(
+            "https://series.test/a/30",
+            "https://series.test/a",
+            "Alpha Source",
+            Some("101"),
+            Some("/tmp/extension-1.jar"),
+        )
+        .expect("queue same job again");
+
+    assert_eq!(second, first);
+    assert_eq!(store.find_unfinished_jobs().expect("list jobs").len(), 1);
+}
+
+#[test]
+fn a_second_claim_on_a_downloading_job_is_refused() {
+    let (_dir, path) = temp_db("second-claim");
+    let store = Store::open(&path).expect("open database");
+    let id = store
+        .insert_job(
+            "https://series.test/a/31",
+            "https://series.test/a",
+            "Alpha Source",
+        )
+        .expect("insert job");
+    store
+        .mark_job_downloading(id, "/tmp/staging-claim")
+        .expect("first claim");
+
+    let error = store
+        .mark_job_downloading(id, "/tmp/staging-other")
+        .expect_err("second claim is refused");
+
+    assert!(matches!(error, Error::JobAlreadyClaimed { id: claimed } if claimed == id));
+    let job = store.find_job(id).expect("read job").expect("job exists");
+    assert_eq!(job.attempts, 1);
+    assert_eq!(job.staging_path.as_deref(), Some("/tmp/staging-claim"));
+}
+
+#[test]
+fn a_result_with_the_wrong_token_leaves_the_claim_intact() {
+    let (_dir, path) = temp_db("wrong-token");
+    let store = Store::open(&path).expect("open database");
+    let id = store
+        .insert_job(
+            "https://series.test/a/34",
+            "https://series.test/a",
+            "Alpha Source",
+        )
+        .expect("insert job");
+    let token = store
+        .mark_job_downloading(id, "/tmp/staging-owner")
+        .expect("claim job");
+
+    let error = store
+        .finish_job_claimed(id, "not-the-owner-token", "/tmp/staging-other", 1, 1)
+        .expect_err("foreign finish is refused");
+
+    assert!(matches!(error, Error::JobClaimLost { id: lost } if lost == id));
+    let job = store.find_job(id).expect("read job").expect("job exists");
+    assert_eq!(job.state, "downloading");
+    assert_eq!(job.staging_path.as_deref(), Some("/tmp/staging-owner"));
+    store
+        .finish_job_claimed(id, &token, "/tmp/staging-owner", 1, 1)
+        .expect("owner finish still records");
+}
+
+#[test]
+fn a_finished_job_cannot_be_claimed_again() {
+    let (_dir, path) = temp_db("finished-reclaim");
+    let store = Store::open(&path).expect("open database");
+    let id = store
+        .insert_job(
+            "https://series.test/a/35",
+            "https://series.test/a",
+            "Alpha Source",
+        )
+        .expect("insert job");
+    let token = store
+        .mark_job_downloading(id, "/tmp/staging-done")
+        .expect("claim job");
+    store
+        .finish_job_claimed(id, &token, "/tmp/staging-done", 1, 1)
+        .expect("finish job");
+
+    let error = store
+        .mark_job_downloading(id, "/tmp/staging-again")
+        .expect_err("finished job claim is refused");
+
+    assert!(matches!(error, Error::JobAlreadyFinished { id: done } if done == id));
+    assert_eq!(
+        store
+            .find_job(id)
+            .expect("read job")
+            .expect("job exists")
+            .state,
+        "downloaded"
+    );
+}
+
+#[test]
+fn a_claim_refresh_extends_the_lease_for_the_owner_only() {
+    let (_dir, path) = temp_db("claim-refresh");
+    let store = Store::open(&path).expect("open database");
+    let id = store
+        .insert_job(
+            "https://series.test/a/36",
+            "https://series.test/a",
+            "Alpha Source",
+        )
+        .expect("insert job");
+    let token = store
+        .mark_job_downloading(id, "/tmp/staging-refresh")
+        .expect("claim job");
+    let connection = rusqlite::Connection::open(&path).expect("open raw connection");
+    connection
+        .execute(
+            "UPDATE queue SET claimed_at = claimed_at - 100000 WHERE id = ?1",
+            [id],
+        )
+        .expect("expire the claim first");
+
+    store
+        .refresh_job_claim(id, &token)
+        .expect("owner refresh records");
+
+    let error = store
+        .refresh_job_claim(id, "not-the-owner-token")
+        .expect_err("foreign refresh is refused");
+    assert!(matches!(error, Error::JobClaimLost { id: lost } if lost == id));
+    let refused = store
+        .mark_job_downloading(id, "/tmp/staging-thief")
+        .expect_err("refreshed claim stays exclusive");
+    assert!(matches!(refused, Error::JobAlreadyClaimed { .. }));
+}
+
+#[test]
+fn a_stale_claim_can_be_taken_over() {
+    let (_dir, path) = temp_db("stale-claim");
+    let store = Store::open(&path).expect("open database");
+    let id = store
+        .insert_job(
+            "https://series.test/a/32",
+            "https://series.test/a",
+            "Alpha Source",
+        )
+        .expect("insert job");
+    store
+        .mark_job_downloading(id, "/tmp/staging-stale")
+        .expect("first claim");
+    let connection = rusqlite::Connection::open(&path).expect("open raw connection");
+    connection
+        .execute(
+            "UPDATE queue SET claimed_at = claimed_at - 100000 WHERE id = ?1",
+            [id],
+        )
+        .expect("backdate the claim");
+
+    store
+        .mark_job_downloading(id, "/tmp/staging-takeover")
+        .expect("take over stale claim");
+
+    let job = store.find_job(id).expect("read job").expect("job exists");
+    assert_eq!(job.attempts, 2);
+    assert_eq!(job.staging_path.as_deref(), Some("/tmp/staging-takeover"));
+}
+
+#[test]
+fn a_forced_failure_mid_transition_leaves_the_job_unchanged() {
+    let (_dir, path) = temp_db("forced-failure");
+    let store = Store::open(&path).expect("open database");
+    let id = store
+        .insert_job(
+            "https://series.test/a/33",
+            "https://series.test/a",
+            "Alpha Source",
+        )
+        .expect("insert job");
+    let connection = rusqlite::Connection::open(&path).expect("open raw connection");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_downloads_insert BEFORE INSERT ON downloads
+             BEGIN SELECT RAISE(ABORT, 'forced failure'); END;",
+        )
+        .expect("install failing trigger");
+
+    let result = store.mark_job_downloading(id, "/tmp/staging-forced");
+
+    assert!(result.is_err(), "transition unexpectedly succeeded");
+    let job = store.find_job(id).expect("read job").expect("job exists");
+    assert_eq!(job.state, "queued");
+    assert_eq!(job.attempts, 0);
+    assert!(job.staging_path.is_none());
+}
+
+#[test]
+fn a_concurrent_add_is_never_deleted_by_a_repository_remove() {
+    let (_dir, path) = temp_db("remove-race");
+    {
+        let mut store = Store::open(&path).expect("open database");
+        store
+            .add_repository(&repository(INDEX_URL, FINGERPRINT), &[])
+            .expect("store first repository");
+    }
+    let mirror_url = "https://mirror.example.test/index.pb";
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let remove_path = path.clone();
+    let remove_barrier = std::sync::Arc::clone(&barrier);
+    let remover = std::thread::spawn(move || {
+        let store = Store::open(&remove_path).expect("open database for remove");
+        remove_barrier.wait();
+        store.remove_repository("Comic Repository")
+    });
+    let add_path = path.clone();
+    let adder = std::thread::spawn(move || {
+        let mut store = Store::open(&add_path).expect("open database for add");
+        barrier.wait();
+        store.add_repository(&repository(mirror_url, FINGERPRINT), &[])
+    });
+    let removed = remover.join().expect("remove thread");
+    adder
+        .join()
+        .expect("add thread")
+        .expect("add mirror repository");
+
+    let store = Store::open(&path).expect("reopen database");
+    assert!(
+        store
+            .find_repository(mirror_url)
+            .expect("find mirror")
+            .is_some(),
+        "concurrent add was deleted by the remove"
+    );
+    // Exactly one of the two serialised orders is visible: the remove either
+    // deleted only the original row it checked, or it refused after the add
+    // landed and both rows remain.
+    let original = store.find_repository(INDEX_URL).expect("find original");
+    match removed {
+        Ok(()) => assert!(
+            original.is_none(),
+            "remove reported success but kept the original"
+        ),
+        Err(Error::AmbiguousRepositoryName { .. }) => {
+            assert!(original.is_some(), "ambiguous remove deleted the original")
+        }
+        Err(error) => panic!("unexpected remove outcome: {error:?}"),
+    }
+}
+
+#[test]
+fn a_removed_repository_is_not_recreated_by_a_late_refresh() {
+    let (_dir, path) = temp_db("replace-removed");
+    let mut store = Store::open(&path).expect("open database");
+    store
+        .add_repository(&repository(INDEX_URL, FINGERPRINT), &[])
+        .expect("store repository");
+    store
+        .remove_repository("Comic Repository")
+        .expect("remove repository");
+
+    let error = store
+        .replace_repository_if_current(&repository(INDEX_URL, FINGERPRINT), &[], &[], FINGERPRINT)
+        .expect_err("removed repository is not recreated");
+
+    assert!(matches!(error, Error::RepositoryNotFound { .. }));
+    assert!(store.find_repository(INDEX_URL).expect("find").is_none());
+}
+
+#[test]
+fn an_install_for_a_missing_repository_leaves_no_installed_row() {
+    let (_dir, path) = temp_db("install-missing-repo");
+    let mut store = Store::open(&path).expect("open database");
+
+    let error = store
+        .record_install(
+            &installed_alpha(std::path::Path::new("/tmp/alpha.jar")),
+            INDEX_URL,
+        )
+        .expect_err("missing repository is refused");
+
+    assert!(matches!(error, Error::RepositoryNotFound { .. }));
+    assert!(
+        store
+            .find_installed("dev.example.alpha")
+            .expect("find row")
+            .is_none(),
+        "installed row persisted without its repository"
+    );
+}
+
+#[test]
+fn a_key_confirmation_with_a_stale_expected_pin_is_refused() {
+    let (_dir, path) = temp_db("confirm-stale-pin");
+    let changed = "1111111111111111111111111111111111111111111111111111111111111111";
+    let mut store = Store::open(&path).expect("open database");
+    store
+        .add_repository_with_extensions(
+            &repository(INDEX_URL, FINGERPRINT),
+            &[],
+            &[extension("dev.example.alpha", 1)],
+        )
+        .expect("store repository");
+    store
+        .confirm_signing_key_if_expected(INDEX_URL, FINGERPRINT, changed)
+        .expect("pin changed concurrently");
+
+    let mut replacement = repository(INDEX_URL, changed);
+    replacement.name = "Renamed Repository".to_owned();
+    let error = store
+        .confirm_key_and_store(
+            &replacement,
+            &[],
+            &[extension("dev.example.beta", 2)],
+            changed,
+            FINGERPRINT,
+        )
+        .expect_err("stale expected pin is refused");
+
+    assert!(matches!(error, Error::FingerprintChanged { .. }));
+    let stored = store
+        .find_repository(INDEX_URL)
+        .expect("find")
+        .expect("repository exists");
+    assert_eq!(stored.name, "Comic Repository");
+    assert_eq!(
+        store
+            .list_indexed_by_repository(INDEX_URL)
+            .expect("index rows")[0]
+            .package,
+        "dev.example.alpha"
+    );
+}
+
+fn installed_alpha(jar_path: &std::path::Path) -> zxcp_ext::store::InstalledExtension {
+    zxcp_ext::store::InstalledExtension {
+        package: "dev.example.alpha".to_owned(),
+        version_code: 1,
+        version_name: "1.6.1".to_owned(),
+        jar_path: jar_path.to_string_lossy().into_owned(),
+        signer_fingerprint: FINGERPRINT.to_owned(),
+        extension_lib: "1.6".to_owned(),
+    }
+}
+
+#[test]
+fn a_moved_data_directory_keeps_its_installed_rows() {
+    let (dir, _db) = temp_db("moved");
+    let base = dir.path().to_path_buf();
+    let data_a = base.join("a");
+    let data_b = base.join("b");
+    let jar_a = data_a.join("extensions/alpha.jar");
+    fs::create_dir_all(jar_a.parent().expect("extensions directory"))
+        .expect("create extensions directory");
+    fs::write(&jar_a, b"artifact").expect("write artifact");
+    let database_a = data_a.join("state.sqlite3");
+    {
+        let mut store = Store::open(&database_a).expect("open database");
+        store
+            .add_repository_with_extensions(&repository(INDEX_URL, FINGERPRINT), &[], &[])
+            .expect("store repository");
+        store
+            .insert_installed(&installed_alpha(&jar_a))
+            .expect("record installation");
+    }
+    fs::rename(&data_a, &data_b).expect("move data directory");
+
+    let store = Store::open(data_b.join("state.sqlite3")).expect("reopen moved database");
+
+    let row = store
+        .find_installed("dev.example.alpha")
+        .expect("find row")
+        .expect("row survives the move");
+    assert!(
+        std::path::Path::new(&row.jar_path).exists(),
+        "relocated jar path does not exist: {}",
+        row.jar_path
+    );
+}
+
+#[test]
+fn a_moved_data_directory_rewrites_queued_job_paths() {
+    let (dir, _db) = temp_db("moved-queue");
+    let base = dir.path().to_path_buf();
+    let data_a = base.join("a");
+    let data_b = base.join("b");
+    let jar_a = data_a.join("extensions/alpha.jar");
+    fs::create_dir_all(jar_a.parent().expect("extensions directory"))
+        .expect("create extensions directory");
+    fs::write(&jar_a, b"artifact").expect("write artifact");
+    let database_a = data_a.join("state.sqlite3");
+    let job_id = {
+        let mut store = Store::open(&database_a).expect("open database");
+        store
+            .add_repository_with_extensions(&repository(INDEX_URL, FINGERPRINT), &[], &[])
+            .expect("store repository");
+        store
+            .insert_installed(&installed_alpha(&jar_a))
+            .expect("record installation");
+        store
+            .insert_job_with_source(
+                "https://series.test/a/40",
+                "https://series.test/a",
+                "Alpha Source",
+                Some("101"),
+                Some(&jar_a.to_string_lossy()),
+            )
+            .expect("queue job")
+    };
+    fs::rename(&data_a, &data_b).expect("move data directory");
+
+    let store = Store::open(data_b.join("state.sqlite3")).expect("reopen moved database");
+
+    let job = store
+        .find_job(job_id)
+        .expect("read job")
+        .expect("job exists");
+    assert_eq!(
+        job.jar_path.as_deref(),
+        Some(
+            data_b
+                .join("extensions/alpha.jar")
+                .to_string_lossy()
+                .as_ref()
+        ),
+        "queued job still points at the pre-move path"
+    );
+}
+
+#[test]
+fn a_directory_as_the_store_file_is_refused_by_name() {
+    let (dir, _db) = temp_db("directory-store");
+    let target = dir.path().join("state.sqlite3");
+    fs::create_dir_all(&target).expect("create directory where the file belongs");
+    let error = match Store::open(&target) {
+        Ok(_) => panic!("a directory opened as a store"),
+        Err(error) => error,
+    };
+
+    assert!(
+        error.to_string().contains("state.sqlite3"),
+        "error does not name the path: {error}"
+    );
+}
+
+#[test]
+fn legacy_duplicate_unfinished_jobs_are_deduped_by_migration() {
+    let (dir, path) = temp_db("legacy-dupes");
+    let _ = dir;
+    {
+        let connection = rusqlite::Connection::open(&path).expect("create legacy database");
+        connection
+            .execute_batch(
+                "CREATE TABLE repos (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     name TEXT NOT NULL,
+                     index_url TEXT NOT NULL UNIQUE,
+                     badge TEXT NOT NULL DEFAULT '',
+                     website TEXT NOT NULL DEFAULT '',
+                     signing_key TEXT NOT NULL
+                 );
+                 CREATE TABLE sources (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+                     package TEXT NOT NULL,
+                     source_id INTEGER NOT NULL,
+                     name TEXT NOT NULL,
+                     language TEXT NOT NULL,
+                     base_url TEXT NOT NULL,
+                     UNIQUE(repo_id, package, source_id)
+                 );
+                 CREATE TABLE index_extensions (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+                     package TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     version_code INTEGER NOT NULL,
+                     version_name TEXT NOT NULL,
+                     extension_lib TEXT NOT NULL,
+                     jar_url TEXT,
+                     UNIQUE(repo_id, package)
+                 );
+                 CREATE TABLE installed_extensions (
+                     package TEXT PRIMARY KEY,
+                     version_code INTEGER,
+                     version_name TEXT,
+                     jar_path TEXT,
+                     signer_fingerprint TEXT,
+                     extension_lib TEXT
+                 );
+                 CREATE TABLE queue (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     chapter_url TEXT NOT NULL,
+                     manga_url TEXT NOT NULL,
+                     source TEXT NOT NULL,
+                     state TEXT NOT NULL,
+                     attempts INTEGER NOT NULL DEFAULT 0,
+                     source_id TEXT,
+                     jar_path TEXT
+                 );
+                 CREATE TABLE downloads (
+                     job_id INTEGER PRIMARY KEY REFERENCES queue(id) ON DELETE CASCADE,
+                     staging_path TEXT,
+                     total_pages INTEGER,
+                     downloaded_pages INTEGER,
+                     error TEXT
+                 );
+                 PRAGMA user_version = 8;",
+            )
+            .expect("create legacy schema");
+        for (chapter, state, source_id, jar) in [
+            (
+                "https://series.test/a/1",
+                "queued",
+                Some("101"),
+                Some("/tmp/a.jar"),
+            ),
+            (
+                "https://series.test/a/1",
+                "error",
+                Some("101"),
+                Some("/tmp/a.jar"),
+            ),
+            (
+                "https://series.test/a/1",
+                "downloaded",
+                Some("101"),
+                Some("/tmp/a.jar"),
+            ),
+            ("https://series.test/a/2", "queued", None, None),
+            ("https://series.test/a/2", "error", None, None),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO queue (chapter_url, manga_url, source, state, source_id, jar_path)
+                     VALUES (?1, 'https://series.test/a', 'Alpha Source', ?2, ?3, ?4)",
+                    rusqlite::params![chapter, state, source_id, jar],
+                )
+                .expect("insert legacy job");
+        }
+    }
+
+    let store = Store::open(&path).expect("migrate legacy database");
+
+    let unfinished = store.find_unfinished_jobs().expect("list unfinished");
+    assert_eq!(
+        unfinished.iter().map(|job| job.id).collect::<Vec<_>>(),
+        [1, 4],
+        "oldest duplicate of each identity survives"
+    );
+    let connection = rusqlite::Connection::open(&path).expect("reopen raw");
+    let index: String = connection
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'queue_unfinished_identity'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("unique index exists");
+    assert_eq!(index, "queue_unfinished_identity");
+}
+
+#[test]
+fn a_peer_creating_the_store_file_is_not_refused_as_empty() {
+    let (_dir, path) = temp_db("peer-create");
+    fs::write(&path, b"").expect("create empty peer file");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let peer_barrier = std::sync::Arc::clone(&barrier);
+    let peer_path = path.clone();
+    let peer = std::thread::spawn(move || {
+        peer_barrier.wait();
+        // A peer creating the store writes its first schema bytes right away.
+        let connection = rusqlite::Connection::open(&peer_path).expect("peer creates file");
+        connection
+            .execute_batch("CREATE TABLE peer_marker (id INTEGER PRIMARY KEY);")
+            .expect("peer writes schema");
+    });
+    barrier.wait();
+
+    let store = Store::open(&path).expect("open while peer creates");
+
+    drop(store);
+    peer.join().expect("peer thread");
+}
+
+#[test]
+fn a_deleted_jar_keeps_its_installed_row_on_open() {
+    let (dir, path) = temp_db("deleted-jar");
+    let missing = dir.path().join("extensions/alpha.jar");
+    {
+        let mut store = Store::open(&path).expect("open database");
+        store
+            .add_repository_with_extensions(&repository(INDEX_URL, FINGERPRINT), &[], &[])
+            .expect("store repository");
+        store
+            .insert_installed(&installed_alpha(&missing))
+            .expect("record installation");
+    }
+
+    let store = Store::open(&path).expect("reopen database");
+
+    assert!(
+        store
+            .find_installed("dev.example.alpha")
+            .expect("find row")
+            .is_some(),
+        "row was dropped for a missing JAR"
+    );
+}
+
+#[test]
+fn a_zero_byte_store_is_refused_with_the_file_named() {
+    let (_dir, path) = temp_db("zero-byte");
+    fs::write(&path, b"").expect("create empty store file");
+
+    let error = match Store::open(&path) {
+        Ok(_) => panic!("empty store opened as a fresh database"),
+        Err(error) => error,
+    };
+
+    assert!(
+        error.to_string().contains("state.sqlite3"),
+        "error does not name the file: {error}"
+    );
+    assert_eq!(fs::metadata(&path).expect("metadata").len(), 0);
+}
+
+#[test]
+fn a_garbage_store_is_refused_with_the_file_named() {
+    let (_dir, path) = temp_db("garbage");
+    fs::write(
+        &path,
+        b"this is not a sqlite database at all, junk bytes padded out......",
+    )
+    .expect("write garbage store file");
+
+    let error = match Store::open(&path) {
+        Ok(_) => panic!("garbage store opened without an error"),
+        Err(error) => error,
+    };
+
+    assert!(
+        error.to_string().contains("state.sqlite3"),
+        "error does not name the file: {error}"
+    );
+}
+
+#[test]
 fn confirming_an_unknown_repository_is_refused() {
     let (_temp_dir, path) = temp_db("confirm-unknown");
     let mut store = Store::open(&path).expect("open database");
 
     let error = store
-        .confirm_key_and_store(&repository(INDEX_URL, FINGERPRINT), &[], &[], FINGERPRINT)
+        .confirm_key_and_store(
+            &repository(INDEX_URL, FINGERPRINT),
+            &[],
+            &[],
+            FINGERPRINT,
+            FINGERPRINT,
+        )
         .expect_err("unknown repository is refused");
 
     assert!(matches!(error, Error::RepositoryNotFound { .. }));
