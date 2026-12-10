@@ -391,6 +391,7 @@ async fn an_unfinished_job_resumes_its_staged_page() {
     let staging = series.join(".staging");
     fs::create_dir_all(&staging).expect("create staging directory");
     fs::write(staging.join("001.png"), PNG).expect("write staged page");
+    seed_staging_owner(&staging, &spec);
 
     let job_id = {
         let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
@@ -948,6 +949,147 @@ async fn a_failed_rpc_keeps_the_other_chapters_in_the_same_run() {
     );
 }
 
+fn seed_staging_owner(staging: &Path, spec: &Spec) {
+    fs::write(
+        staging.join(".owner"),
+        format!(
+            "{}\n{}\nSeries {}\n2\n",
+            spec.chapter_url, spec.name, spec.name
+        ),
+    )
+    .expect("seed staging owner");
+}
+
+fn fatal_second_chapter_factory(base: &str, spec: &Spec, first_url: &str) -> SpawnTransport {
+    let base = base.to_owned();
+    let spec = spec.clone();
+    let first_url = first_url.to_owned();
+    respond::responding_with(
+        Arc::new(move |method, message| {
+            let url = message["params"]["url"].as_str().unwrap_or_default();
+            match method {
+                "source.list" => Some(Reply::Result(json!({
+                    "sources": [{
+                        "id": spec.source_id,
+                        "name": spec.name,
+                        "language": "en"
+                    }]
+                }))),
+                "getMangaUpdate" => Some(Reply::Result(details(&spec))),
+                "getPageList" if url == first_url => Some(Reply::Result(json!([{
+                    "index": 0,
+                    "url": format!("{base}{}", spec.page_path),
+                    "imageUrl": null
+                }]))),
+                "getPageList" => Some(Reply::Result(json!(42))),
+                _ => None,
+            }
+        }),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn completed_chapters_are_reported_beside_a_fatal_bridge_error() {
+    let dir = test_dir("fatal-beside-completed");
+    let (base, server) = image_server(
+        HashMap::from([
+            ("/cover.jpg".to_owned(), b"GIF89acover".to_vec()),
+            ("/page-0.bin".to_owned(), PNG.to_vec()),
+        ]),
+        None,
+    )
+    .await;
+    let spec = Spec::new(0, &base, true);
+    let first_chapter = format!("{}/first", spec.series_url);
+    seed(dir.path(), std::slice::from_ref(&spec));
+    let (first_job, second_job) = {
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        let first = store
+            .insert_job(&first_chapter, &spec.series_url, &spec.name)
+            .expect("queue first chapter");
+        let second = store
+            .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
+            .expect("queue second chapter");
+        (first, second)
+    };
+    let output = dir.path().join("out");
+    let (code, stdout, stderr) = run(
+        queue_run(dir.path(), &output),
+        fatal_second_chapter_factory(&base, &spec, &first_chapter),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, 5, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["ok"], false);
+    assert_eq!(data["code"], "bridge_unavailable");
+    let succeeded = data["details"]["succeeded"]
+        .as_array()
+        .expect("succeeded chapters beside the fatal error");
+    assert_eq!(succeeded.len(), 1);
+    assert_eq!(succeeded[0]["chapterUrl"], first_chapter);
+    let cbz = output
+        .join("Source 1")
+        .join("Series Source 1")
+        .join("Chapter 001.cbz");
+    assert!(cbz.is_file(), "completed chapter archive missing");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let first = store
+        .find_job(first_job)
+        .expect("read first job")
+        .expect("job exists");
+    assert_eq!(first.state, "downloaded");
+    let second = store
+        .find_job(second_job)
+        .expect("read second job")
+        .expect("job exists");
+    assert_ne!(second.state, "downloaded");
+}
+
+#[tokio::test]
+async fn a_preparation_failure_records_the_job_as_error() {
+    let dir = test_dir("prep-failure-recorded");
+    let (base, server) = image_server(
+        HashMap::from([
+            ("/cover.jpg".to_owned(), b"GIF89acover".to_vec()),
+            ("/page-0.bin".to_owned(), PNG.to_vec()),
+        ]),
+        None,
+    )
+    .await;
+    let spec = Spec::new(0, &base, true);
+    seed(dir.path(), std::slice::from_ref(&spec));
+    let job_id = {
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
+            .expect("queue chapter")
+    };
+    let output = dir.path().join("out");
+    let (code, stdout, stderr) = run(
+        queue_run(dir.path(), &output),
+        rejected_pages_factory(&base, vec![spec.clone()], &spec.chapter_url),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, 1, "stderr: {stderr}, stdout: {stdout}");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let job = store
+        .find_job(job_id)
+        .expect("read job")
+        .expect("job exists");
+    assert_eq!(job.state, "error", "prep failure left the row {job:?}");
+    assert!(
+        job.error
+            .as_deref()
+            .is_some_and(|text| text.contains("source failed")),
+        "recorded error missing: {job:?}"
+    );
+}
+
 fn failing_fallback_factory(base: &str, spec: &Spec) -> SpawnTransport {
     let base = base.to_owned();
     let spec = spec.clone();
@@ -1161,6 +1303,7 @@ async fn a_rerun_reuses_the_staging_left_by_a_finished_job() {
     let staging = series.join(".staging");
     fs::create_dir_all(&staging).expect("create staging directory");
     fs::write(staging.join("001.png"), PNG).expect("write staged page");
+    seed_staging_owner(&staging, &spec);
     {
         let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         let id = store
@@ -1197,8 +1340,8 @@ async fn a_rerun_reuses_the_staging_left_by_a_finished_job() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn a_cover_failure_does_not_duplicate_the_archive_on_rerun() {
-    let dir = test_dir("cover-failure");
+async fn an_existing_cover_link_keeps_its_name() {
+    let dir = test_dir("cover-link");
     let (base, server) = image_server(
         HashMap::from([
             ("/cover.jpg".to_owned(), b"GIF89acover".to_vec()),
@@ -1219,30 +1362,23 @@ async fn a_cover_failure_does_not_duplicate_the_archive_on_rerun() {
     symlink("/proc/self/no-such-target", &cover).expect("create broken cover link");
 
     let output = dir.path().join("out");
-    let (code, stdout, _) = run(
-        url_run(dir.path(), &output, &spec.chapter_url, &spec.source_id),
-        factory(&base, vec![spec.clone()]),
-    )
-    .await;
-    assert_eq!(code, 1, "stdout: {stdout}");
-    fs::remove_file(&cover).expect("remove broken cover link");
-    assert_eq!(
-        fs::read_dir(&series)
-            .expect("read series directory")
-            .filter_map(Result::ok)
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "cbz"))
-            .count(),
-        0
-    );
-
     let (code, stdout, stderr) = run(
-        queue_run(dir.path(), &output),
-        factory(&base, vec![spec.clone()]),
+        url_run(dir.path(), &output, &spec.chapter_url, &spec.source_id),
+        factory(&base, vec![spec]),
     )
     .await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let claimed = parse(&stdout)["cover"]
+        .as_str()
+        .expect("cover path")
+        .to_owned();
+    assert!(
+        claimed.ends_with("cover-2.gif"),
+        "existing cover name was taken over: {claimed}"
+    );
+    assert!(cover.is_symlink(), "existing cover link was replaced");
     let archives: Vec<_> = fs::read_dir(&series)
         .expect("read series directory")
         .filter_map(Result::ok)

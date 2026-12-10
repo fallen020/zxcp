@@ -150,17 +150,40 @@ impl AssetFetcher for HttpFetcher {
 impl HttpFetcher {
     /// Downloads `url` into memory with the given request headers.
     ///
+    /// Source headers are sent only over https (or plain http to a loopback
+    /// host); other plain http requests carrying headers are refused before
+    /// connecting. Redirects are followed manually: each hop re-checks the
+    /// scheme, and only an allowlist of non-credential headers (plus a
+    /// `Referer` reduced to its origin) survives the first origin change.
+    /// The body is capped at [`MAX_IMAGE_BYTES`] during the read.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the request or response body fails.
+    /// Returns an error when the request or response body fails, the scheme
+    /// policy refuses the fetch, the redirect chain is invalid or too long,
+    /// or the body exceeds the image limit.
     pub fn fetch_with_headers(
         &self,
         url: &str,
         headers: &[(String, String)],
     ) -> Result<Vec<u8>, JreError> {
-        fetch_bytes_with_headers(&ASSET_AGENT, url, headers)
+        fetch_image_bytes(&PAGE_AGENT, url, headers)
     }
 }
+
+/// Largest page or cover body a header fetch will read, in bytes.
+pub const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+const MAX_REDIRECTS: usize = 5;
+
+static PAGE_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::Agent::config_builder()
+        .timeout_per_read(Some(READ_TIMEOUT))
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .build()
+        .into()
+});
 
 fn build_agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
@@ -169,20 +192,285 @@ fn build_agent(timeout: Duration) -> ureq::Agent {
         .into()
 }
 
-fn fetch_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, JreError> {
-    fetch_bytes_with_headers(agent, url, &[])
+struct ParsedUrl {
+    scheme: String,
+    host: String,
+    authority: String,
+    origin: String,
 }
 
-fn fetch_bytes_with_headers(
+fn parse_url(url: &str) -> Option<ParsedUrl> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .filter(|authority| !authority.is_empty())?;
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
+        let (host, tail) = stripped.split_once(']')?;
+        let port = tail.strip_prefix(':').and_then(|text| text.parse().ok());
+        (host.to_owned(), port)
+    } else if let Some((host, tail)) = hostport.rsplit_once(':')
+        && let Ok(port) = tail.parse::<u16>()
+    {
+        (host.to_owned(), Some(port))
+    } else {
+        (hostport.to_owned(), None)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let effective_port = port.unwrap_or(if scheme == "https" { 443 } else { 80 });
+    Some(ParsedUrl {
+        origin: format!(
+            "{}://{}:{effective_port}",
+            scheme,
+            host.to_ascii_lowercase()
+        ),
+        authority: authority.to_owned(),
+        scheme,
+        host: host.to_ascii_lowercase(),
+    })
+}
+
+/// Returns the origin (`scheme://host:port`) of `url`, when it parses.
+#[must_use]
+pub fn origin_of(url: &str) -> Option<String> {
+    parse_url(url).map(|parsed| parsed.origin)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|addr| addr.is_loopback())
+}
+
+fn check_header_policy(url: &str, headers: &[(String, String)]) -> Result<(), JreError> {
+    if headers.is_empty() {
+        return Ok(());
+    }
+    let Some(parsed) = parse_url(url) else {
+        return Err(JreError::Fetch(format!(
+            "{url}: refusing to send source headers to an unparseable URL"
+        )));
+    };
+    let allowed =
+        parsed.scheme == "https" || (parsed.scheme == "http" && is_loopback_host(&parsed.host));
+    if allowed {
+        Ok(())
+    } else {
+        Err(JreError::Fetch(format!(
+            "{url}: refusing to send source headers over {} to {}; use https",
+            parsed.scheme, parsed.host
+        )))
+    }
+}
+
+/// Headers kept when a request crosses to another origin. Anything not on
+/// this list is dropped, so a credential header under an unanticipated name
+/// cannot leak by spelling. `Referer` is kept only as its own origin.
+const CROSS_ORIGIN_KEPT_HEADERS: [&str; 3] = ["accept", "accept-language", "user-agent"];
+
+fn cross_origin_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+    let mut kept = Vec::new();
+    for (name, value) in headers {
+        if CROSS_ORIGIN_KEPT_HEADERS
+            .iter()
+            .any(|allowed| name.eq_ignore_ascii_case(allowed))
+        {
+            kept.push((name.clone(), value.clone()));
+        } else if name.eq_ignore_ascii_case("referer")
+            && let Some(origin) = origin_of(value)
+        {
+            kept.push((name.clone(), origin));
+        }
+    }
+    kept
+}
+
+/// Returns the headers `target` may receive relative to `reference`.
+///
+/// Same origin keeps every header. Across origins only the allowlist in
+/// `CROSS_ORIGIN_KEPT_HEADERS` survives, with `Referer` reduced to its
+/// origin (its path and query can carry session data).
+#[must_use]
+pub fn headers_for_cross_origin(
+    target: &str,
+    reference: &str,
+    headers: &[(String, String)],
+) -> Vec<(String, String)> {
+    let cross_origin = match (origin_of(target), origin_of(reference)) {
+        (Some(target_origin), Some(reference_origin)) => target_origin != reference_origin,
+        _ => true,
+    };
+    if !cross_origin {
+        return headers.to_vec();
+    }
+    cross_origin_headers(headers)
+}
+
+fn is_absolute_url(location: &str) -> bool {
+    let Some((scheme, _)) = location.split_once("://") else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_alphabetic())
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+}
+
+fn normalize_path(path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut normalized = segments.join("/");
+    if path.ends_with('/') && !normalized.is_empty() {
+        normalized.push('/');
+    }
+    normalized
+}
+
+fn resolve_redirect(current_url: &str, location: &str) -> Result<String, JreError> {
+    let trimmed = location.trim();
+    let no_fragment = |text: &str| text.split('#').next().unwrap_or(text).to_owned();
+    if trimmed.starts_with('#') {
+        return Ok(no_fragment(
+            current_url
+                .split_once('#')
+                .map_or(current_url, |(base, _)| base),
+        ));
+    }
+    let location = no_fragment(trimmed);
+    if location.is_empty() {
+        return Err(JreError::Fetch(format!(
+            "{current_url}: cannot resolve redirect Location {trimmed:?}"
+        )));
+    }
+    if is_absolute_url(&location) {
+        return Ok(location);
+    }
+    let Some(parsed) = parse_url(current_url) else {
+        return Err(JreError::Fetch(format!(
+            "{current_url}: cannot resolve redirect Location {location:?} against an unparseable URL"
+        )));
+    };
+    if let Some(rest) = location.strip_prefix("//") {
+        return Ok(format!("{}://{rest}", parsed.scheme));
+    }
+    let origin_prefix = format!("{}://{}", parsed.scheme, parsed.authority);
+    if let Some(query) = location.strip_prefix('?') {
+        let base_path = current_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(current_url)
+            .strip_prefix(&origin_prefix)
+            .unwrap_or("");
+        return Ok(format!("{origin_prefix}{base_path}?{query}"));
+    }
+    let (location_path, location_suffix) = match location.split_once('?') {
+        Some((path, query)) => (path, format!("?{query}")),
+        None => (location.as_str(), String::new()),
+    };
+    if location_path.starts_with('/') {
+        return Ok(format!(
+            "{origin_prefix}{}{location_suffix}",
+            normalize_path(location_path)
+                .split(['?', '#'])
+                .next()
+                .map_or_else(String::new, |path| format!("/{path}"))
+        ));
+    }
+    let base = current_url.split(['?', '#']).next().unwrap_or(current_url);
+    let current_path = base.strip_prefix(&origin_prefix).unwrap_or("");
+    let merged = match current_path.rfind('/') {
+        Some(index) => format!("{}{}", &current_path[..=index], location_path),
+        None => format!("/{location_path}"),
+    };
+    let normalized = normalize_path(&merged);
+    Ok(format!("{origin_prefix}/{normalized}{location_suffix}"))
+}
+
+fn fetch_image_bytes(
     agent: &ureq::Agent,
     url: &str,
     headers: &[(String, String)],
 ) -> Result<Vec<u8>, JreError> {
-    let mut request = agent.get(url);
-    for (name, value) in headers {
-        request = request.header(name.as_str(), value.as_str());
+    check_header_policy(url, headers)?;
+    let mut current_url = url.to_owned();
+    let mut current_headers = headers.to_vec();
+    for hop in 0..=MAX_REDIRECTS {
+        let mut request = agent.get(&current_url);
+        for (name, value) in &current_headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        let mut response = request
+            .call()
+            .map_err(|error| JreError::Fetch(format!("{current_url}: {error}")))?;
+        let status = response.status().as_u16();
+        if (300..400).contains(&status) {
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    JreError::Fetch(format!(
+                        "{current_url}: HTTP {status} redirect without a Location header"
+                    ))
+                })?;
+            if hop == MAX_REDIRECTS {
+                return Err(JreError::Fetch(format!(
+                    "{current_url}: too many redirects (maximum {MAX_REDIRECTS}) after Location {location:?}"
+                )));
+            }
+            let next = resolve_redirect(&current_url, &location)?;
+            if origin_of(&next) != origin_of(&current_url) {
+                current_headers = cross_origin_headers(&current_headers);
+            }
+            check_header_policy(&next, &current_headers)?;
+            current_url = next;
+            continue;
+        }
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_IMAGE_BYTES)
+            .read_to_vec()
+            .map_err(|error| match error {
+                ureq::Error::BodyExceedsLimit(limit) => JreError::Fetch(format!(
+                    "{current_url}: image exceeds the {limit}-byte limit (32 MiB)"
+                )),
+                other => JreError::Fetch(format!(
+                    "{current_url}: image read failed (limit 32 MiB): {other}"
+                )),
+            })?;
+        return Ok(bytes);
     }
-    let mut response = request
+    Err(JreError::Fetch(format!(
+        "{current_url}: too many redirects (maximum {MAX_REDIRECTS})"
+    )))
+}
+
+fn fetch_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, JreError> {
+    let mut response = agent
+        .get(url)
         .call()
         .map_err(|error| JreError::Fetch(format!("{url}: {error}")))?;
     response
@@ -2063,6 +2351,275 @@ mod tests {
         assert!(
             head.to_lowercase().contains("referer: https://site.test/"),
             "request head does not carry the referer:\n{head}"
+        );
+        let _ = server.join();
+    }
+
+    fn serve_head_then_respond(
+        response: Vec<u8>,
+    ) -> (String, mpsc::Receiver<String>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+        let address = listener.local_addr().expect("listener address");
+        let (sent, received) = mpsc::channel::<String>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set read timeout");
+            let mut head = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = stream.read(&mut buffer).expect("read request head");
+                if count == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buffer[..count]);
+            }
+            let _ = sent.send(String::from_utf8_lossy(&head).into_owned());
+            let _ = stream.write_all(&response);
+        });
+        (format!("http://{address}"), received, server)
+    }
+
+    #[test]
+    fn headers_for_cross_origin_keeps_only_the_allowlist_and_downgrades_referer() {
+        let headers = vec![
+            ("Authorization".to_owned(), "Bearer secret".to_owned()),
+            ("ApiKey".to_owned(), "key-secret".to_owned()),
+            ("X-Access-Key".to_owned(), "other-secret".to_owned()),
+            ("User-Agent".to_owned(), "reader/1".to_owned()),
+            (
+                "Referer".to_owned(),
+                "https://site.test/chapter?token=abc".to_owned(),
+            ),
+        ];
+        assert_eq!(
+            headers_for_cross_origin(
+                "https://cdn.test/cover.jpg",
+                "https://site.test/chapter",
+                &headers,
+            ),
+            vec![
+                ("User-Agent".to_owned(), "reader/1".to_owned()),
+                ("Referer".to_owned(), "https://site.test:443".to_owned()),
+            ]
+        );
+        assert_eq!(
+            headers_for_cross_origin(
+                "https://site.test:443/cover.jpg",
+                "https://site.test/chapter",
+                &headers,
+            ),
+            headers
+        );
+        assert_eq!(
+            origin_of("https://user@Site.Test:8443/a?x=1"),
+            Some("https://site.test:8443".to_owned())
+        );
+    }
+
+    #[test]
+    fn resolve_redirect_handles_relative_query_and_fragment_locations() {
+        let cases = [
+            ("https://host", "final.jpg", "https://host/final.jpg"),
+            ("https://host/a/b.jpg", "c.jpg", "https://host/a/c.jpg"),
+            (
+                "https://host/a/b.jpg?old=1",
+                "c.jpg",
+                "https://host/a/c.jpg",
+            ),
+            ("https://host/a/b.jpg", "../x.jpg", "https://host/x.jpg"),
+            ("https://host/a/b.jpg", "./c.jpg", "https://host/a/c.jpg"),
+            (
+                "https://host/a/b.jpg",
+                "?page=2",
+                "https://host/a/b.jpg?page=2",
+            ),
+            ("https://host/a/b.jpg", "#frag", "https://host/a/b.jpg"),
+            (
+                "https://host/a/b.jpg",
+                "/redir?u=https://x.test/",
+                "https://host/redir?u=https://x.test/",
+            ),
+            (
+                "https://host/a/b.jpg",
+                "//cdn.test/x.jpg",
+                "https://cdn.test/x.jpg",
+            ),
+            (
+                "https://host/a/b.jpg",
+                "https://cdn.test/x.jpg",
+                "https://cdn.test/x.jpg",
+            ),
+            ("https://host", "/x.jpg", "https://host/x.jpg"),
+        ];
+        for (current, location, expected) in cases {
+            assert_eq!(
+                resolve_redirect(current, location).expect("resolve redirect"),
+                expected,
+                "{current} + {location}"
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_with_headers_refuses_plain_http_to_a_non_loopback_host() {
+        let headers = vec![("Authorization".to_owned(), "Bearer secret".to_owned())];
+        let error = HttpFetcher
+            .fetch_with_headers("http://example.test/page.jpg", &headers)
+            .expect_err("plain http with headers is refused");
+        let message = error.to_string();
+        assert!(message.contains("https"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+    }
+
+    #[test]
+    fn page_fetch_is_capped_during_the_read() {
+        let total = 32 * 1024 * 1024 + 4096;
+        let mut response =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n")
+                .into_bytes();
+        response.extend(std::iter::repeat_n(b'x', total));
+        let (base, _head, server) = serve_head_then_respond(response);
+        let headers = vec![("Referer".to_owned(), "https://site.test/".to_owned())];
+
+        let error = HttpFetcher
+            .fetch_with_headers(&format!("{base}/page.jpg"), &headers)
+            .expect_err("an oversized page fails during the read");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("32") || message.contains("limit"),
+            "{message}"
+        );
+        let _ = server.join();
+    }
+
+    #[test]
+    fn a_truncated_body_is_not_reported_as_over_the_limit() {
+        let response =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort".to_vec();
+        let (base, _head, server) = serve_head_then_respond(response);
+        let headers = vec![("Referer".to_owned(), "https://site.test/".to_owned())];
+
+        let error = HttpFetcher
+            .fetch_with_headers(&format!("{base}/page.jpg"), &headers)
+            .expect_err("a truncated body fails");
+
+        let message = error.to_string();
+        assert!(
+            !message.contains("exceeds the 32 MiB limit"),
+            "truncation mislabelled as over-limit: {message}"
+        );
+        assert!(message.contains("read failed"), "{message}");
+        let _ = server.join();
+    }
+
+    #[test]
+    fn a_cross_origin_redirect_strips_credential_headers() {
+        let (final_base, final_head, final_server) = serve_head_then_respond(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfinal".to_vec(),
+        );
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {final_base}/page.jpg\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        let (base, _head, server) = serve_head_then_respond(redirect);
+        let headers = vec![
+            ("Authorization".to_owned(), "Bearer secret".to_owned()),
+            ("Cookie".to_owned(), "session=secret".to_owned()),
+            ("ApiKey".to_owned(), "key-secret".to_owned()),
+            ("X-Secret".to_owned(), "hidden-secret".to_owned()),
+            (
+                "Referer".to_owned(),
+                "https://site.test/chapter?token=abc".to_owned(),
+            ),
+        ];
+
+        let body = HttpFetcher
+            .fetch_with_headers(&format!("{base}/start"), &headers)
+            .expect("redirected fetch succeeds");
+
+        assert_eq!(body, b"final");
+        let head = final_head
+            .recv_timeout(Duration::from_secs(10))
+            .expect("final server captured the request head");
+        let lowered = head.to_lowercase();
+        assert!(
+            !lowered.contains("authorization"),
+            "authorization leaked:\n{head}"
+        );
+        assert!(!lowered.contains("cookie"), "cookie leaked:\n{head}");
+        assert!(!lowered.contains("apikey"), "api key leaked:\n{head}");
+        assert!(
+            !lowered.contains("x-secret"),
+            "secret header leaked:\n{head}"
+        );
+        assert!(
+            lowered.contains("referer: https://site.test:443"),
+            "referer was not downgraded to its origin:\n{head}"
+        );
+        assert!(
+            !lowered.contains("/chapter"),
+            "referer path and query leaked:\n{head}"
+        );
+        let _ = server.join();
+        let _ = final_server.join();
+    }
+
+    #[test]
+    fn a_same_origin_redirect_keeps_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+        let address = listener.local_addr().expect("listener address");
+        let (sent, received) = mpsc::channel::<String>();
+        let server = std::thread::spawn(move || {
+            for step in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept connection");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("set read timeout");
+                let mut head = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).expect("read request head");
+                    if count == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&buffer[..count]);
+                }
+                if step == 0 {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /final.jpg\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = sent.send(String::from_utf8_lossy(&head).into_owned());
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfinal",
+                    );
+                }
+            }
+        });
+        let headers = vec![
+            ("Authorization".to_owned(), "Bearer secret".to_owned()),
+            ("ApiKey".to_owned(), "key-secret".to_owned()),
+            ("Referer".to_owned(), "https://site.test/chapter".to_owned()),
+        ];
+
+        let body = HttpFetcher
+            .fetch_with_headers(&format!("http://{address}/start"), &headers)
+            .expect("same origin redirect succeeds");
+
+        assert_eq!(body, b"final");
+        let head = received
+            .recv_timeout(Duration::from_secs(10))
+            .expect("server captured the final head");
+        assert!(
+            head.to_lowercase().contains("authorization: bearer secret"),
+            "same origin authorization was stripped:\n{head}"
+        );
+        assert!(
+            head.to_lowercase().contains("apikey: key-secret"),
+            "same origin api key was stripped:\n{head}"
         );
         let _ = server.join();
     }

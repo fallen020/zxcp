@@ -51,6 +51,13 @@ pub fn comic_info_xml(series: &ComicSeries<'_>, chapter: &ComicChapter<'_>) -> S
     xml
 }
 
+fn is_xml_char(character: char) -> bool {
+    matches!(
+        character,
+        '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'
+    )
+}
+
 fn escape(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
@@ -60,7 +67,8 @@ fn escape(value: &str) -> String {
             '>' => escaped.push_str("&gt;"),
             '"' => escaped.push_str("&quot;"),
             '\'' => escaped.push_str("&apos;"),
-            _ => escaped.push(character),
+            _ if is_xml_char(character) => escaped.push(character),
+            _ => {}
         }
     }
     escaped
@@ -97,6 +105,20 @@ mod tests {
         assert!(xml.contains("Chapter &apos;Twelve&apos;"), "{xml}");
         assert!(xml.contains("Scan &amp; Co"), "{xml}");
         assert!(!xml.contains("A & B"), "{xml}");
+    }
+
+    #[test]
+    fn comic_info_xml_strips_characters_xml_1_0_forbids() {
+        let mut dirty = series();
+        dirty.title = "A\u{0001}B\u{000b}C\u{000c}D\u{fffe}E\u{ffff}F";
+        let xml = comic_info_xml(&dirty, &chapter());
+        assert!(xml.contains("<Series>ABCDEF</Series>"), "{xml}");
+        assert!(
+            !xml.chars().any(|character| {
+                !matches!(character, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
+            }),
+            "{xml:?}"
+        );
     }
 
     #[test]

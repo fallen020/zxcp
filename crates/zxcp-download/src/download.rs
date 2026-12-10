@@ -21,8 +21,8 @@ use tokio::{
 use zxcp_core::{sync_file, sync_parent_dir};
 
 use crate::{
-    ComicChapter, ComicSeries, StagedPage, chapter_file_name, comic_info_xml, sanitize_segment,
-    sniff_image_extension, unique_path, write_cbz,
+    ComicChapter, ComicSeries, StagedPage, chapter_file_name, comic_info_xml,
+    image::recognized_image_extension, path::publish_no_replace, sanitize_segment, write_cbz,
 };
 
 /// Maximum number of Pages whose image bytes are requested at the same time.
@@ -205,21 +205,71 @@ fn allocate_staging(series_dir: &Path) -> Result<PathBuf, String> {
     Err("could not allocate a staging directory".to_owned())
 }
 
+fn staging_owner_text(request: &ChapterRequest) -> String {
+    let number = if request.chapter_number == 0.0 {
+        "0".to_owned()
+    } else {
+        request.chapter_number.to_string()
+    };
+    format!(
+        "{}\n{}\n{}\n{number}\n",
+        request.chapter_url, request.source, request.series_title
+    )
+}
+
+fn write_staging_owner(staging: &Path, request: &ChapterRequest) -> Result<(), String> {
+    let text = staging_owner_text(request);
+    let target = staging.join(".owner");
+    if fs::read_to_string(&target).is_ok_and(|existing| existing == text) {
+        return Ok(());
+    }
+    // Write through a temporary sibling so a crash cannot leave a truncated
+    // owner file that orphans the staged pages.
+    let temporary = staging.join(format!(".owner.part-{}", std::process::id()));
+    fs::write(&temporary, &text).map_err(|error| error.to_string())?;
+    if let Err(error) = fs::rename(&temporary, &target) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
 fn prepare_paths(request: &ChapterRequest, padding_width: usize) -> Result<Paths, String> {
     let source = sanitize_segment(&request.source).map_err(|error| error.to_string())?;
     let series = sanitize_segment(&request.series_title).map_err(|error| error.to_string())?;
     let series_dir = request.output.join(source).join(series);
     fs::create_dir_all(&series_dir).map_err(|error| error.to_string())?;
+    // Canonicalize so marker paths stay absolute across working directory changes.
+    let series_dir = fs::canonicalize(&series_dir).unwrap_or(series_dir);
     let file_name = chapter_file_name(request.chapter_number, padding_width)
         .map_err(|error| error.to_string())?;
-    let destination = unique_path(&series_dir.join(file_name));
+    let destination = series_dir.join(file_name);
+    let expected_owner = staging_owner_text(request);
     let staging = match request
         .resume_staging
         .as_deref()
         .filter(|path| path.is_dir())
     {
-        Some(path) => path.to_path_buf(),
-        None => allocate_staging(&series_dir)?,
+        Some(path) => {
+            let candidate = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let owned = fs::read_to_string(candidate.join(".owner"))
+                .is_ok_and(|text| text == expected_owner);
+            if owned {
+                candidate
+            } else {
+                // Not this chapter's staging (missing owner file, or an owner
+                // file naming another chapter): never reuse or delete it;
+                // allocate a fresh directory instead.
+                let fresh = allocate_staging(&series_dir)?;
+                write_staging_owner(&fresh, request)?;
+                fresh
+            }
+        }
+        None => {
+            let fresh = allocate_staging(&series_dir)?;
+            write_staging_owner(&fresh, request)?;
+            fresh
+        }
     };
     let staging = fs::canonicalize(&staging).unwrap_or(staging);
     if !staging.is_dir() {
@@ -235,11 +285,31 @@ fn prepare_paths(request: &ChapterRequest, padding_width: usize) -> Result<Paths
     })
 }
 
-fn extension_of_file(path: &Path) -> &'static str {
-    let mut bytes = [0u8; 16];
+fn recognized_extension_of_file(path: &Path) -> Option<&'static str> {
+    let mut bytes = [0u8; 32];
     let read = fs::File::open(path).map_or(0, |mut file| file.read(&mut bytes).unwrap_or(0));
-    sniff_image_extension(&bytes[..read])
+    recognized_image_extension(&bytes[..read])
 }
+
+fn remove_entry_path(path: &Path) {
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            let _ = fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
+}
+
+const STAGING_META_FILES: [&str; 5] = [
+    ".pages",
+    ".owner",
+    ".published",
+    "ComicInfo.xml",
+    "archive.cbz",
+];
 
 fn pages_manifest(staging: &Path) -> PathBuf {
     staging.join(".pages")
@@ -258,30 +328,84 @@ fn write_pages_manifest(staging: &Path, urls: &[String]) -> Result<(), String> {
     fs::write(pages_manifest(staging), text).map_err(|error| error.to_string())
 }
 
+fn parse_page_name(name: &str) -> Option<(usize, &str)> {
+    let (stem, extension) = name.rsplit_once('.')?;
+    if extension.is_empty()
+        || !extension.bytes().all(|byte| byte.is_ascii_alphabetic())
+        || extension.bytes().any(|byte| byte.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let number: usize = stem.parse().ok()?;
+    if stem != format!("{number:03}") {
+        return None;
+    }
+    Some((number, extension))
+}
+
+/// Validates staged pages in an owned staging directory.
+///
+/// A page counts only when it is a regular (non-link) file with a canonical
+/// `NNN.<ext>` name, a non-zero size, and bytes whose recognized image
+/// extension matches the name. Entries with canonical page names that fail
+/// validation, and leftover `.part` files, are removed so the page is
+/// refetched instead of trusted. Non-canonical names are ignored: not
+/// trusted, but also left in place.
 fn existing_pages(staging: &Path, total: usize) -> HashMap<usize, &'static str> {
-    let mut found = HashMap::new();
     let Ok(entries) = fs::read_dir(staging) else {
-        return found;
+        return HashMap::new();
     };
+    let mut valid: HashMap<usize, Vec<&'static str>> = HashMap::new();
+    let mut parsed_paths: HashMap<usize, Vec<PathBuf>> = HashMap::new();
     for entry in entries.flatten() {
+        let path = entry.path();
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if name == ".pages" {
+        if STAGING_META_FILES.contains(&name.as_str())
+            || name.starts_with("cover.")
+            || name.starts_with(".published")
+        {
             continue;
         }
         if Path::new(&name)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
         {
+            remove_entry_path(&path);
             continue;
         }
-        let number =
-            (1..=total).find(|number| name.starts_with(&format!("{number:03}.")) && name.len() > 4);
-        if let Some(number) = number {
-            found
-                .entry(number)
-                .or_insert_with(|| extension_of_file(&entry.path()));
+        let Some((number, extension)) = parse_page_name(&name) else {
+            continue;
+        };
+        if number == 0 || number > total {
+            continue;
+        }
+        parsed_paths.entry(number).or_default().push(path.clone());
+        let metadata = path.symlink_metadata().ok();
+        let regular = metadata
+            .as_ref()
+            .is_some_and(|meta| meta.is_file() && !meta.file_type().is_symlink());
+        let non_empty = metadata.is_some_and(|meta| meta.len() > 0);
+        if regular
+            && non_empty
+            && let Some(detected) = recognized_extension_of_file(&path)
+            && detected == extension
+        {
+            valid.entry(number).or_default().push(detected);
+        }
+    }
+    let mut found = HashMap::new();
+    for (number, paths) in &parsed_paths {
+        let valid_here = valid.get(number).map_or(0, Vec::len);
+        if valid_here == 1 && paths.len() == 1 {
+            if let Some(extension) = valid.get(number).and_then(|list| list.first()) {
+                found.insert(*number, *extension);
+            }
+        } else {
+            for path in paths {
+                remove_entry_path(path);
+            }
         }
     }
     found
@@ -363,14 +487,94 @@ fn published_matches(staging: &Path, marker: &PublishedArchive, current_urls: &[
     read_pages_manifest(staging).is_some_and(|manifest| manifest == current_urls)
 }
 
+fn regular_non_empty(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink() && meta.len() > 0)
+}
+
+/// Verifies a published archive against the staged pages it came from.
+///
+/// Every entry is read to the end (the zip reader checks its CRC), page
+/// bytes must equal the staged page bytes, and ComicInfo must be present and
+/// non-empty. The cover must be a regular non-empty file.
+fn verify_published_archive(
+    destination: &Path,
+    cover: &Path,
+    staging: &Path,
+    total: usize,
+) -> bool {
+    if !regular_non_empty(destination) || !regular_non_empty(cover) {
+        return false;
+    }
+    let Ok(file) = fs::File::open(destination) else {
+        return false;
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return false;
+    };
+    if archive.len() != total + 1 {
+        return false;
+    }
+    let mut seen: Vec<usize> = Vec::new();
+    let mut has_info = false;
+    for index in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(index) else {
+            return false;
+        };
+        if entry.size() == 0 {
+            return false;
+        }
+        let Ok(name) = entry.name().map(|name| name.into_owned()) else {
+            return false;
+        };
+        let mut bytes = Vec::new();
+        if entry.read_to_end(&mut bytes).is_err() || bytes.is_empty() {
+            return false;
+        }
+        if name == "ComicInfo.xml" {
+            has_info = true;
+            continue;
+        }
+        let Some((number, _)) = parse_page_name(&name) else {
+            return false;
+        };
+        if number == 0 || number > total || seen.contains(&number) {
+            return false;
+        }
+        seen.push(number);
+        let Ok(staged) = fs::read(staging.join(&name)) else {
+            return false;
+        };
+        if staged != bytes {
+            return false;
+        }
+    }
+    has_info && seen.len() == total
+}
+
 fn recover_or_discard_published(
     staging: &Path,
     current_urls: &[String],
 ) -> Option<PublishedArchive> {
     let marker = read_published_archive(staging)?;
+    // Markers written before series directories were canonicalized can hold
+    // relative destination or cover paths; resolving either against a
+    // changed working directory would recover the wrong file. Discard the
+    // marker and rebuild from staging instead.
+    if !marker.destination.is_absolute() || !marker.cover.is_absolute() {
+        let _ = fs::remove_file(staging.join(".published"));
+        return None;
+    }
     if marker.destination.is_file() {
         if published_matches(staging, &marker, current_urls) {
-            return Some(marker);
+            if verify_published_archive(&marker.destination, &marker.cover, staging, marker.total) {
+                return Some(marker);
+            }
+            // The archive does not verify (truncated, wrong entry set, or a
+            // missing cover): keep staging and the destination untouched,
+            // drop the marker, and rebuild.
+            let _ = fs::remove_file(staging.join(".published"));
+            return None;
         }
         let _ = fs::remove_dir_all(staging);
         let _ = fs::create_dir_all(staging);
@@ -412,37 +616,43 @@ where
     };
     let delays = retry.delays().to_vec();
     let mut attempts = 0usize;
+    // One attempt is the whole page stage: fetch, validate, and write. Any
+    // failure retries under the same backoff schedule.
     loop {
-        match fetch(url.clone(), headers.clone()).await {
-            Ok(bytes) => {
-                let extension = sniff_image_extension(&bytes);
-                let written = spawn_blocking({
-                    let staging = staging.clone();
-                    move || write_page(&staging, number, extension, &bytes)
-                })
-                .await;
-                return match written {
-                    Ok(Ok(())) => PageOutcome {
-                        url: url.clone(),
-                        staged: Ok(StagedFile {
-                            url: url.clone(),
-                            number,
-                            extension,
-                            file_name: format!("{number:03}.{extension}"),
-                        }),
-                    },
-                    Ok(Err(error)) => failure(error),
-                    Err(error) => failure(error.to_string()),
-                };
-            }
-            Err(error) => {
-                if attempts < delays.len() {
-                    sleep(delays[attempts]).await;
-                    attempts += 1;
-                } else {
-                    return failure(error);
+        let failure_message: String = match fetch(url.clone(), headers.clone()).await {
+            Ok(bytes) if bytes.is_empty() => format!("empty page body: {url}"),
+            Ok(bytes) => match recognized_image_extension(&bytes) {
+                None => format!("page body is not a recognized image: {url}"),
+                Some(extension) => {
+                    let written = spawn_blocking({
+                        let staging = staging.clone();
+                        move || write_page(&staging, number, extension, &bytes)
+                    })
+                    .await;
+                    match written {
+                        Ok(Ok(())) => {
+                            return PageOutcome {
+                                url: url.clone(),
+                                staged: Ok(StagedFile {
+                                    url: url.clone(),
+                                    number,
+                                    extension,
+                                    file_name: format!("{number:03}.{extension}"),
+                                }),
+                            };
+                        }
+                        Ok(Err(error)) => error,
+                        Err(error) => error.to_string(),
+                    }
                 }
-            }
+            },
+            Err(error) => error,
+        };
+        if attempts < delays.len() {
+            sleep(delays[attempts]).await;
+            attempts += 1;
+        } else {
+            return failure(failure_message);
         }
     }
 }
@@ -463,6 +673,19 @@ where
     Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
 {
     let total = request.page_urls.len();
+    // Recovery may have recreated the staging directory after a page-list
+    // change; restore the owner binding before anything trusts its contents.
+    let owner_written = spawn_blocking({
+        let staging = staging.to_path_buf();
+        let request = request.clone();
+        move || write_staging_owner(&staging, &request)
+    })
+    .await;
+    match owner_written {
+        Ok(Ok(())) => {}
+        Ok(Err(message)) => return Err((message, 0)),
+        Err(error) => return Err((error.to_string(), 0)),
+    }
     let manifest = spawn_blocking({
         let staging = staging.to_path_buf();
         move || read_pages_manifest(&staging)
@@ -489,10 +712,14 @@ where
                     for entry in entries.flatten() {
                         let name = entry.file_name();
                         let name = name.to_string_lossy();
-                        if name == ".pages" || name == "ComicInfo.xml" || name == "archive.cbz" {
+                        if name == ".pages"
+                            || name == ".owner"
+                            || name == "ComicInfo.xml"
+                            || name == "archive.cbz"
+                        {
                             continue;
                         }
-                        let _ = fs::remove_file(entry.path());
+                        remove_entry_path(&entry.path());
                     }
                 }
                 let _ = fs::remove_file(pages_manifest(&staging));
@@ -588,19 +815,22 @@ where
     if let Some(url) = request.cover_url.as_deref()
         && !url.trim().is_empty()
         && let Ok(bytes) = fetch(url.to_owned(), request.cover_headers.clone()).await
+        && let Some(extension) = recognized_image_extension(&bytes)
     {
-        let extension = sniff_image_extension(&bytes);
         return Ok((bytes, extension));
     }
     if let Some(url) = request.cover_fallback_url.as_deref() {
         if let Some(page) = staged.iter().find(|page| page.url == url) {
             let path = staging.join(&page.file_name);
-            if let Ok(Ok(bytes)) = spawn_blocking(move || fs::read(path)).await {
-                return Ok((bytes, page.extension));
+            if let Ok(Ok(bytes)) = spawn_blocking(move || fs::read(path)).await
+                && let Some(extension) = recognized_image_extension(&bytes)
+            {
+                return Ok((bytes, extension));
             }
         }
-        if let Ok(bytes) = fetch(url.to_owned(), request.cover_fallback_headers.clone()).await {
-            let extension = sniff_image_extension(&bytes);
+        if let Ok(bytes) = fetch(url.to_owned(), request.cover_fallback_headers.clone()).await
+            && let Some(extension) = recognized_image_extension(&bytes)
+        {
             return Ok((bytes, extension));
         }
     }
@@ -654,9 +884,19 @@ async fn fail_chapter<J>(
 where
     J: JobHandle + Send + Sync,
 {
-    let _ = job.fail(staging, total, downloaded, message).await;
+    let recorded = job.fail(staging, total, downloaded, message).await;
+    let message = match recorded {
+        Ok(()) => message.to_owned(),
+        Err(error) => match staging {
+            Some(path) => format!(
+                "{message}; failed to record the job failure for staging {}: {error}",
+                path.display()
+            ),
+            None => format!("{message}; failed to record the job failure: {error}"),
+        },
+    };
     ChapterFailure {
-        message: message.to_owned(),
+        message,
         staging: staging.map(Path::to_path_buf),
         failed_pages,
     }
@@ -664,10 +904,13 @@ where
 
 /// Stages one Chapter, assembles its CBZ, publishes it and updates the Download Job.
 ///
-/// Pages are fetched concurrently under a fixed limit. Each Page is retried on its own backoff
-/// schedule; a Page that still fails is isolated while the remaining Pages are staged. The archive
-/// is published only when every expected Page is present. An existing staging directory supplied
-/// through [`ChapterRequest::resume_staging`] is reused, with already staged Pages skipped.
+/// Pages are fetched concurrently under a fixed limit. Each Page attempt (fetch, validate, and
+/// write) is retried on its own backoff schedule; a Page that still fails does not stop the
+/// remaining Pages from staging, and the chapter then fails without publishing. The archive is
+/// published only when every expected Page is present and validated. A staging directory supplied
+/// through [`ChapterRequest::resume_staging`] is
+/// reused only when its owner file names this chapter; already staged Pages that validate are
+/// skipped and anything else is refetched.
 ///
 /// # Errors
 ///
@@ -691,6 +934,10 @@ where
     J: JobHandle + Send + Sync,
 {
     let total = request.page_urls.len();
+    if total == 0 {
+        let message = format!("chapter has no pages: {}", request.chapter_url);
+        return Err(fail_chapter(job, None, 0, 0, &message, Vec::new()).await);
+    }
     let prepared = spawn_blocking({
         let request = request.clone();
         move || prepare_paths(&request, padding_width)
@@ -837,11 +1084,11 @@ where
         )
         .await);
     }
-    let cover = unique_path(&paths.series_dir.join(format!("cover.{cover_extension}")));
+    let cover_temp = paths.staging.join(format!("cover.{cover_extension}"));
     let cover_written = flatten(
         spawn_blocking({
-            let cover = cover.clone();
-            move || fs::write(cover, &cover_bytes)
+            let cover_temp = cover_temp.clone();
+            move || fs::write(cover_temp, &cover_bytes)
         })
         .await,
     );
@@ -856,6 +1103,27 @@ where
         )
         .await);
     }
+    let cover_desired = paths.series_dir.join(format!("cover.{cover_extension}"));
+    let cover = match flatten(
+        spawn_blocking({
+            let cover_temp = cover_temp.clone();
+            move || publish_no_replace(&cover_temp, &cover_desired)
+        })
+        .await,
+    ) {
+        Ok(cover) => cover,
+        Err(message) => {
+            return Err(fail_chapter(
+                job,
+                Some(&paths.staging),
+                total,
+                downloaded,
+                &message,
+                Vec::new(),
+            )
+            .await);
+        }
+    };
     let published = flatten(
         spawn_blocking({
             let assembled = assembled.clone();
@@ -864,20 +1132,18 @@ where
             let cover = cover.clone();
             let page_urls = request.page_urls.clone();
             move || {
-                let destination = if destination.exists() {
-                    unique_path(&destination)
-                } else {
-                    destination
-                };
-                write_published_marker(
+                let destination = publish_no_replace(&assembled, &destination)?;
+                if let Err(message) = write_published_marker(
                     &staging,
                     &destination,
                     &cover,
                     total,
                     downloaded,
                     &page_urls,
-                )?;
-                fs::rename(&assembled, &destination).map_err(|error| error.to_string())?;
+                ) {
+                    let _ = fs::remove_file(&destination);
+                    return Err(message);
+                }
                 Ok::<_, String>(destination)
             }
         })

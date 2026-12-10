@@ -194,6 +194,14 @@ fn series_dir(root: &Path) -> PathBuf {
     root.join("Alpha Source").join("Alpha Series")
 }
 
+fn seed_owner(staging: &Path) {
+    fs::write(
+        staging.join(".owner"),
+        "https://series.test/a/12.5\nAlpha Source\nAlpha Series\n12.5\n",
+    )
+    .expect("seed staging owner");
+}
+
 async fn settle() {
     for _ in 0..8 {
         tokio::task::yield_now().await;
@@ -686,6 +694,7 @@ async fn a_resume_skips_staged_pages_and_publishes_without_refetching() {
     let staging = series.join(".staging");
     fs::create_dir_all(&staging).expect("create staging directory");
     fs::write(staging.join("001.png"), PNG).expect("write staged page");
+    seed_owner(&staging);
     fs::write(staging.join("ComicInfo.xml"), b"stale metadata").expect("write stale metadata");
     chapter.resume_staging = Some(staging.clone());
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -734,6 +743,7 @@ async fn a_manifest_write_failure_fails_before_downloading_more_pages() {
     let staging = series.join(".staging");
     fs::create_dir_all(&staging).expect("create staging directory");
     fs::write(staging.join("001.png"), PNG).expect("write staged page");
+    seed_owner(&staging);
     fs::create_dir(staging.join(".pages")).expect("block the manifest path");
     chapter.resume_staging = Some(staging.clone());
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -801,6 +811,7 @@ async fn a_truncated_partial_page_is_refetched_before_publication() {
     fs::create_dir_all(&staging).expect("create staging directory");
     fs::write(staging.join("001.part"), &PNG[..8]).expect("write truncated partial page");
     fs::write(staging.join("002.png"), PNG).expect("write complete page");
+    seed_owner(&staging);
     chapter.resume_staging = Some(staging.clone());
 
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -842,4 +853,691 @@ async fn a_truncated_partial_page_is_refetched_before_publication() {
         page.read_to_end(&mut bytes).expect("read second page");
         assert_eq!(bytes, PNG);
     }
+}
+
+struct FailingFailJob;
+
+impl JobHandle for FailingFailJob {
+    fn start(
+        &self,
+        _staging: &Path,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn finish(
+        &self,
+        _staging: &Path,
+        _total: usize,
+        _downloaded: usize,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn fail(
+        &self,
+        _staging: Option<&Path>,
+        _total: usize,
+        _downloaded: usize,
+        _error: &str,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Err("database is locked".to_owned()))
+    }
+}
+
+async fn kept_staging_after_a_page_failure(root: &Path) -> (ChapterRequest, PathBuf) {
+    let mut chapter = request(root);
+    let first = "https://series.test/first.bin".to_owned();
+    let second = "https://series.test/second.bin".to_owned();
+    chapter.page_urls = vec![first, second.clone()];
+    let failing = second;
+    let fetch = move |url: String, _headers: Vec<(String, String)>| {
+        let failing = failing.clone();
+        async move {
+            if url == failing {
+                Err("page unavailable".to_owned())
+            } else {
+                Ok::<Vec<u8>, String>(PNG.to_vec())
+            }
+        }
+    };
+    let failure = download_chapter(
+        chapter.clone(),
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect_err("second page failure keeps staging");
+    let staging = failure.staging.expect("staging is kept");
+    (chapter, staging)
+}
+
+#[expect(
+    clippy::type_complexity,
+    reason = "test helper returns the recording and the fetcher it feeds"
+)]
+fn recording_png_fetch() -> (
+    Arc<Mutex<Vec<String>>>,
+    impl Fn(String, Vec<(String, String)>) -> std::future::Ready<Result<Vec<u8>, String>>,
+) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let fetch = move |url: String, _headers: Vec<(String, String)>| {
+        recorded.lock().expect("recording is usable").push(url);
+        std::future::ready(Ok::<Vec<u8>, String>(PNG.to_vec()))
+    };
+    (calls, fetch)
+}
+
+#[tokio::test]
+async fn a_zero_byte_page_body_fails_the_chapter() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let chapter = request(root.path());
+    let fetch =
+        |_url: String, _headers: Vec<(String, String)>| async { Ok::<Vec<u8>, String>(Vec::new()) };
+
+    let failure = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect_err("an empty page body fails");
+
+    assert!(
+        !series_dir(root.path()).join("Chapter 012.5.cbz").exists(),
+        "empty page published: {failure:?}"
+    );
+    assert_eq!(failure.failed_pages, ["https://series.test/one.bin"]);
+}
+
+#[tokio::test]
+async fn an_unrecognized_page_body_fails_the_chapter() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let chapter = request(root.path());
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(b"this is not an image at all".to_vec())
+    };
+
+    let failure = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect_err("an unrecognized page body fails");
+
+    assert!(
+        !series_dir(root.path()).join("Chapter 012.5.cbz").exists(),
+        "unrecognized page published: {failure:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_zero_byte_cover_with_no_usable_fallback_fails_the_chapter() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let mut chapter = request(root.path());
+    chapter.cover_fallback_url = Some("https://series.test/fallback.jpg".to_owned());
+    let fetch = |url: String, _headers: Vec<(String, String)>| async move {
+        if url.contains("one.bin") {
+            Ok::<Vec<u8>, String>(PNG.to_vec())
+        } else {
+            Ok::<Vec<u8>, String>(Vec::new())
+        }
+    };
+
+    let failure = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect_err("an empty cover fails");
+
+    assert!(
+        !series_dir(root.path()).join("Chapter 012.5.cbz").exists(),
+        "empty cover published: {failure:?}"
+    );
+}
+
+#[tokio::test]
+async fn download_chapter_rejects_an_empty_page_list() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let mut chapter = request(root.path());
+    chapter.page_urls = Vec::new();
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+
+    let failure = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect_err("a zero page chapter fails");
+
+    assert!(failure.message.contains("no pages"), "{}", failure.message);
+    assert!(!series_dir(root.path()).join("Chapter 012.5.cbz").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_write_failure_retries_the_whole_page_attempt() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let (mut chapter, staging) = kept_staging_after_a_page_failure(root.path()).await;
+    // Force the write stage to fail once: make staging read-only inside the
+    // first fetch of the missing page, restore it for the retry.
+    chapter.resume_staging = Some(staging.clone());
+    let second_url = chapter.page_urls[1].clone();
+    let page_calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&page_calls);
+    let target = staging.clone();
+    let failing_url = second_url.clone();
+    let fetch = move |url: String, _headers: Vec<(String, String)>| {
+        let seen = Arc::clone(&seen);
+        let target = target.clone();
+        let failing_url = failing_url.clone();
+        async move {
+            if url == failing_url {
+                let attempt = seen.fetch_add(1, Ordering::SeqCst);
+                let mode = if attempt == 0 { 0o555 } else { 0o755 };
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode));
+            }
+            Ok::<Vec<u8>, String>(PNG.to_vec())
+        }
+    };
+
+    let result = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::new([Duration::from_millis(1)]),
+        page_slots(),
+    )
+    .await
+    .expect("the write retry publishes");
+
+    let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o755));
+    assert_eq!(result.pages, 2);
+    assert_eq!(page_calls.load(Ordering::SeqCst), 2, "page was not retried");
+}
+
+#[tokio::test]
+async fn resume_refetches_an_empty_staged_page() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let (mut chapter, staging) = kept_staging_after_a_page_failure(root.path()).await;
+    fs::write(staging.join("001.png"), b"").expect("empty the staged page");
+    let first_url = chapter.page_urls[0].clone();
+    chapter.resume_staging = Some(staging);
+    let (calls, fetch) = recording_png_fetch();
+
+    let result = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("resume republishes with a refetched page");
+
+    assert_eq!(result.pages, 2);
+    assert!(
+        calls
+            .lock()
+            .expect("recording is usable")
+            .contains(&first_url),
+        "empty staged page was trusted"
+    );
+    let file = fs::File::open(&result.path).expect("open CBZ");
+    let mut archive = ZipArchive::new(file).expect("read CBZ");
+    let mut page = archive.by_name("001.png").expect("first page");
+    let mut bytes = Vec::new();
+    page.read_to_end(&mut bytes).expect("read first page");
+    assert_eq!(bytes, PNG);
+}
+
+#[tokio::test]
+async fn resume_refetches_a_misnamed_staged_page() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let (mut chapter, staging) = kept_staging_after_a_page_failure(root.path()).await;
+    fs::rename(staging.join("001.png"), staging.join("001.jpg")).expect("misname the staged page");
+    let first_url = chapter.page_urls[0].clone();
+    chapter.resume_staging = Some(staging);
+    let (calls, fetch) = recording_png_fetch();
+
+    let result = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("resume refetches the misnamed page");
+
+    assert_eq!(result.pages, 2);
+    assert!(
+        calls
+            .lock()
+            .expect("recording is usable")
+            .contains(&first_url),
+        "misnamed staged page was trusted"
+    );
+}
+
+#[tokio::test]
+async fn resume_refetches_a_page_path_blocked_by_a_directory() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let (mut chapter, staging) = kept_staging_after_a_page_failure(root.path()).await;
+    fs::remove_file(staging.join("001.png")).expect("remove staged page");
+    fs::create_dir(staging.join("001.png")).expect("block the page path with a directory");
+    let first_url = chapter.page_urls[0].clone();
+    chapter.resume_staging = Some(staging);
+    let (calls, fetch) = recording_png_fetch();
+
+    let result = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("resume refetches past the directory");
+
+    assert_eq!(result.pages, 2);
+    assert!(
+        calls
+            .lock()
+            .expect("recording is usable")
+            .contains(&first_url),
+        "directory staged page was trusted"
+    );
+}
+
+#[tokio::test]
+async fn a_staging_directory_without_an_owner_is_not_reused() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let mut chapter = request(root.path());
+    let series = series_dir(root.path());
+    let foreign = series.join(".staging-foreign");
+    fs::create_dir_all(&foreign).expect("create foreign staging");
+    fs::write(foreign.join("001.png"), PNG).expect("seed a foreign page");
+    chapter.resume_staging = Some(foreign.clone());
+    let (calls, fetch) = recording_png_fetch();
+
+    let result = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("download publishes from fresh staging");
+
+    assert_eq!(result.pages, 1);
+    assert!(
+        calls
+            .lock()
+            .expect("recording is usable")
+            .contains(&"https://series.test/one.bin".to_owned()),
+        "another chapter's staged page was reused"
+    );
+    assert!(
+        foreign.join("001.png").is_file(),
+        "the other staging directory was removed"
+    );
+}
+
+#[tokio::test]
+async fn a_staging_directory_owned_by_another_chapter_is_not_reused() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let mut chapter = request(root.path());
+    let series = series_dir(root.path());
+    let foreign = series.join(".staging-foreign");
+    fs::create_dir_all(&foreign).expect("create foreign staging");
+    fs::write(foreign.join("001.png"), PNG).expect("seed a foreign page");
+    fs::write(
+        foreign.join(".owner"),
+        "https://series.test/other\nOther Source\n",
+    )
+    .expect("seed a foreign owner");
+    chapter.resume_staging = Some(foreign.clone());
+    let (calls, fetch) = recording_png_fetch();
+
+    let result = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("download publishes from fresh staging");
+
+    assert_eq!(result.pages, 1);
+    assert!(
+        calls
+            .lock()
+            .expect("recording is usable")
+            .contains(&"https://series.test/one.bin".to_owned()),
+        "another chapter's staged page was reused"
+    );
+    assert!(
+        foreign.join("001.png").is_file(),
+        "the other staging directory was removed"
+    );
+}
+
+#[tokio::test]
+async fn a_truncated_published_archive_is_rebuilt_and_the_old_file_kept() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let chapter = request(root.path());
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+    let crashed = tokio::spawn(async move {
+        download_chapter(
+            chapter,
+            3,
+            fetch,
+            &PanicFinishJob,
+            Retry::none(),
+            page_slots(),
+        )
+        .await
+    })
+    .await;
+    assert!(crashed.is_err(), "finish crash ends the download task");
+    let destination = series_dir(root.path()).join("Chapter 012.5.cbz");
+    fs::write(&destination, b"").expect("truncate the published archive");
+    let staging = find_staging(&series_dir(root.path()));
+
+    let mut chapter = request(root.path());
+    chapter.resume_staging = Some(staging.clone());
+    let (_calls, fetch) = recording_png_fetch();
+    let result = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("rerun rebuilds the truncated archive");
+
+    assert_ne!(result.path, destination, "truncated archive was trusted");
+    assert_eq!(fs::read(&destination).expect("read kept archive"), b"");
+    assert_eq!(archive_names(&series_dir(root.path())).len(), 2);
+    assert!(!staging.exists(), "staging survived the rebuild");
+}
+
+#[tokio::test]
+async fn a_page_list_change_clears_a_directory_blocking_the_page_path() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let (mut chapter, staging) = kept_staging_after_a_page_failure(root.path()).await;
+    fs::remove_file(staging.join("001.png")).expect("remove staged page");
+    fs::create_dir(staging.join("001.png")).expect("block the page path with a directory");
+    let first_url = chapter.page_urls[0].clone();
+    chapter.page_urls.truncate(1);
+    chapter.resume_staging = Some(staging);
+    let (calls, fetch) = recording_png_fetch();
+
+    let result = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("the blocking directory is cleared in this run");
+
+    assert_eq!(result.pages, 1);
+    assert!(
+        calls
+            .lock()
+            .expect("recording is usable")
+            .contains(&first_url),
+        "page behind the directory was not fetched"
+    );
+}
+
+#[tokio::test]
+async fn a_corrupted_published_page_is_rebuilt_not_recovered() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let chapter = request(root.path());
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+    let crashed = tokio::spawn(async move {
+        download_chapter(
+            chapter,
+            3,
+            fetch,
+            &PanicFinishJob,
+            Retry::none(),
+            page_slots(),
+        )
+        .await
+    })
+    .await;
+    assert!(crashed.is_err(), "finish crash ends the download task");
+    let destination = series_dir(root.path()).join("Chapter 012.5.cbz");
+    let mut bytes = fs::read(&destination).expect("read published archive");
+    let offset = bytes
+        .windows(8)
+        .position(|window| window == b"\x89PNG\r\n\x1a\n")
+        .expect("stored page bytes inside the archive");
+    bytes[offset + 10] ^= 0xff;
+    fs::write(&destination, &bytes).expect("corrupt one stored page byte");
+    let staging = find_staging(&series_dir(root.path()));
+
+    let mut chapter = request(root.path());
+    chapter.resume_staging = Some(staging.clone());
+    let (_calls, fetch) = recording_png_fetch();
+    let result = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("rerun rebuilds the corrupted archive");
+
+    assert_ne!(result.path, destination, "corrupted archive was trusted");
+    assert_eq!(
+        fs::read(&destination).expect("read kept archive"),
+        bytes,
+        "corrupted archive was modified"
+    );
+    assert_eq!(archive_names(&series_dir(root.path())).len(), 2);
+    assert!(!staging.exists(), "staging survived the rebuild");
+}
+
+#[tokio::test]
+async fn a_failure_to_record_the_failure_is_surfaced_in_the_message() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let chapter = request(root.path());
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Err::<Vec<u8>, String>("page unavailable".to_owned())
+    };
+
+    let failure = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &FailingFailJob,
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect_err("the page failure is reported");
+
+    assert!(
+        failure.message.contains("database is locked"),
+        "recording failure was swallowed: {}",
+        failure.message
+    );
+}
+
+#[tokio::test]
+async fn a_long_series_title_downloads_under_a_capped_segment() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let mut chapter = request(root.path());
+    chapter.series_title = "漢".repeat(200);
+    let (_calls, fetch) = recording_png_fetch();
+
+    let result = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("long title downloads");
+
+    let segment = result
+        .path
+        .parent()
+        .and_then(|path| path.file_name())
+        .expect("series segment")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        segment.len() <= 255,
+        "segment too long: {} bytes",
+        segment.len()
+    );
+}
+
+#[tokio::test]
+async fn a_non_finite_chapter_number_creates_no_archive() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let mut chapter = request(root.path());
+    chapter.chapter_number = f32::NAN;
+    let (_calls, fetch) = recording_png_fetch();
+
+    let failure = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect_err("a NaN chapter number fails");
+
+    assert!(
+        failure.message.contains("invalid chapter number"),
+        "{}",
+        failure.message
+    );
+    assert!(archive_names(&series_dir(root.path())).is_empty());
+}
+
+#[tokio::test]
+async fn publishing_never_replaces_an_existing_archive() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let series = series_dir(root.path());
+    fs::create_dir_all(&series).expect("create series directory");
+    let existing = series.join("Chapter 012.5.cbz");
+    fs::write(&existing, b"previous archive").expect("seed an existing archive");
+    let chapter = request(root.path());
+    let (_calls, fetch) = recording_png_fetch();
+
+    let result = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("download publishes beside the existing archive");
+
+    assert_ne!(result.path, existing);
+    assert_eq!(
+        fs::read(&existing).expect("read existing archive"),
+        b"previous archive"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_downloads_of_one_chapter_take_distinct_names() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let first = request(root.path());
+    let second = request(root.path());
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+    let job = Arc::new(RecordingJob::default());
+    let job_one = Arc::clone(&job);
+    let one = tokio::spawn(async move {
+        download_chapter(
+            first,
+            3,
+            fetch,
+            &*job_one,
+            Retry::none(),
+            Arc::new(Semaphore::new(PAGE_CONCURRENCY)),
+        )
+        .await
+    });
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+    let job_two = Arc::clone(&job);
+    let two = tokio::spawn(async move {
+        download_chapter(
+            second,
+            3,
+            fetch,
+            &*job_two,
+            Retry::none(),
+            Arc::new(Semaphore::new(PAGE_CONCURRENCY)),
+        )
+        .await
+    });
+    let first_result = one.await.expect("first task").expect("first download");
+    let second_result = two.await.expect("second task").expect("second download");
+
+    assert_ne!(first_result.path, second_result.path);
+    assert_ne!(first_result.cover, second_result.cover);
+    assert!(first_result.path.is_file());
+    assert!(second_result.path.is_file());
 }

@@ -16,7 +16,8 @@ use tokio::{
     task::JoinSet,
 };
 use zxcp_bridge::{
-    BridgeClient, BridgeError, Chapter, HttpFetcher, Page, SeriesUpdate, SourceInfo, SpawnTransport,
+    BridgeClient, BridgeError, Chapter, HttpFetcher, Page, SeriesUpdate, SourceInfo,
+    SpawnTransport, headers_for_cross_origin,
 };
 use zxcp_core::{EXIT_BRIDGE_UNAVAILABLE, EXIT_PARTIAL_DOWNLOAD, library_version_supported};
 use zxcp_download::{
@@ -31,10 +32,9 @@ use zxcp_ext::{
 use crate::{
     bridge::{connect_client, drain_notifications, sources_for_installed, write_notification},
     config::DATABASE_FILE,
-    output::{EXIT_USAGE, report_to},
+    output::{EXIT_USAGE, report_to, report_with_details},
 };
 
-const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const NOTIFICATION_QUEUE: usize = 64;
 const MAX_ACTIVE_SOURCES: usize = 3;
 // The store claim lease is 1800 seconds; refresh well inside it.
@@ -169,15 +169,35 @@ impl JobHandle for StoredJob {
         let message = error.to_owned();
         async move {
             self.stop_heartbeat();
-            // Without a claim held by this run there is nothing to record: writing the
-            // failure would overwrite the state of the run that owns the job.
-            let token = self
+            let held = self
                 .token
                 .lock()
                 .map_err(|error| error.to_string())?
                 .clone();
-            let Some(token) = token else {
-                return Ok(());
+            // Prep failures happen before download_chapter claims the job, so
+            // claim here first. A live claim by another run stays untouched
+            // (nothing to record); any other outcome records the failure.
+            let token = match held {
+                Some(token) => token,
+                None => {
+                    let claim_store = Arc::clone(&store);
+                    let claim_staging = staging.clone();
+                    let claimed = blocking_result(
+                        tokio::task::spawn_blocking(move || {
+                            let store = claim_store.lock().map_err(|error| error.to_string())?;
+                            match store.mark_job_downloading(id, &claim_staging) {
+                                Ok(token) => Ok(Some(token)),
+                                Err(zxcp_ext::Error::JobAlreadyClaimed { .. }) => Ok(None),
+                                Err(error) => Err(error.to_string()),
+                            }
+                        })
+                        .await,
+                    )?;
+                    match claimed {
+                        Some(token) => token,
+                        None => return Ok(()),
+                    }
+                }
             };
             blocking_result(
                 tokio::task::spawn_blocking(move || {
@@ -467,7 +487,12 @@ async fn resolve_chapter(
     }
     let (cover_url, cover_fallback_url, cover_fallback_headers) =
         select_cover_fallback(client, jar, source_id, &update, &chapter, &pages, &headers).await?;
-    let cover_headers = headers.clone();
+    // Page-list headers were authorized for the chapter origin; a thumbnail
+    // on another origin receives only the cross-origin allowlist.
+    let cover_headers = match &cover_url {
+        Some(url) => headers_for_cross_origin(url, &chapter.url, &headers),
+        None => headers.clone(),
+    };
     if cover_url.is_none() && cover_fallback_url.is_none() {
         return Err(PrepFailure::Message(format!(
             "no cover is available for {chapter_url}"
@@ -508,6 +533,18 @@ fn is_fatal_bridge(error: &BridgeError) -> bool {
     )
 }
 
+async fn record_failure(handle: &StoredJob, staging: Option<&Path>, message: &str) -> String {
+    match handle.fail(staging, 0, 0, message).await {
+        Ok(()) => message.to_owned(),
+        Err(error) => {
+            format!(
+                "{message}; failed to record the failure for job {}: {error}",
+                handle.id
+            )
+        }
+    }
+}
+
 async fn resume_directory(path: Option<&str>) -> Option<PathBuf> {
     let raw = path.filter(|value| !value.trim().is_empty())?;
     let candidate = PathBuf::from(raw);
@@ -530,9 +567,9 @@ async fn run_source_group(
     jobs: Vec<DownloadJob>,
     candidate: SourceCandidate,
     context: DownloadContext,
-) -> Result<Vec<ChapterOutcome>, BridgeError> {
+) -> (Vec<ChapterOutcome>, Option<BridgeError>) {
     let Ok(_slot) = Arc::clone(&context.source_permits).acquire_owned().await else {
-        return Ok(Vec::new());
+        return (Vec::new(), None);
     };
     let store = match tokio::task::spawn_blocking({
         let database = context.database.clone();
@@ -547,10 +584,12 @@ async fn run_source_group(
                 staging: None,
                 failed_pages: Vec::new(),
             };
-            return Ok(jobs
-                .iter()
-                .map(|job| failure_outcome(job, String::new(), 0.0, failure.clone()))
-                .collect());
+            return (
+                jobs.iter()
+                    .map(|job| failure_outcome(job, String::new(), 0.0, failure.clone()))
+                    .collect(),
+                None,
+            );
         }
         Err(error) => {
             let failure = ChapterFailure {
@@ -558,10 +597,12 @@ async fn run_source_group(
                 staging: None,
                 failed_pages: Vec::new(),
             };
-            return Ok(jobs
-                .iter()
-                .map(|job| failure_outcome(job, String::new(), 0.0, failure.clone()))
-                .collect());
+            return (
+                jobs.iter()
+                    .map(|job| failure_outcome(job, String::new(), 0.0, failure.clone()))
+                    .collect(),
+                None,
+            );
         }
     };
     let mut outcomes = Vec::new();
@@ -613,10 +654,16 @@ async fn run_source_group(
         .await
         {
             Ok(resolved) => resolved,
-            Err(PrepFailure::Bridge(error)) if is_fatal_bridge(&error) => return Err(error),
+            Err(PrepFailure::Bridge(error)) if is_fatal_bridge(&error) => {
+                // Record this job too: the row must not sit in its pre-claim
+                // state with no record of why the run stopped here. A live
+                // claim by another run makes this a no-op by design.
+                let _ = record_failure(&handle, resume.as_deref(), &error.to_string()).await;
+                return (outcomes, Some(error));
+            }
             Err(PrepFailure::Bridge(error)) => {
                 let message = error.to_string();
-                let _ = handle.fail(resume.as_deref(), 0, 0, &message).await;
+                let message = record_failure(&handle, resume.as_deref(), &message).await;
                 outcomes.push(failure_outcome(
                     &job,
                     job.manga_url.clone(),
@@ -630,7 +677,7 @@ async fn run_source_group(
                 continue;
             }
             Err(PrepFailure::Message(message)) => {
-                let _ = handle.fail(resume.as_deref(), 0, 0, &message).await;
+                let message = record_failure(&handle, resume.as_deref(), &message).await;
                 outcomes.push(failure_outcome(
                     &job,
                     job.manga_url.clone(),
@@ -683,22 +730,17 @@ async fn run_source_group(
         let fetch = move |url: String, headers: Vec<(String, String)>| {
             let fetcher = Arc::clone(&page_fetcher);
             async move {
-                let limit_url = url.clone();
-                let bytes = match tokio::task::spawn_blocking(move || {
+                match tokio::task::spawn_blocking(move || {
                     fetcher
                         .fetch_with_headers(&url, &headers)
                         .map_err(|error| error.to_string())
                 })
                 .await
                 {
-                    Ok(Ok(bytes)) => bytes,
-                    Ok(Err(message)) => return Err(message),
-                    Err(error) => return Err(error.to_string()),
-                };
-                if bytes.len() > MAX_IMAGE_BYTES {
-                    return Err(format!("image exceeds the size limit: {limit_url}"));
+                    Ok(Ok(bytes)) => Ok(bytes),
+                    Ok(Err(message)) => Err(message),
+                    Err(error) => Err(error.to_string()),
                 }
-                Ok(bytes)
             }
         };
         let result = download_chapter(
@@ -719,7 +761,7 @@ async fn run_source_group(
             result,
         });
     }
-    Ok(outcomes)
+    (outcomes, None)
 }
 
 fn chapter_json(outcome: &ChapterOutcome, result: &ChapterResult) -> Value {
@@ -735,10 +777,61 @@ fn chapter_json(outcome: &ChapterOutcome, result: &ChapterResult) -> Value {
     })
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "success and failure JSON shapes are emitted in one summary"
-)]
+fn download_human_lines(outcomes: &[ChapterOutcome]) -> Vec<String> {
+    let mut human = Vec::new();
+    for outcome in outcomes.iter().filter(|outcome| outcome.result.is_ok()) {
+        if let Ok(result) = &outcome.result {
+            if let Some(warning) = &result.warning {
+                human.push(format!("warning: {warning}"));
+            }
+            human.push(format!(
+                "CHAPTER={} PATH={} COVER={} PAGES={}",
+                outcome.chapter_number,
+                result.path.display(),
+                result.cover.display(),
+                result.pages
+            ));
+        }
+    }
+    for outcome in outcomes.iter().filter(|outcome| outcome.result.is_err()) {
+        if let Err(failure) = &outcome.result {
+            human.push(format!(
+                "FAILED={} MESSAGE={}",
+                outcome.chapter_url, failure.message
+            ));
+        }
+    }
+    human
+}
+
+fn download_outcome_lists(outcomes: &[ChapterOutcome]) -> (Vec<Value>, Vec<Value>) {
+    let mut succeeded = Vec::new();
+    let mut failed = Vec::new();
+    for outcome in outcomes {
+        match &outcome.result {
+            Ok(result) => succeeded.push(chapter_json(outcome, result)),
+            Err(failure) => {
+                let mut item = chapter_json(
+                    outcome,
+                    &ChapterResult {
+                        path: PathBuf::new(),
+                        cover: PathBuf::new(),
+                        pages: 0,
+                        warning: None,
+                    },
+                );
+                item["message"] = json!(failure.message);
+                if let Some(staging) = &failure.staging {
+                    item["staging"] = json!(staging);
+                }
+                item["failedPages"] = json!(failure.failed_pages);
+                failed.push(item);
+            }
+        }
+    }
+    (succeeded, failed)
+}
+
 fn emit_download_summary(
     outcomes: &[ChapterOutcome],
     json: bool,
@@ -760,29 +853,7 @@ fn emit_download_summary(
     } else {
         EXIT_PARTIAL_DOWNLOAD
     };
-    let mut human = Vec::new();
-    for outcome in &succeeded {
-        if let Ok(result) = &outcome.result {
-            if let Some(warning) = &result.warning {
-                human.push(format!("warning: {warning}"));
-            }
-            human.push(format!(
-                "CHAPTER={} PATH={} COVER={} PAGES={}",
-                outcome.chapter_number,
-                result.path.display(),
-                result.cover.display(),
-                result.pages
-            ));
-        }
-    }
-    for outcome in &failed {
-        if let Err(failure) = &outcome.result {
-            human.push(format!(
-                "FAILED={} MESSAGE={}",
-                outcome.chapter_url, failure.message
-            ));
-        }
-    }
+    let mut human = download_human_lines(outcomes);
     if human.is_empty() {
         human.push("no chapters to download".to_owned());
     }
@@ -812,38 +883,7 @@ fn emit_download_summary(
                 json!({ "ok": true, "command": "download", "chapters": chapters })
             }
         } else {
-            let failures: Vec<_> = failed
-                .iter()
-                .filter_map(|outcome| {
-                    outcome.result.as_ref().err().map(|failure| {
-                        let mut item = chapter_json(
-                            outcome,
-                            &ChapterResult {
-                                path: PathBuf::new(),
-                                cover: PathBuf::new(),
-                                pages: 0,
-                                warning: None,
-                            },
-                        );
-                        item["message"] = json!(failure.message);
-                        if let Some(staging) = &failure.staging {
-                            item["staging"] = json!(staging);
-                        }
-                        item["failedPages"] = json!(failure.failed_pages);
-                        item
-                    })
-                })
-                .collect();
-            let successes: Vec<_> = succeeded
-                .iter()
-                .filter_map(|outcome| {
-                    outcome
-                        .result
-                        .as_ref()
-                        .ok()
-                        .map(|result| chapter_json(outcome, result))
-                })
-                .collect();
+            let (successes, failures) = download_outcome_lists(outcomes);
             let Some((first, first_failure)) = failed.iter().find_map(|outcome| {
                 outcome
                     .result
@@ -1193,8 +1233,12 @@ pub(crate) async fn run_download(
                 None => closed = true,
             },
             result = tasks.join_next(), if !tasks.is_empty() => match result {
-                Some(Ok(Ok(mut rows))) => outcomes.append(&mut rows),
-                Some(Ok(Err(error))) => fatal = Some(error),
+                Some(Ok((mut rows, group_fatal))) => {
+                    outcomes.append(&mut rows);
+                    if fatal.is_none() {
+                        fatal = group_fatal;
+                    }
+                }
                 Some(Err(error)) => fatal = Some(BridgeError::Protocol(error.to_string())),
                 None => {}
             },
@@ -1202,13 +1246,34 @@ pub(crate) async fn run_download(
     }
     drain_notifications(&mut receiver, stderr, no_progress);
     if let Some(error) = fatal {
-        return report_to(
+        if outcomes.is_empty() {
+            return report_to(
+                stdout,
+                stderr,
+                &error.to_string(),
+                json,
+                EXIT_BRIDGE_UNAVAILABLE,
+                "bridge_unavailable",
+            );
+        }
+        // The fatal error sets the exit code; chapters finished before it
+        // are reported beside it instead of being discarded.
+        let human = download_human_lines(&outcomes);
+        if json {
+            let _ = writeln!(stderr, "{}", human.join("\n"));
+        } else {
+            let _ = writeln!(stdout, "{}", human.join("\n"));
+        }
+        let (succeeded, failed) = download_outcome_lists(&outcomes);
+        let details = json!({ "succeeded": succeeded, "failed": failed });
+        return report_with_details(
             stdout,
             stderr,
             &error.to_string(),
             json,
             EXIT_BRIDGE_UNAVAILABLE,
             "bridge_unavailable",
+            &details,
         );
     }
     emit_download_summary(&outcomes, json, stdout, stderr)

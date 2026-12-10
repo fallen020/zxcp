@@ -4,7 +4,11 @@
 
 use std::path::{Path, PathBuf};
 
+use zxcp_core::{sync_file, sync_parent_dir};
+
 use crate::Error;
+
+const MAX_SEGMENT_BYTES: usize = 255;
 
 const RESERVED_BASES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -30,7 +34,8 @@ pub fn sanitize_segment(input: &str) -> Result<String, Error> {
             ) && !character.is_control()
         })
         .collect();
-    let trimmed = cleaned.trim_end_matches(['.', ' ']);
+    let capped = cap_segment_bytes(&cleaned, MAX_SEGMENT_BYTES);
+    let trimmed = capped.trim_end_matches(['.', ' ']);
     let base = trimmed.split_once('.').map_or(trimmed, |(base, _)| base);
     let base = base.trim_end();
     if is_reserved(base) {
@@ -40,6 +45,26 @@ pub fn sanitize_segment(input: &str) -> Result<String, Error> {
         return Err(Error::EmptySegment);
     }
     Ok(trimmed.to_owned())
+}
+
+fn cap_segment_bytes(input: &str, max: usize) -> String {
+    let mut capped = String::with_capacity(input.len().min(max));
+    let mut bytes = 0usize;
+    for character in input.chars() {
+        let next = bytes + character.len_utf8();
+        if next > max {
+            break;
+        }
+        capped.push(character);
+        bytes = next;
+    }
+    capped
+}
+
+fn truncate_stem(stem: &str, budget: usize) -> String {
+    cap_segment_bytes(stem, budget)
+        .trim_end_matches(['.', ' '])
+        .to_owned()
 }
 
 fn is_reserved(base: &str) -> bool {
@@ -57,30 +82,53 @@ fn is_reserved(base: &str) -> bool {
 ///
 /// Returns [`Error::InvalidChapterNumber`] when the number has no digits.
 pub fn chapter_file_name(number: f32, width: usize) -> Result<String, Error> {
+    if !number.is_finite() {
+        return Err(Error::InvalidChapterNumber(number));
+    }
+    let number = if number == 0.0 { 0.0 } else { number };
     let text = number.to_string();
     let (sign, digits) = text
         .strip_prefix('-')
         .map_or(("", text.as_str()), |rest| ("-", rest));
     let (integer, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-    if integer.is_empty() {
+    if integer.is_empty() || !integer.chars().all(|digit| digit.is_ascii_digit()) {
         return Err(Error::InvalidChapterNumber(number));
     }
-    let padded = format!("{sign}{integer:0>width$}");
     let suffix = if fraction.is_empty() || fraction.chars().all(|digit| digit == '0') {
         String::new()
     } else {
         format!(".{fraction}")
     };
-    Ok(format!("Chapter {padded}{suffix}.cbz"))
+    let build = |width: usize, suffix: &str| {
+        let padded = format!("{sign}{integer:0>width$}");
+        format!("Chapter {padded}{suffix}.cbz")
+    };
+    // Clamp the requested padding so formatting never panics, drop padding
+    // when still too long, and shorten the fraction last, so the returned
+    // segment never exceeds 255 bytes.
+    let name = build(width.min(200), &suffix);
+    if name.len() <= MAX_SEGMENT_BYTES {
+        return Ok(name);
+    }
+    let minimal = build(integer.len(), &suffix);
+    if minimal.len() <= MAX_SEGMENT_BYTES {
+        return Ok(minimal);
+    }
+    let prefix = format!("Chapter {sign}{integer}");
+    let fraction_budget = MAX_SEGMENT_BYTES.saturating_sub(prefix.len() + 1 + ".cbz".len());
+    let shortened: String = fraction.chars().take(fraction_budget).collect();
+    Ok(build(
+        integer.len(),
+        &if shortened.is_empty() {
+            String::new()
+        } else {
+            format!(".{shortened}")
+        },
+    ))
 }
 
-/// Returns `path` unchanged when it is free, otherwise the first free `-2`, `-3`, ... variant.
-///
-/// The suffix is inserted before the extension, so a second `Chapter 012.cbz` becomes
-/// `Chapter 012-2.cbz`. The function only inspects the filesystem; callers own creation.
-#[must_use]
-pub fn unique_path(path: &Path) -> PathBuf {
-    if !path.exists() {
+fn candidate_path(path: &Path, number: u32) -> PathBuf {
+    if number <= 1 {
         return path.to_path_buf();
     }
     let extension = path.extension().and_then(|value| value.to_str());
@@ -88,23 +136,70 @@ pub fn unique_path(path: &Path) -> PathBuf {
         .file_stem()
         .and_then(|value| value.to_str())
         .unwrap_or_default();
-    let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    for number in 2..u32::MAX {
-        let name = match extension {
-            Some(extension) => format!("{stem}-{number}.{extension}"),
-            None => format!("{stem}-{number}"),
-        };
-        let candidate = parent.join(name);
-        if !candidate.exists() {
-            return candidate;
+    let suffix = format!("-{number}");
+    let extension_part = extension.map_or_else(String::new, |ext| format!(".{ext}"));
+    let budget = MAX_SEGMENT_BYTES.saturating_sub(suffix.len() + extension_part.len());
+    let name = format!(
+        "{}{}{}",
+        truncate_stem(stem, budget),
+        suffix,
+        extension_part
+    );
+    path.parent().unwrap_or_else(|| Path::new("")).join(name)
+}
+
+/// Claims `desired` (or its next `-2`, `-3`, ... variant) for `source` by hard link.
+///
+/// Creating the link is the atomic reservation: when another process or
+/// thread claims a name first, linking returns `AlreadyExists` and the next
+/// name is tried, so an existing file is never replaced and no exists-check
+/// window remains. `source` and `desired` must be on the same filesystem
+/// (hard links cannot cross devices); staging lives under the series
+/// directory, so the normal publish path satisfies this. The source file is
+/// synced before claiming and the destination directory after a successful
+/// claim, so a claimed file survives a crash.
+///
+/// # Errors
+///
+/// Returns a message when no name can be claimed or the link cannot be created.
+pub(crate) fn publish_no_replace(source: &Path, desired: &Path) -> Result<PathBuf, String> {
+    sync_file(source).map_err(|error| {
+        format!(
+            "cannot publish {}: cannot sync {}: {error}",
+            desired.display(),
+            source.display()
+        )
+    })?;
+    for number in 1..=10_000u32 {
+        let candidate = candidate_path(desired, number);
+        match std::fs::hard_link(source, &candidate) {
+            Ok(()) => {
+                sync_parent_dir(&candidate).map_err(|error| {
+                    format!(
+                        "cannot publish {}: cannot sync its directory: {error}",
+                        candidate.display()
+                    )
+                })?;
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot publish {}: {error} (the output filesystem may not support hard links)",
+                    candidate.display()
+                ));
+            }
         }
     }
-    path.to_path_buf()
+    Err(format!(
+        "cannot publish {}: the base name and 9999 suffixed names (-2 to -10000) are all taken",
+        desired.display()
+    ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{chapter_file_name, sanitize_segment, unique_path};
+    use super::{chapter_file_name, sanitize_segment};
 
     #[test]
     fn sanitize_segment_removes_invalid_characters_and_controls() {
@@ -173,14 +268,89 @@ mod tests {
     }
 
     #[test]
-    fn unique_path_adds_an_increasing_suffix_before_the_extension() {
+    fn sanitize_segment_caps_the_result_at_255_bytes() {
+        let long_ascii = "a".repeat(300);
+        let capped = sanitize_segment(&long_ascii).expect("sanitized");
+        assert_eq!(capped.len(), 255);
+        let capped_cjk = sanitize_segment(&"漢".repeat(100)).expect("sanitized");
+        assert_eq!(capped_cjk.len(), 255);
+        let boundary = format!("{}漢{}", "a".repeat(254), "b".repeat(10));
+        let capped_boundary = sanitize_segment(&boundary).expect("sanitized");
+        assert_eq!(capped_boundary.len(), 254);
+        let dotted = format!("{}.{}", "a".repeat(254), "b".repeat(10));
+        let capped_dotted = sanitize_segment(&dotted).expect("sanitized");
+        assert_eq!(capped_dotted.len(), 254);
+        assert!(capped_dotted.ends_with('a'));
+    }
+
+    #[test]
+    fn chapter_file_name_rejects_non_finite_numbers() {
+        assert!(chapter_file_name(f32::NAN, 3).is_err());
+        assert!(chapter_file_name(f32::INFINITY, 3).is_err());
+        assert!(chapter_file_name(f32::NEG_INFINITY, 3).is_err());
+    }
+
+    #[test]
+    fn chapter_file_name_normalizes_negative_zero() {
+        assert_eq!(
+            chapter_file_name(-0.0, 3).expect("name"),
+            chapter_file_name(0.0, 3).expect("name")
+        );
+        assert_eq!(chapter_file_name(-0.0, 3).expect("name"), "Chapter 000.cbz");
+    }
+
+    #[test]
+    fn chapter_file_name_does_not_panic_at_an_oversized_width() {
+        let name = chapter_file_name(12.5, 70_000).expect("name");
+        assert!(name.len() <= 255, "name too long: {name}");
+        assert!(name.ends_with(".cbz"), "{name}");
+    }
+
+    #[test]
+    fn publish_no_replace_claims_distinct_names_with_matching_contents() {
+        use std::{
+            path::PathBuf,
+            sync::{Arc, Barrier, Mutex as StdMutex},
+        };
+
         let root = tempfile::tempdir().expect("temporary directory");
-        let base = root.path().join("Chapter 012.cbz");
-        assert_eq!(unique_path(&base), base);
-        std::fs::write(&base, b"first").expect("create first archive");
-        let second = unique_path(&base);
-        assert_eq!(second, root.path().join("Chapter 012-2.cbz"));
-        std::fs::write(&second, b"second").expect("create second archive");
-        assert_eq!(unique_path(&base), root.path().join("Chapter 012-3.cbz"));
+        let desired = root.path().join("Chapter 012.cbz");
+        let barrier = Arc::new(Barrier::new(16));
+        let claimed: Arc<StdMutex<Vec<PathBuf>>> = Arc::new(StdMutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for index in 0..16u32 {
+            let source = root.path().join(format!("assembled-{index}.cbz"));
+            std::fs::write(&source, format!("archive bytes {index}"))
+                .expect("write assembled archive");
+            let barrier = Arc::clone(&barrier);
+            let claimed = Arc::clone(&claimed);
+            let desired = desired.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let path = super::publish_no_replace(&source, &desired).expect("claim a name");
+                claimed.lock().expect("lock").push(path);
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("publisher thread");
+        }
+        let claimed = claimed.lock().expect("lock");
+        let unique: std::collections::HashSet<_> = claimed.iter().collect();
+        assert_eq!(unique.len(), 16, "claims collided: {claimed:?}");
+        assert!(
+            unique.contains(&&desired),
+            "base name unclaimed: {claimed:?}"
+        );
+        let mut contents: Vec<Vec<u8>> = claimed
+            .iter()
+            .map(|path| std::fs::read(path).expect("read claimed archive"))
+            .collect();
+        contents.sort();
+        let expected: Vec<Vec<u8>> = (0..16u32)
+            .map(|index| format!("archive bytes {index}").into_bytes())
+            .collect();
+        let mut expected_sorted = expected;
+        expected_sorted.sort();
+        assert_eq!(contents, expected_sorted);
     }
 }

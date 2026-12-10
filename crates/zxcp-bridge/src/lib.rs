@@ -27,9 +27,9 @@ pub use java::{
     VersionProbe, java_major_version, resolve_java,
 };
 pub use jre::{
-    AssetFetcher, AssetQuery, HttpFetcher, JRE_DIR, JreError, MANIFEST_FILE, ManagedJre,
-    asset_query, host_asset_query, install_jre, list_jre, managed_java_path, read_manifest,
-    remove_jre,
+    AssetFetcher, AssetQuery, HttpFetcher, JRE_DIR, JreError, MANIFEST_FILE, MAX_IMAGE_BYTES,
+    ManagedJre, asset_query, headers_for_cross_origin, host_asset_query, install_jre, list_jre,
+    managed_java_path, origin_of, read_manifest, remove_jre,
 };
 pub use process::{
     BoxedTransport, BridgeTransport, SpawnTransport, TransportFuture, drain_stderr, spawn_bridge,

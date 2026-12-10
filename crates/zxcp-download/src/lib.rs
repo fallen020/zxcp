@@ -18,5 +18,4 @@ pub use download::{
     Retry, download_chapter,
 };
 pub use error::Error;
-pub use image::sniff_image_extension;
-pub use path::{chapter_file_name, sanitize_segment, unique_path};
+pub use path::{chapter_file_name, sanitize_segment};

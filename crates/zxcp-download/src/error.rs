@@ -30,6 +30,10 @@ pub enum Error {
         detail: String,
     },
 
+    /// A chapter has no pages.
+    #[error("chapter has no pages for {0}")]
+    EmptyChapter(String),
+
     /// The staging directory has no ComicInfo.xml.
     #[error("staging directory has no ComicInfo.xml")]
     MissingComicInfo,
