@@ -28,13 +28,16 @@ pub(crate) async fn run_ext_info(
         return Failure::Usage.report(stdout, stderr, "package must not be empty", json);
     }
     let database = data_dir.join(DATABASE_FILE);
-    let store = match Store::open(&database) {
-        Ok(store) => store,
-        Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
-    };
-    let installed = match store.find_installed(package) {
-        Ok(Some(row)) => row,
-        Ok(None) => {
+    let requested = package.to_owned();
+    // rusqlite reads run on a blocking worker so a locked database cannot stall the runtime.
+    let found = tokio::task::spawn_blocking(move || {
+        let store = Store::open(&database)?;
+        store.find_installed(&requested)
+    })
+    .await;
+    let installed = match found {
+        Ok(Ok(Some(row))) => row,
+        Ok(Ok(None)) => {
             return Failure::Error.report(
                 stdout,
                 stderr,
@@ -42,6 +45,7 @@ pub(crate) async fn run_ext_info(
                 json,
             );
         }
+        Ok(Err(error)) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
         Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
     };
     let declared = (!installed.extension_lib.is_empty()).then(|| installed.extension_lib.clone());

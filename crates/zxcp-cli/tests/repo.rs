@@ -51,9 +51,19 @@ where
         while let Ok((mut socket, _)) = listener.accept().await {
             let routes = routes.clone();
             tokio::spawn(async move {
-                let mut buffer = [0u8; 4096];
-                let read = socket.read(&mut buffer).await.expect("read request");
-                let request = String::from_utf8_lossy(&buffer[..read]);
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                loop {
+                    let read = socket.read(&mut buffer).await.expect("read request");
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if request.contains(&b'\n') {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
                 let path = request.split_whitespace().nth(1).unwrap_or("/");
                 let body = routes
                     .iter()
@@ -509,8 +519,6 @@ async fn a_stalled_index_server_fails_instead_of_hanging() {
         .arg(format!("http://{address}/index.pb"))
         .output()
         .expect("run repo add");
-    server.abort();
-    dripper.abort();
 
     assert!(!output.status.success());
     assert!(
@@ -522,6 +530,8 @@ async fn a_stalled_index_server_fails_instead_of_hanging() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    server.abort();
+    dripper.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]

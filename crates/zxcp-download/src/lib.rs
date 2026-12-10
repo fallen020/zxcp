@@ -15,7 +15,7 @@ pub use cbz::{StagedPage, write_cbz};
 pub use comic_info::{ComicChapter, ComicSeries, comic_info_xml};
 pub use download::{
     ChapterFailure, ChapterRequest, ChapterResult, JobHandle, PAGE_CONCURRENCY, RETRY_DELAYS,
-    Retry, download_chapter,
+    Retry, download_chapter, page_permits,
 };
 pub use error::Error;
 pub use path::{chapter_file_name, sanitize_segment};

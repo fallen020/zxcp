@@ -28,6 +28,14 @@ use crate::{
 /// Maximum number of Pages whose image bytes are requested at the same time.
 pub const PAGE_CONCURRENCY: usize = 5;
 
+/// Creates the shared page-permit budget. A zero capacity is clamped to one
+/// so dispatch always makes progress instead of waiting on permits that can
+/// never be granted.
+#[must_use]
+pub fn page_permits(capacity: usize) -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(capacity.max(1)))
+}
+
 /// Backoff delays applied after the first, second and third failed Page attempt.
 pub const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(2),
@@ -611,14 +619,17 @@ where
         url: url.clone(),
         staged: Err(message),
     };
-    let Ok(_permit) = Arc::clone(&permits).acquire_owned().await else {
-        return failure("page semaphore closed".to_owned());
-    };
     let delays = retry.delays().to_vec();
     let mut attempts = 0usize;
     // One attempt is the whole page stage: fetch, validate, and write. Any
-    // failure retries under the same backoff schedule.
+    // failure retries under the same backoff schedule. The permit gates one
+    // attempt only, so a backing-off page never blocks ready siblings.
     loop {
+        let Ok(_permit) = Arc::clone(&permits).acquire_owned().await else {
+            return failure(
+                "page download stopped: the page download limit closed while waiting".to_owned(),
+            );
+        };
         let failure_message: String = match fetch(url.clone(), headers.clone()).await {
             Ok(bytes) if bytes.is_empty() => format!("empty page body: {url}"),
             Ok(bytes) => match recognized_image_extension(&bytes) {
@@ -649,6 +660,7 @@ where
             Err(error) => error,
         };
         if attempts < delays.len() {
+            drop(_permit);
             sleep(delays[attempts]).await;
             attempts += 1;
         } else {
@@ -936,6 +948,11 @@ where
     let total = request.page_urls.len();
     if total == 0 {
         let message = format!("chapter has no pages: {}", request.chapter_url);
+        return Err(fail_chapter(job, None, 0, 0, &message, Vec::new()).await);
+    }
+    if page_permits.is_closed() {
+        let message =
+            "page download stopped: the page download limit closed while waiting".to_owned();
         return Err(fail_chapter(job, None, 0, 0, &message, Vec::new()).await);
     }
     let prepared = spawn_blocking({

@@ -380,7 +380,7 @@ async fn an_unfinished_job_resumes_its_staged_page() {
     routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
     routes.insert("/page-0.bin".to_owned(), PNG.to_vec());
     let (base, server) =
-        image_server_with_counter(routes, Arc::clone(&calls), "/page-0.bin".to_owned()).await;
+        image_server_with_counter(routes, Arc::clone(&calls), "/page-0.bin".to_owned(), 0).await;
     let spec = Spec::new(0, &base, true);
     seed(dir.path(), std::slice::from_ref(&spec));
     let series = dir
@@ -595,7 +595,10 @@ async fn chapters_of_one_source_run_sequentially() {
         _ = &mut run => panic!("download finished before the first page request"),
         _ = seen_rx.recv() => {}
     }
-    let first_resolution = resolved_rx.recv().await.expect("first chapter resolved");
+    let first_resolution = tokio::time::timeout(Duration::from_secs(10), resolved_rx.recv())
+        .await
+        .expect("resolution arrives within 10s")
+        .expect("first chapter resolved");
     assert_eq!(first_resolution, spec.series_url);
     assert!(
         resolved_rx.try_recv().is_err(),
@@ -609,7 +612,10 @@ async fn chapters_of_one_source_run_sequentially() {
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
     assert_eq!(parse(&stdout)["chapters"].as_array().map(Vec::len), Some(2));
     assert_eq!(
-        resolved_rx.recv().await.expect("second chapter"),
+        tokio::time::timeout(Duration::from_secs(10), resolved_rx.recv())
+            .await
+            .expect("resolution arrives within 10s")
+            .expect("second chapter"),
         spec.series_url
     );
 }
@@ -618,6 +624,7 @@ async fn image_server_with_counter(
     routes: HashMap<String, Vec<u8>>,
     calls: Arc<AtomicUsize>,
     counted_path: String,
+    failing_attempts: usize,
 ) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -650,14 +657,20 @@ async fn image_server_with_counter(
                         Ok(_) => {}
                     }
                 }
-                if path == counted_path {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                }
-                let (status, body) = routes
-                    .get(&path)
-                    .map_or(("404 Not Found", Vec::new()), |body| {
-                        ("200 OK", body.clone())
-                    });
+                let attempt = if path == counted_path {
+                    calls.fetch_add(1, Ordering::SeqCst) + 1
+                } else {
+                    0
+                };
+                let (status, body) = if path == counted_path && attempt <= failing_attempts {
+                    ("404 Not Found", Vec::new())
+                } else {
+                    routes
+                        .get(&path)
+                        .map_or(("404 Not Found", Vec::new()), |body| {
+                            ("200 OK", body.clone())
+                        })
+                };
                 let header = format!(
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -684,7 +697,7 @@ fn queue_run_with_delays(data_dir: &Path, output: &Path, delays: &str) -> Cli {
 
 #[derive(Clone)]
 struct ConcurrencyGate {
-    seen: mpsc::UnboundedSender<()>,
+    seen: mpsc::UnboundedSender<String>,
     release: Arc<Semaphore>,
     active: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
@@ -727,7 +740,7 @@ async fn concurrency_server(
                 if path.starts_with("/page-") {
                     let current = gate.active.fetch_add(1, Ordering::SeqCst) + 1;
                     gate.peak.fetch_max(current, Ordering::SeqCst);
-                    let _ = gate.seen.send(());
+                    let _ = gate.seen.send(path.clone());
                     let Ok(_wait) = Arc::clone(&gate.release).acquire_owned().await else {
                         return;
                     };
@@ -865,6 +878,126 @@ async fn two_chapters_share_one_five_page_limit() {
         }
         release.add_permits(1);
     }
+    release.add_permits(12);
+    let (code, stdout, stderr) = task.await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(peak.load(Ordering::SeqCst), 5);
+    assert_eq!(parse(&stdout)["chapters"].as_array().map(Vec::len), Some(2));
+}
+
+#[tokio::test]
+async fn overlapping_source_groups_share_one_five_page_limit() {
+    let dir = test_dir("shared-page-limit-groups");
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Semaphore::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut routes = HashMap::new();
+    routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
+    for letter in ["a", "b"] {
+        for index in 0..3 {
+            routes.insert(format!("/page-{letter}-{index}.bin"), PNG.to_vec());
+        }
+    }
+    let (base, server) = concurrency_server(
+        routes,
+        ConcurrencyGate {
+            seen: seen_tx,
+            release: Arc::clone(&release),
+            active: Arc::clone(&active),
+            peak: Arc::clone(&peak),
+        },
+    )
+    .await;
+    let specs: Vec<Spec> = (0..2).map(|index| Spec::new(index, &base, true)).collect();
+    seed(dir.path(), &specs);
+    {
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        for spec in &specs {
+            let jar = dir
+                .path()
+                .join(&spec.jar_path)
+                .to_string_lossy()
+                .into_owned();
+            store
+                .insert_job_with_source(
+                    &spec.chapter_url,
+                    &spec.series_url,
+                    &spec.name,
+                    Some(&spec.source_id),
+                    Some(&jar),
+                )
+                .expect("queue chapter with source identity");
+        }
+    }
+    let factory_base = base.clone();
+    let factory_specs = specs.clone();
+    let factory = respond::responding_with(
+        Arc::new(move |method, message| {
+            let jar = message["params"]["jarPath"].as_str().unwrap_or_default();
+            let url = message["params"]["url"].as_str().unwrap_or_default();
+            let spec = factory_specs.iter().find(|spec| {
+                jar.ends_with(&spec.jar_path) || url == spec.series_url || url == spec.chapter_url
+            });
+            match (method, spec) {
+                ("source.list", Some(spec)) => Some(Reply::Result(json!({
+                    "sources": [{"id": spec.source_id, "name": spec.name, "language": "en"}]
+                }))),
+                ("getMangaUpdate", Some(spec)) => Some(Reply::Result(details(spec))),
+                ("getPageList", Some(spec)) if url == spec.chapter_url => {
+                    let letter = if spec.source_id == "101" { "a" } else { "b" };
+                    let pages: Vec<_> = (0..3)
+                        .map(|index| {
+                            json!({
+                                "index": index,
+                                "url": format!("{factory_base}/page-{letter}-{index}.bin"),
+                                "imageUrl": null
+                            })
+                        })
+                        .collect();
+                    Some(Reply::Result(json!(pages)))
+                }
+                ("getPageList", Some(_)) => Some(Reply::Result(json!([]))),
+                _ => None,
+            }
+        }),
+        None,
+    );
+    let output = dir.path().join("out");
+    let task = run(queue_run(dir.path(), &output), factory);
+    tokio::pin!(task);
+    // Each chapter has only 3 pages, so a first wave of 5 in-flight
+    // fetches can only be filled by both groups together. A serialized
+    // dispatch stalls at 3 arrivals and fails the bounded wait.
+    let mut first_wave = Vec::new();
+    for _ in 0..5 {
+        tokio::select! {
+            result = &mut task => panic!("download finished before page requests: {result:?}"),
+            seen = tokio::time::timeout(Duration::from_secs(10), seen_rx.recv()) => {
+                first_wave.push(
+                    seen.expect("page requests arrive within 10s").expect("page request"),
+                );
+            }
+        }
+    }
+    assert!(
+        first_wave.iter().any(|path| path.starts_with("/page-a-")),
+        "first group has a fetch in flight: {first_wave:?}"
+    );
+    assert!(
+        first_wave.iter().any(|path| path.starts_with("/page-b-")),
+        "second group overlaps the first: {first_wave:?}"
+    );
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(active.load(Ordering::SeqCst), 5);
+    assert!(
+        seen_rx.try_recv().is_err(),
+        "a sixth page started without a slot across overlapping groups"
+    );
     release.add_permits(12);
     let (code, stdout, stderr) = task.await;
     server.abort();
@@ -1301,12 +1434,15 @@ async fn retry_delays_are_validated_and_configurable() {
 #[tokio::test]
 async fn a_custom_retry_schedule_is_passed_to_the_pipeline() {
     let dir = test_dir("custom-delays");
-    let (base, server) = image_server(
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (base, server) = image_server_with_counter(
         HashMap::from([
             ("/cover.jpg".to_owned(), b"GIF89acover".to_vec()),
             ("/page-0.bin".to_owned(), PNG.to_vec()),
         ]),
-        None,
+        Arc::clone(&calls),
+        "/page-0.bin".to_owned(),
+        2,
     )
     .await;
     let spec = Spec::new(0, &base, true);
@@ -1318,15 +1454,21 @@ async fn a_custom_retry_schedule_is_passed_to_the_pipeline() {
             .expect("queue chapter");
     }
     let output = dir.path().join("out");
+    // One retry delay means exactly two attempts. Ignoring the schedule
+    // would stop after one attempt; the default schedule would reach a
+    // third attempt and succeed.
     let (code, stdout, stderr) = run(
-        queue_run_with_delays(dir.path(), &output, "1,2,3"),
+        queue_run_with_delays(dir.path(), &output, "1"),
         factory(&base, vec![spec]),
     )
     .await;
     server.abort();
 
-    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
-    assert_eq!(parse(&stdout)["pages"], 1);
+    assert_eq!(code, 1, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "page attempts");
+    let data = parse(&stdout);
+    assert_eq!(data["code"], "error");
+    assert_eq!(data["details"]["failed"].as_array().map(Vec::len), Some(1));
 }
 
 fn url_run(data_dir: &Path, output: &Path, url: &str, source: &str) -> Cli {
@@ -1357,7 +1499,7 @@ async fn a_rerun_reuses_the_staging_left_by_a_finished_job() {
     routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
     routes.insert("/page-0.bin".to_owned(), PNG.to_vec());
     let (base, server) =
-        image_server_with_counter(routes, Arc::clone(&calls), "/page-0.bin".to_owned()).await;
+        image_server_with_counter(routes, Arc::clone(&calls), "/page-0.bin".to_owned(), 0).await;
     let spec = Spec::new(0, &base, true);
     let jar = dir
         .path()
@@ -1657,7 +1799,10 @@ async fn a_source_rename_between_queue_and_run_keeps_one_group() {
         seen = seen_rx.recv() => { seen.expect("page request"); }
     }
     assert_eq!(
-        resolved_rx.recv().await.expect("first resolution"),
+        tokio::time::timeout(Duration::from_secs(10), resolved_rx.recv())
+            .await
+            .expect("resolution arrives within 10s")
+            .expect("first resolution"),
         spec.series_url
     );
     assert!(
@@ -1676,7 +1821,10 @@ async fn a_source_rename_between_queue_and_run_keeps_one_group() {
     assert_eq!(chapters[0]["source"], queued_name);
     assert_eq!(chapters[1]["source"], queued_name);
     assert_eq!(
-        resolved_rx.recv().await.expect("second resolution"),
+        tokio::time::timeout(Duration::from_secs(10), resolved_rx.recv())
+            .await
+            .expect("resolution arrives within 10s")
+            .expect("second resolution"),
         spec.series_url
     );
 }

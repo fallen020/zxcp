@@ -97,7 +97,7 @@ struct ServerGate {
     seen: mpsc::UnboundedSender<()>,
     /// Released by the test after the assertion.
     release: Arc<Notify>,
-    /// Whether the first request has already been signaled.
+    /// Whether the first page request has already been signaled.
     first: Arc<AtomicBool>,
 }
 
@@ -140,7 +140,8 @@ async fn image_server_with(
                     }
                 }
                 if let Some(gate) = gate
-                    && !gate.first.swap(false, Ordering::Relaxed)
+                    && path.starts_with("/page")
+                    && gate.first.swap(false, Ordering::Relaxed)
                 {
                     let _ = gate.seen.send(());
                     gate.release.notified().await;

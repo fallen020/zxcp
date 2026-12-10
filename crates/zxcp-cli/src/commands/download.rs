@@ -22,7 +22,7 @@ use zxcp_bridge::{
 use zxcp_core::library_version_supported;
 use zxcp_download::{
     ChapterFailure, ChapterRequest, ChapterResult, JobHandle, PAGE_CONCURRENCY, Retry,
-    download_chapter,
+    download_chapter, page_permits,
 };
 use zxcp_ext::{
     Store,
@@ -31,8 +31,8 @@ use zxcp_ext::{
 
 use crate::{
     bridge::{
-        SelectedSource, connect_client, drain_notifications, select_sources,
-        source_candidate_label, sources_for_installed, write_notification,
+        SelectedSource, close_arc_client, connect_client, drain_notifications, select_sources,
+        source_candidate_label, sources_for_installed_all, write_notification,
     },
     config::DATABASE_FILE,
     output::Failure,
@@ -412,13 +412,14 @@ struct DownloadContext {
 }
 
 async fn source_catalog(
-    client: &BridgeClient,
+    client: Arc<BridgeClient>,
     installed: &[InstalledExtension],
 ) -> Result<(Vec<SourceCandidate>, Vec<String>), String> {
     let mut candidates = Vec::new();
     let mut warnings = Vec::new();
-    for record in installed {
-        match sources_for_installed(client, record).await {
+    let listings = sources_for_installed_all(client, installed).await;
+    for (record, listing) in installed.iter().zip(listings) {
+        match listing {
             Ok(sources) => {
                 for source in sources {
                     candidates.push(SourceCandidate {
@@ -576,7 +577,17 @@ async fn run_source_group(
     context: DownloadContext,
 ) -> (Vec<ChapterOutcome>, Option<BridgeError>) {
     let Ok(_slot) = Arc::clone(&context.source_permits).acquire_owned().await else {
-        return (Vec::new(), None);
+        let failure = ChapterFailure {
+            message: "downloads stopped: the source download limit closed while waiting".to_owned(),
+            staging: None,
+            failed_pages: Vec::new(),
+        };
+        return (
+            jobs.iter()
+                .map(|job| failure_outcome(job, String::new(), 0.0, failure.clone()))
+                .collect(),
+            None,
+        );
     };
     let store = match tokio::task::spawn_blocking({
         let database = context.database.clone();
@@ -1034,7 +1045,7 @@ pub(crate) async fn run_download(
         };
     let mut closed = false;
     let catalog_result = {
-        let catalog_task = source_catalog(&client, &installed);
+        let catalog_task = source_catalog(Arc::clone(&client), &installed);
         tokio::pin!(catalog_task);
         loop {
             tokio::select! {
@@ -1284,8 +1295,8 @@ pub(crate) async fn run_download(
         database,
         output: output.to_path_buf(),
         padding_width,
-        source_permits: Arc::new(Semaphore::new(MAX_ACTIVE_SOURCES)),
-        page_permits: Arc::new(Semaphore::new(PAGE_CONCURRENCY)),
+        source_permits: Arc::new(Semaphore::new(MAX_ACTIVE_SOURCES.max(1))),
+        page_permits: page_permits(PAGE_CONCURRENCY),
         retry: Retry::new(delays),
     };
     let mut tasks = JoinSet::new();
@@ -1345,12 +1356,6 @@ pub(crate) async fn run_download(
     let code = emit_download_summary(&outcomes, json, stdout, stderr);
     close_arc_client(client).await;
     code
-}
-
-async fn close_arc_client(client: Arc<BridgeClient>) {
-    if let Ok(mut owned) = Arc::try_unwrap(client) {
-        owned.close().await;
-    }
 }
 
 #[cfg(test)]

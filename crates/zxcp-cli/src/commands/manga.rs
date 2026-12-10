@@ -2,7 +2,7 @@
 
 //! Series detail lookup, source selection, and manga output formatting.
 
-use std::{io::Write, path::Path};
+use std::{io::Write, path::Path, sync::Arc};
 
 use serde_json::json;
 use zxcp_bridge::SpawnTransport;
@@ -11,8 +11,8 @@ use zxcp_ext::Store;
 
 use crate::{
     bridge::{
-        SelectedSource, connect_client, select_sources, source_candidate_label,
-        sources_for_installed,
+        SelectedSource, close_arc_client, connect_client, select_sources, source_candidate_label,
+        sources_for_installed_all,
     },
     config::DATABASE_FILE,
     output::{Failure, failure_for_bridge_error},
@@ -34,18 +34,22 @@ pub(crate) async fn run_manga(
         return Failure::Usage.report(stdout, stderr, "--source must not be empty", json);
     }
     let database = data_dir.join(DATABASE_FILE);
-    let store = match Store::open(&database) {
-        Ok(store) => store,
+    // rusqlite reads run on a blocking worker so a locked database cannot stall the runtime.
+    let prepared = tokio::task::spawn_blocking(move || {
+        let store = Store::open(&database)?;
+        let installed = store.list_installed()?;
+        let declared: Vec<String> = installed
+            .iter()
+            .map(|row| row.extension_lib.clone())
+            .collect();
+        Ok::<_, zxcp_ext::Error>((installed, declared))
+    })
+    .await;
+    let (installed, declared) = match prepared {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(error)) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
         Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
     };
-    let installed = match store.list_installed() {
-        Ok(rows) => rows,
-        Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
-    };
-    let declared: Vec<String> = installed
-        .iter()
-        .map(|row| row.extension_lib.clone())
-        .collect();
     if let Some(version) = declared
         .iter()
         .find(|version| !library_version_supported(version))
@@ -57,20 +61,20 @@ pub(crate) async fn run_manga(
             json,
         );
     }
-    let mut client = match connect_client(factory, declared.first().map(String::as_str), None).await
-    {
-        Ok(client) => client,
+    let client = match connect_client(factory, declared.first().map(String::as_str), None).await {
+        Ok(client) => Arc::new(client),
         Err(error) => {
             return Failure::BridgeUnavailable.report(stdout, stderr, &error.to_string(), json);
         }
     };
     let mut candidates: Vec<SelectedSource> = Vec::new();
-    for record in &installed {
-        let sources = match sources_for_installed(&client, record).await {
+    let listings = sources_for_installed_all(Arc::clone(&client), &installed).await;
+    for (record, listing) in installed.iter().zip(listings) {
+        let sources = match listing {
             Ok(sources) => sources,
             Err(error) if error.is_bridge_failure() => {
                 let message = format!("cannot list sources for {}: {error}", record.package);
-                client.close().await;
+                close_arc_client(client).await;
                 return Failure::BridgeUnavailable.report(stdout, stderr, &message, json);
             }
             Err(error) => {
@@ -94,7 +98,7 @@ pub(crate) async fn run_manga(
     let matches = select_sources(candidates, selector);
     if matches.len() > 1 {
         let candidates: Vec<_> = matches.iter().map(source_candidate_label).collect();
-        client.close().await;
+        close_arc_client(client).await;
         return Failure::Error.report(
             stdout,
             stderr,
@@ -118,7 +122,7 @@ pub(crate) async fn run_manga(
                 Failure::Error,
             ),
         };
-        client.close().await;
+        close_arc_client(client).await;
         return failure.report(stdout, stderr, &message, json);
     };
     let source = &selected.source;
@@ -133,12 +137,12 @@ pub(crate) async fn run_manga(
                 source.name, source.id
             );
             let failure = failure_for_bridge_error(&error);
-            client.close().await;
+            close_arc_client(client).await;
             return failure.report(stdout, stderr, &message, json);
         }
     };
     let code = emit_manga(&update, source.name.as_str(), json, stdout, stderr);
-    client.close().await;
+    close_arc_client(client).await;
     code
 }
 

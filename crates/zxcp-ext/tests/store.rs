@@ -1300,3 +1300,275 @@ fn confirming_an_unknown_repository_is_refused() {
 
     assert!(matches!(error, Error::RepositoryNotFound { .. }));
 }
+
+#[test]
+fn finished_jobs_are_purged_to_the_newest_thousand() {
+    let (_temp_dir, path) = temp_db("purge-finished");
+    let store = Store::open(&path).expect("open database");
+    let unfinished = store
+        .insert_job(
+            "https://series.test/keep-me",
+            "https://series.test/a",
+            "Alpha Source",
+        )
+        .expect("insert unfinished job");
+    let mut finished_ids = Vec::new();
+    for index in 0..1003 {
+        let id = store
+            .insert_job(
+                &format!("https://series.test/done-{index}"),
+                "https://series.test/a",
+                "Alpha Source",
+            )
+            .expect("insert finished job");
+        let token = store
+            .mark_job_downloading(id, "/tmp/staging")
+            .expect("mark downloading");
+        store
+            .finish_job_claimed(id, &token, "/tmp/staging", 1, 1)
+            .expect("finish job");
+        finished_ids.push(id);
+    }
+
+    let kept = store
+        .find_job(unfinished)
+        .expect("read unfinished job")
+        .expect("unfinished job survives the purge");
+    assert_eq!(kept.state, "queued");
+    let present: Vec<i64> = finished_ids
+        .iter()
+        .copied()
+        .filter(|id| store.find_job(*id).expect("read job").is_some())
+        .collect();
+    assert_eq!(present.len(), 1000);
+    assert_eq!(present.first(), finished_ids.get(3));
+    assert_eq!(present.last(), finished_ids.last());
+    assert!(store.find_job(finished_ids[0]).expect("read job").is_none());
+}
+
+#[test]
+fn browse_groups_sources_by_package_within_each_repository() {
+    use zxcp_ext::ExtensionRecord;
+
+    let (_temp_dir, path) = temp_db("browse-grouping");
+    let mut store = Store::open(&path).expect("open database");
+    let source = |package: &str, source_id: i64, name: &str| SourceRecord {
+        package: package.to_owned(),
+        source_id,
+        name: name.to_owned(),
+        language: "en".to_owned(),
+        base_url: "https://source.example.test".to_owned(),
+    };
+    let extension = |package: &str, name: &str| ExtensionRecord {
+        package: package.to_owned(),
+        name: name.to_owned(),
+        version_code: 1,
+        version_name: "1.0".to_owned(),
+        extension_lib: "1.6".to_owned(),
+        jar_url: Some("https://repo.example.test/ext.jar".to_owned()),
+    };
+    let repo_a = Repository {
+        name: "Repo A".to_owned(),
+        ..repository("https://a.example.test/index.pb", FINGERPRINT)
+    };
+    let repo_b = Repository {
+        name: "Repo B".to_owned(),
+        ..repository("https://b.example.test/index.pb", FINGERPRINT)
+    };
+    store
+        .add_repository_with_extensions(
+            &repo_a,
+            &[
+                source("dev.example.one", 11, "One A1"),
+                source("dev.example.one", 12, "One A2"),
+                source("dev.example.two", 21, "Two A1"),
+            ],
+            &[
+                extension("dev.example.one", "One"),
+                extension("dev.example.two", "Two"),
+            ],
+        )
+        .expect("store repo a");
+    store
+        .add_repository_with_extensions(
+            &repo_b,
+            &[source("dev.example.one", 91, "One B1")],
+            &[extension("dev.example.one", "One")],
+        )
+        .expect("store repo b");
+
+    let rows = store.list_browse_extensions(None).expect("browse");
+    let mut by_repo_package: Vec<(String, String, Vec<i64>)> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.repository.clone(),
+                row.package.clone(),
+                row.sources.iter().map(|s| s.source_id).collect(),
+            )
+        })
+        .collect();
+    by_repo_package.sort();
+    assert_eq!(
+        by_repo_package,
+        [
+            (
+                "Repo A".to_owned(),
+                "dev.example.one".to_owned(),
+                vec![11, 12]
+            ),
+            ("Repo A".to_owned(), "dev.example.two".to_owned(), vec![21]),
+            ("Repo B".to_owned(), "dev.example.one".to_owned(), vec![91]),
+        ]
+    );
+}
+
+#[test]
+fn purge_keeps_the_most_recently_finished_jobs_not_the_newest_inserted() {
+    let (_temp_dir, path) = temp_db("purge-finish-order");
+    let store = Store::open(&path).expect("open database");
+    let mut ids = Vec::new();
+    for index in 0..1002 {
+        ids.push(
+            store
+                .insert_job(
+                    &format!("https://series.test/order-{index}"),
+                    "https://series.test/a",
+                    "Alpha Source",
+                )
+                .expect("insert job"),
+        );
+    }
+    // Finish in reverse insertion order: the last inserted job finishes
+    // first, the first inserted finishes last and must survive its purge.
+    for id in ids.iter().rev() {
+        let token = store
+            .mark_job_downloading(*id, "/tmp/staging")
+            .expect("mark downloading");
+        store
+            .finish_job_claimed(*id, &token, "/tmp/staging", 1, 1)
+            .expect("finish job");
+    }
+
+    let last_finished = store
+        .find_job(ids[0])
+        .expect("read job")
+        .expect("most recently finished job survives");
+    assert_eq!(last_finished.state, "downloaded");
+    assert!(
+        store.find_job(ids[1001]).expect("read job").is_none(),
+        "job finished first is purged first"
+    );
+    let present = ids
+        .iter()
+        .copied()
+        .filter(|id| store.find_job(*id).expect("read job").is_some())
+        .count();
+    assert_eq!(present, 1000);
+}
+
+#[test]
+fn a_purge_failure_does_not_roll_back_the_finish() {
+    let (_temp_dir, path) = temp_db("purge-failure");
+    let store = Store::open(&path).expect("open database");
+    // Fill past the retention bound so the next finish must purge a row.
+    for index in 0..1001 {
+        let seeded = store
+            .insert_job(
+                &format!("https://series.test/seed-{index}"),
+                "https://series.test/a",
+                "Alpha Source",
+            )
+            .expect("insert seed job");
+        let seeded_token = store
+            .mark_job_downloading(seeded, "/tmp/staging")
+            .expect("mark seed downloading");
+        store
+            .finish_job_claimed(seeded, &seeded_token, "/tmp/staging", 1, 1)
+            .expect("finish seed job");
+    }
+    let id = store
+        .insert_job(
+            "https://series.test/purge-fails",
+            "https://series.test/a",
+            "Alpha Source",
+        )
+        .expect("insert job");
+    let token = store
+        .mark_job_downloading(id, "/tmp/staging")
+        .expect("mark downloading");
+    {
+        let raw = rusqlite::Connection::open(&path).expect("raw connection");
+        raw.execute_batch(
+            "CREATE TRIGGER fail_purge BEFORE DELETE ON queue
+             BEGIN SELECT RAISE(ABORT, 'purge blocked'); END;",
+        )
+        .expect("install purge-blocking trigger");
+    }
+
+    store
+        .finish_job_claimed(id, &token, "/tmp/staging", 1, 1)
+        .expect("finish succeeds even though the purge is blocked");
+
+    let job = store
+        .find_job(id)
+        .expect("read job")
+        .expect("finished job is recorded");
+    assert_eq!(job.state, "downloaded");
+}
+
+#[test]
+fn purge_orders_pre_upgrade_rows_without_a_finish_time_last() {
+    let (_temp_dir, path) = temp_db("purge-null-finished-at");
+    let store = Store::open(&path).expect("open database");
+    let mut legacy_ids = Vec::new();
+    {
+        let raw = rusqlite::Connection::open(&path).expect("raw connection");
+        for index in 0..1002 {
+            raw.execute(
+                "INSERT INTO queue (chapter_url, manga_url, source, state)
+                 VALUES (?1, 'https://series.test/a', 'Alpha Source', 'downloaded')",
+                rusqlite::params![format!("https://series.test/legacy-{index}")],
+            )
+            .expect("insert legacy downloaded row");
+            legacy_ids.push(raw.last_insert_rowid());
+        }
+    }
+
+    let fresh = store
+        .insert_job(
+            "https://series.test/fresh",
+            "https://series.test/a",
+            "Alpha Source",
+        )
+        .expect("insert fresh job");
+    let token = store
+        .mark_job_downloading(fresh, "/tmp/staging")
+        .expect("mark downloading");
+    store
+        .finish_job_claimed(fresh, &token, "/tmp/staging", 1, 1)
+        .expect("finish fresh job");
+
+    let kept = store
+        .find_job(fresh)
+        .expect("read fresh job")
+        .expect("freshly finished job survives");
+    assert_eq!(kept.state, "downloaded");
+    assert!(
+        store.find_job(legacy_ids[0]).expect("read job").is_none(),
+        "oldest pre-upgrade row (no finish time) purges first"
+    );
+    assert!(
+        store
+            .find_job(*legacy_ids.last().expect("legacy ids"))
+            .expect("read job")
+            .is_some(),
+        "newest pre-upgrade row outranks older ones devoid of a finish time"
+    );
+    let present = legacy_ids
+        .iter()
+        .copied()
+        .filter(|id| store.find_job(*id).expect("read job").is_some())
+        .count();
+    assert_eq!(present, 999);
+}

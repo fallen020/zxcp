@@ -2,7 +2,7 @@
 
 //! Searches installed sources and reports per-source failures beside the results.
 
-use std::{collections::HashSet, io::Write, path::Path};
+use std::{collections::HashSet, io::Write, path::Path, sync::Arc};
 
 use serde_json::json;
 use zxcp_bridge::{SearchFilter, SpawnTransport};
@@ -11,8 +11,8 @@ use zxcp_ext::Store;
 
 use crate::{
     bridge::{
-        SelectedSource, connect_client, select_sources, source_candidate_label,
-        sources_for_installed,
+        SelectedSource, close_arc_client, connect_client, fan_out_bounded, select_sources,
+        source_candidate_label, sources_for_installed_all,
     },
     config::DATABASE_FILE,
     output::Failure,
@@ -147,17 +147,17 @@ pub(crate) async fn run_search(
             json,
         );
     }
-    let mut client = match connect_client(factory, declared.first().map(String::as_str), None).await
-    {
-        Ok(client) => client,
+    let client = match connect_client(factory, declared.first().map(String::as_str), None).await {
+        Ok(client) => Arc::new(client),
         Err(error) => {
             return Failure::BridgeUnavailable.report(stdout, stderr, &error.to_string(), json);
         }
     };
     let mut errors: Vec<SearchError> = Vec::new();
     let mut candidates: Vec<SelectedSource> = Vec::new();
-    for record in &installed {
-        let sources = match sources_for_installed(&client, record).await {
+    let listings = sources_for_installed_all(Arc::clone(&client), &installed).await;
+    for (record, listing) in installed.iter().zip(listings) {
+        let sources = match listing {
             Ok(sources) => sources,
             Err(error) => {
                 let message = format!("cannot list sources for {}: {error}", record.package);
@@ -167,7 +167,7 @@ pub(crate) async fn run_search(
                 });
                 if error.is_bridge_failure() {
                     let details = json!({ "errors": &errors });
-                    client.close().await;
+                    close_arc_client(client).await;
                     return Failure::BridgeUnavailable
                         .report_with_details(stdout, stderr, &message, json, &details);
                 }
@@ -189,7 +189,7 @@ pub(crate) async fn run_search(
         if !errors.is_empty() {
             let message = format!("cannot search: {}", errors[0].message);
             let details = json!({ "errors": &errors });
-            client.close().await;
+            close_arc_client(client).await;
             return Failure::Error.report_with_details(stdout, stderr, &message, json, &details);
         }
         let (message, failure) = match selector {
@@ -204,7 +204,7 @@ pub(crate) async fn run_search(
                 Failure::Error,
             ),
         };
-        client.close().await;
+        close_arc_client(client).await;
         return failure.report(stdout, stderr, &message, json);
     }
     if selector.is_some() && matches.len() > 1 {
@@ -213,24 +213,31 @@ pub(crate) async fn run_search(
             "source is ambiguous; pass --source with one of: {}",
             candidates.join(", ")
         );
-        client.close().await;
+        close_arc_client(client).await;
         return Failure::Error.report(stdout, stderr, &message, json);
     }
     let mut results: Vec<SearchResult> = Vec::new();
     let mut seen_results = HashSet::new();
     let mut succeeded = 0usize;
-    for candidate in &matches {
+    let futures = matches
+        .iter()
+        .map(|candidate| {
+            let client = Arc::clone(&client);
+            let jar_path = candidate.jar_path.clone();
+            let source_id = candidate.source.id.clone();
+            let query = query.to_owned();
+            let filters = filters.clone();
+            async move {
+                client
+                    .get_search_manga(Path::new(&jar_path), &source_id, 1, &query, &filters)
+                    .await
+            }
+        })
+        .collect();
+    let outcomes = fan_out_bounded(futures).await;
+    for (candidate, outcome) in matches.iter().zip(outcomes) {
         let source = &candidate.source;
-        match client
-            .get_search_manga(
-                Path::new(&candidate.jar_path),
-                &source.id,
-                1,
-                query,
-                &filters,
-            )
-            .await
-        {
+        match outcome {
             Ok(page) => {
                 succeeded += 1;
                 for manga in page.mangas {
@@ -258,7 +265,7 @@ pub(crate) async fn run_search(
                     message: message.clone(),
                 });
                 let details = json!({ "errors": &errors });
-                client.close().await;
+                close_arc_client(client).await;
                 return Failure::BridgeUnavailable
                     .report_with_details(stdout, stderr, &message, json, &details);
             }
@@ -274,7 +281,7 @@ pub(crate) async fn run_search(
     }
     if succeeded == 0 {
         let details = json!({ "errors": &errors });
-        client.close().await;
+        close_arc_client(client).await;
         return Failure::Error.report_with_details(
             stdout,
             stderr,
@@ -291,7 +298,7 @@ pub(crate) async fn run_search(
         stdout,
         stderr,
     );
-    client.close().await;
+    close_arc_client(client).await;
     code
 }
 

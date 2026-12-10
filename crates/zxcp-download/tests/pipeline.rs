@@ -20,6 +20,7 @@ use tokio::{
 use zip::ZipArchive;
 use zxcp_download::{
     ChapterFailure, ChapterRequest, JobHandle, PAGE_CONCURRENCY, Retry, download_chapter,
+    page_permits,
 };
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nbytes";
@@ -294,7 +295,10 @@ async fn at_most_five_pages_are_fetched_at_once() {
 
     let mut held = Vec::new();
     for _ in 0..5 {
-        let (_url, release) = received.recv().await.expect("page request");
+        let (_url, release) = tokio::time::timeout(Duration::from_secs(10), received.recv())
+            .await
+            .expect("page request arrives within 10s")
+            .expect("page request");
         held.push(release);
     }
     tokio::task::yield_now().await;
@@ -306,7 +310,10 @@ async fn at_most_five_pages_are_fetched_at_once() {
 
     for _ in 0..3 {
         drop(held.pop().expect("held slot"));
-        let (_url, release) = received.recv().await.expect("page request");
+        let (_url, release) = tokio::time::timeout(Duration::from_secs(10), received.recv())
+            .await
+            .expect("page request arrives within 10s")
+            .expect("page request");
         held.push(release);
     }
     drop(held);
@@ -314,6 +321,112 @@ async fn at_most_five_pages_are_fetched_at_once() {
 
     assert_eq!(peak.load(Ordering::SeqCst), 5);
     assert_eq!(result.pages, 8);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_backoff_does_not_hold_the_page_permit() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let mut chapter = request(root.path());
+    let first_page = "https://series.test/retrying.bin".to_owned();
+    let second_page = "https://series.test/ready.bin".to_owned();
+    chapter.page_urls = vec![first_page.clone(), second_page.clone()];
+    let (starts_tx, mut starts_rx) = mpsc::unbounded_channel::<String>();
+    let first_attempts = Arc::new(AtomicUsize::new(0));
+    let fetch_first_attempts = Arc::clone(&first_attempts);
+    let fetch_first_page = first_page.clone();
+    let fetch = move |url: String, _headers: Vec<(String, String)>| {
+        let starts_tx = starts_tx.clone();
+        let first_attempts = Arc::clone(&fetch_first_attempts);
+        let first_page = fetch_first_page.clone();
+        async move {
+            let label = if url == first_page {
+                let attempt = first_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                format!("{url}#{attempt}")
+            } else {
+                url.clone()
+            };
+            let _ = starts_tx.send(label);
+            if url == first_page && first_attempts.load(Ordering::SeqCst) == 1 {
+                Err("transient failure".to_owned())
+            } else {
+                Ok::<Vec<u8>, String>(PNG.to_vec())
+            }
+        }
+    };
+    let job = RecordingJob::default();
+    let permits = Arc::new(Semaphore::new(1));
+    let task = tokio::spawn(async move {
+        download_chapter(
+            chapter,
+            3,
+            fetch,
+            &job,
+            Retry::new([Duration::from_secs(2)]),
+            permits,
+        )
+        .await
+    });
+
+    let first = starts_rx.recv().await.expect("first page attempt");
+    assert_eq!(first, format!("{first_page}#1"));
+    settle().await;
+    assert_eq!(
+        starts_rx
+            .try_recv()
+            .expect("second page fetches during backoff"),
+        second_page,
+        "a ready page must fetch while the first page backs off"
+    );
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    settle().await;
+    let retried = starts_rx.recv().await.expect("retried page attempt");
+    assert_eq!(retried, format!("{first_page}#2"));
+
+    let result = task
+        .await
+        .expect("task")
+        .expect("download succeeds after retry");
+    assert_eq!(result.pages, 2);
+}
+
+#[test]
+fn a_zero_page_permit_budget_is_clamped_to_one() {
+    assert_eq!(page_permits(0).available_permits(), 1);
+    assert_eq!(page_permits(3).available_permits(), 3);
+}
+
+#[tokio::test]
+async fn a_closed_page_permit_budget_fails_instead_of_hanging() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let chapter = request(root.path());
+    let permits = Arc::new(Semaphore::new(1));
+    permits.close();
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+
+    let failure = tokio::time::timeout(
+        Duration::from_secs(5),
+        download_chapter(
+            chapter,
+            3,
+            fetch,
+            &RecordingJob::default(),
+            Retry::none(),
+            permits,
+        ),
+    )
+    .await
+    .expect("dispatch does not hang on a closed budget")
+    .expect_err("a closed budget fails the chapter");
+
+    assert!(
+        failure.message.contains("page download limit closed"),
+        "unexpected message: {}",
+        failure.message
+    );
+    assert!(!series_dir(root.path()).join("Chapter 012.5.cbz").exists());
 }
 
 #[tokio::test]
@@ -783,9 +896,21 @@ async fn a_manifest_write_failure_fails_before_downloading_more_pages() {
 async fn a_short_page_list_is_rejected_before_publication() {
     let root = tempfile::tempdir().expect("temporary directory");
     let mut chapter = request(root.path());
-    chapter.page_urls = vec!["https://series.test/one.bin".to_owned()];
-    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
-        Err::<Vec<u8>, String>("missing".to_owned())
+    let good = "https://series.test/good.bin".to_owned();
+    let bad = "https://series.test/bad.bin".to_owned();
+    chapter.page_urls = vec![good, bad.clone()];
+    chapter.cover_url = None;
+    chapter.cover_fallback_url = Some("https://series.test/good.bin".to_owned());
+    let failing_url = bad.clone();
+    let fetch = move |url: String, _headers: Vec<(String, String)>| {
+        let failing_url = failing_url.clone();
+        async move {
+            if url == failing_url {
+                Err("missing".to_owned())
+            } else {
+                Ok::<Vec<u8>, String>(PNG.to_vec())
+            }
+        }
     };
     let job = RecordingJob::default();
 
@@ -793,11 +918,11 @@ async fn a_short_page_list_is_rejected_before_publication() {
         .await
         .expect_err("the page count gate fails the chapter");
 
-    assert!(
-        failure.message.contains("page count") || failure.message.contains("failed page"),
-        "unexpected message: {}",
-        failure.message
+    assert_eq!(
+        failure.message,
+        format!("chapter page count incomplete: expected 2, staged 1; failed pages: {bad}")
     );
+    assert_eq!(failure.failed_pages, [bad]);
     assert!(!series_dir(root.path()).join("Chapter 012.5.cbz").exists());
 }
 

@@ -3,12 +3,14 @@
 //! Bridge sessions, handshake and JRE commands, artifact verification, and progress notices.
 
 use std::{
+    future::Future,
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use zxcp_bridge::{
     AssetFetcher, BridgeClient, BridgeError, BridgeSession, CommandProbe, Handshake, JavaSources,
     Notification, SourceInfo, SpawnTransport, install_jre, list_jre, remove_jre, resolve_java,
@@ -178,6 +180,143 @@ pub(crate) async fn sources_for_installed(
     client.list_sources(Path::new(&installed.jar_path)).await
 }
 
+/// At most eight bridge requests run together in one fan-out. The client
+/// dispatches responses by request id and the bridge handles each request
+/// on its own job, so independent calls can overlap.
+pub(crate) const BRIDGE_FANOUT_LIMIT: usize = 8;
+
+/// Runs independent bridge requests together, at most
+/// [`BRIDGE_FANOUT_LIMIT`] at a time, and returns one result per input in
+/// input order.
+///
+/// Fail-fast matches the sequential order: as soon as the earliest
+/// not-yet-returned slot holds a bridge failure, the remaining tasks are
+/// cancelled, awaited to their drop, and that failure is returned without
+/// waiting for sibling work to finish. Awaiting the drop matters: the
+/// cancelled futures hold the caller's client clones, and callers close
+/// the client immediately after this returns.
+/// Non-bridge failures (per-source rejections) never abort siblings.
+/// Slots cancelled by an early abort, and slots whose task panicked,
+/// carry a protocol error naming that cause; callers scan in order and
+/// stop at the bridge failure, so cancelled tail slots stay unreported.
+///
+/// Callers must pass read-only requests only: cancelling a request
+/// mid-flight is safe for list and search calls, and must not be assumed
+/// for anything with side effects.
+pub(crate) async fn fan_out_bounded<T, Fut>(futures: Vec<Fut>) -> Vec<Result<T, BridgeError>>
+where
+    Fut: Future<Output = Result<T, BridgeError>> + Send + 'static,
+    T: Send + 'static,
+{
+    let permits = Arc::new(Semaphore::new(BRIDGE_FANOUT_LIMIT.max(1)));
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, future) in futures.into_iter().enumerate() {
+        let permits = Arc::clone(&permits);
+        tasks.spawn(async move {
+            let Ok(_permit) = permits.acquire_owned().await else {
+                return (
+                    index,
+                    Err(BridgeError::Protocol(
+                        "bridge request cancelled: the shared request limit closed while waiting"
+                            .to_owned(),
+                    )),
+                );
+            };
+            (index, future.await)
+        });
+    }
+    let count = tasks.len();
+    let mut slots: Vec<Option<Result<T, BridgeError>>> = Vec::new();
+    slots.resize_with(count, || None);
+    let mut frontier = 0usize;
+    let mut aborted = false;
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok((index, output)) = joined {
+            slots[index] = Some(output);
+        }
+        // A join error (panic or cancellation) leaves its slot empty; the
+        // empty slot is filled with its cause when results are returned.
+        while frontier < count {
+            enum Step {
+                Advance,
+                Abort,
+                Wait,
+            }
+            let step = match &slots[frontier] {
+                Some(Ok(_)) => Step::Advance,
+                Some(Err(error)) if error.is_bridge_failure() => Step::Abort,
+                Some(Err(_)) => Step::Advance,
+                None => Step::Wait,
+            };
+            match step {
+                Step::Advance => frontier += 1,
+                Step::Abort => {
+                    aborted = true;
+                    break;
+                }
+                Step::Wait => break,
+            }
+        }
+        if aborted {
+            tasks.abort_all();
+            // Drain so aborted tasks drop their futures (and any client
+            // clones they hold) before returning. Aborted bridge requests
+            // are parked on the response await, so this waits only for
+            // cancellation unwind, never for sibling work to finish.
+            while tasks.join_next().await.is_some() {}
+            break;
+        }
+    }
+    slots
+        .into_iter()
+        .map(|slot| match slot {
+            Some(result) => result,
+            None if aborted => Err(BridgeError::Protocol(
+                "bridge request cancelled after an earlier bridge failure in this fan-out"
+                    .to_owned(),
+            )),
+            None => Err(BridgeError::Protocol(
+                "bridge request task did not complete (panicked or was cancelled)".to_owned(),
+            )),
+        })
+        .collect()
+}
+
+/// Lists the sources of every installed extension concurrently within
+/// [`BRIDGE_FANOUT_LIMIT`], preserving installed order in the results.
+pub(crate) async fn sources_for_installed_all(
+    client: Arc<BridgeClient>,
+    installed: &[InstalledExtension],
+) -> Vec<Result<Vec<SourceInfo>, BridgeError>> {
+    let futures = installed
+        .iter()
+        .map(|record| {
+            let client = Arc::clone(&client);
+            let jar_path = record.jar_path.clone();
+            async move { client.list_sources(Path::new(&jar_path)).await }
+        })
+        .collect();
+    fan_out_bounded(futures).await
+}
+
+/// Closes a shared bridge client when this `Arc` is the only clone. When
+/// other clones remain it does nothing: the last drop aborts the reader
+/// task without the full close handshake, and the skip is logged.
+/// `fan_out_bounded` drains aborted tasks before returning, so after a
+/// fan-out no clones from its tasks survive; a skip therefore means a
+/// caller-held clone outside the fan-out.
+pub(crate) async fn close_arc_client(client: Arc<BridgeClient>) {
+    match Arc::try_unwrap(client) {
+        Ok(mut owned) => owned.close().await,
+        Err(_surviving) => {
+            tracing::warn!(
+                "bridge client close skipped: another clone still holds the client; \
+                 its drop will abort the reader without the full close handshake"
+            );
+        }
+    }
+}
+
 /// One source together with its package and artifact.
 #[derive(Clone, Debug)]
 pub(crate) struct SelectedSource {
@@ -313,10 +452,23 @@ pub(crate) fn drain_notifications(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-    use zxcp_bridge::SourceInfo;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
 
-    use super::{Notification, SelectedSource, select_sources, write_notification};
+    use serde_json::json;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex},
+        sync::{Notify, mpsc},
+    };
+    use zxcp_bridge::SourceInfo;
+    use zxcp_ext::store::InstalledExtension;
+
+    use super::{
+        BRIDGE_FANOUT_LIMIT, BridgeClient, Notification, SelectedSource, select_sources,
+        sources_for_installed_all, write_notification,
+    };
 
     fn candidate(package: &str, jar_path: &str, id: &str, name: &str) -> SelectedSource {
         SelectedSource {
@@ -405,5 +557,371 @@ mod tests {
         let mut hidden = Vec::new();
         write_notification(&notice, &mut hidden, true);
         assert!(hidden.is_empty(), "notice leaked with --no-progress");
+    }
+
+    #[tokio::test]
+    async fn source_listing_fans_out_within_the_bound_and_keeps_order() {
+        use std::time::Duration;
+
+        use tokio::sync::Mutex;
+
+        let installed: Vec<InstalledExtension> = (0..BRIDGE_FANOUT_LIMIT + 1)
+            .map(|index| InstalledExtension {
+                package: format!("dev.example.source{index}"),
+                version_code: 1,
+                version_name: "1.0".to_owned(),
+                jar_path: format!("ext-{index}.jar"),
+                signer_fingerprint: String::new(),
+                extension_lib: "1.6".to_owned(),
+            })
+            .collect();
+        let (client_side, bridge_side) = duplex(64 * 1024);
+        let client = Arc::new(BridgeClient::new(
+            Box::new(client_side) as zxcp_bridge::BoxedTransport,
+            None,
+        ));
+        let (arrived_tx, mut arrived_rx) = mpsc::unbounded_channel::<usize>();
+        let released = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(Notify::new());
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (released_bridge, release_bridge, active_bridge, peak_bridge) = (
+            Arc::clone(&released),
+            Arc::clone(&release),
+            Arc::clone(&active),
+            Arc::clone(&peak),
+        );
+        tokio::spawn(async move {
+            let (released, release, active, peak) =
+                (released_bridge, release_bridge, active_bridge, peak_bridge);
+            let (read, write) = tokio::io::split(bridge_side);
+            let writer = Arc::new(Mutex::new(write));
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let Some(id) = message.get("id").cloned() else {
+                    continue;
+                };
+                let arrived_tx = arrived_tx.clone();
+                let released = Arc::clone(&released);
+                let release = Arc::clone(&release);
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                let writer = Arc::clone(&writer);
+                tokio::spawn(async move {
+                    let jar = message["params"]["jarPath"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let index: usize = jar
+                        .trim_start_matches("ext-")
+                        .trim_end_matches(".jar")
+                        .parse()
+                        .unwrap_or(usize::MAX);
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(current, Ordering::SeqCst);
+                    let _ = arrived_tx.send(index);
+                    let notified = release.notified();
+                    tokio::pin!(notified);
+                    let _ = notified.as_mut().enable();
+                    if !released.load(Ordering::SeqCst) {
+                        notified.await;
+                    }
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    let frame = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"sources": [{
+                            "id": format!("10{index}"),
+                            "name": format!("Source {index}"),
+                            "language": "en"
+                        }]},
+                    });
+                    let mut bytes = serde_json::to_vec(&frame).expect("serialize frame");
+                    bytes.push(b'\n');
+                    let mut w = writer.lock().await;
+                    let _ = w.write_all(&bytes).await;
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        let task = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { sources_for_installed_all(client, &installed).await }
+        });
+        let mut seen = Vec::new();
+        for _ in 0..BRIDGE_FANOUT_LIMIT {
+            seen.push(
+                tokio::time::timeout(Duration::from_secs(5), arrived_rx.recv())
+                    .await
+                    .expect("fan-out arrivals within 5s")
+                    .expect("source request arrives"),
+            );
+        }
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(seen.len(), BRIDGE_FANOUT_LIMIT);
+        assert!(
+            arrived_rx.try_recv().is_err(),
+            "a further request started past the fan-out bound: {seen:?}"
+        );
+
+        released.store(true, Ordering::SeqCst);
+        release.notify_waiters();
+        let results = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("fan-out completes within 5s")
+            .expect("fan-out task succeeds");
+        let ids: Vec<String> = results
+            .into_iter()
+            .map(|result| {
+                result
+                    .expect("source listing succeeds")
+                    .into_iter()
+                    .next()
+                    .expect("one source")
+                    .id
+            })
+            .collect();
+        let expected: Vec<String> = (0..BRIDGE_FANOUT_LIMIT + 1)
+            .map(|index| format!("10{index}"))
+            .collect();
+        assert_eq!(ids, expected);
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            BRIDGE_FANOUT_LIMIT,
+            "concurrent in-flight requests at the fake bridge"
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum FrontOutcome {
+        BridgeFailure,
+        Rejected,
+    }
+
+    fn installed_fixture(count: usize) -> Vec<InstalledExtension> {
+        (0..count)
+            .map(|index| InstalledExtension {
+                package: format!("dev.example.source{index}"),
+                version_code: 1,
+                version_name: "1.0".to_owned(),
+                jar_path: format!("ext-{index}.jar"),
+                signer_fingerprint: String::new(),
+                extension_lib: "1.6".to_owned(),
+            })
+            .collect()
+    }
+
+    fn gated_front_bridge(
+        front: FrontOutcome,
+    ) -> (
+        Arc<BridgeClient>,
+        Arc<AtomicBool>,
+        Arc<Notify>,
+        mpsc::UnboundedReceiver<usize>,
+    ) {
+        use tokio::sync::Mutex;
+
+        let (client_side, bridge_side) = duplex(64 * 1024);
+        let client = Arc::new(BridgeClient::new(
+            Box::new(client_side) as zxcp_bridge::BoxedTransport,
+            None,
+        ));
+        let (arrived_tx, arrived_rx) = mpsc::unbounded_channel::<usize>();
+        let released = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(Notify::new());
+        let (released_bridge, release_bridge) = (Arc::clone(&released), Arc::clone(&release));
+        tokio::spawn(async move {
+            let (released, release) = (released_bridge, release_bridge);
+            let (read, write) = tokio::io::split(bridge_side);
+            let writer = Arc::new(Mutex::new(write));
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let Some(id) = message.get("id").cloned() else {
+                    continue;
+                };
+                let arrived_tx = arrived_tx.clone();
+                let released = Arc::clone(&released);
+                let release = Arc::clone(&release);
+                let writer = Arc::clone(&writer);
+                tokio::spawn(async move {
+                    let jar = message["params"]["jarPath"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let index: usize = jar
+                        .trim_start_matches("ext-")
+                        .trim_end_matches(".jar")
+                        .parse()
+                        .unwrap_or(usize::MAX);
+                    let _ = arrived_tx.send(index);
+                    let frame = if index == 0 {
+                        match front {
+                            FrontOutcome::BridgeFailure => json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "result": {"sources": "broken"},
+                            }),
+                            FrontOutcome::Rejected => json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "error": {"code": -32000, "message": "source rejected it"},
+                            }),
+                        }
+                    } else {
+                        let notified = release.notified();
+                        tokio::pin!(notified);
+                        let _ = notified.as_mut().enable();
+                        if !released.load(Ordering::SeqCst) {
+                            notified.await;
+                        }
+                        json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": {"sources": [{
+                                "id": format!("10{index}"),
+                                "name": format!("Source {index}"),
+                                "language": "en"
+                            }]},
+                        })
+                    };
+                    let mut bytes = serde_json::to_vec(&frame).expect("serialize frame");
+                    bytes.push(b'\n');
+                    let mut w = writer.lock().await;
+                    let _ = w.write_all(&bytes).await;
+                    let _ = w.flush().await;
+                });
+            }
+        });
+        (client, released, release, arrived_rx)
+    }
+
+    #[tokio::test]
+    async fn a_bridge_failure_at_the_front_aborts_the_fan_out_early() {
+        use std::time::Duration;
+
+        let installed = installed_fixture(5);
+        let (client, released, release, _arrived_rx) =
+            gated_front_bridge(FrontOutcome::BridgeFailure);
+        let started = tokio::time::Instant::now();
+        let results = tokio::time::timeout(
+            Duration::from_secs(5),
+            sources_for_installed_all(client, &installed),
+        )
+        .await
+        .expect("fan-out returns promptly after a front bridge failure");
+        let elapsed = started.elapsed();
+        release.notify_waiters();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "fan-out waited {elapsed:?} for gated siblings behind a bridge failure"
+        );
+        assert!(
+            !released.load(Ordering::SeqCst),
+            "siblings were still gated when the fan-out returned"
+        );
+        let front = results[0]
+            .as_ref()
+            .expect_err("front slot is the bridge failure");
+        assert!(
+            front.is_bridge_failure(),
+            "front error classifies as a bridge failure: {front}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_front_result_does_not_abort_the_fan_out() {
+        use std::time::Duration;
+
+        let installed = installed_fixture(5);
+        let (client, released, release, mut arrived_rx) =
+            gated_front_bridge(FrontOutcome::Rejected);
+        let task = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { sources_for_installed_all(client, &installed).await }
+        });
+        for _ in 0..4 {
+            tokio::time::timeout(Duration::from_secs(5), arrived_rx.recv())
+                .await
+                .expect("sibling arrives within 5s")
+                .expect("sibling request arrives");
+        }
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !task.is_finished(),
+            "a non-bridge front failure must not abort gated siblings"
+        );
+
+        released.store(true, Ordering::SeqCst);
+        release.notify_waiters();
+        let results = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("fan-out completes within 5s")
+            .expect("fan-out task succeeds");
+        let front = results[0]
+            .as_ref()
+            .expect_err("front slot is the rejection");
+        assert!(
+            !front.is_bridge_failure(),
+            "front error stays a per-source rejection: {front}"
+        );
+        let ids: Vec<String> = results[1..]
+            .iter()
+            .map(|result| {
+                result
+                    .as_ref()
+                    .expect("sibling listing succeeds")
+                    .first()
+                    .expect("one source")
+                    .id
+                    .clone()
+            })
+            .collect();
+        assert_eq!(ids, ["101", "102", "103", "104"]);
+    }
+
+    #[tokio::test]
+    async fn a_fail_fast_abort_releases_client_clones_before_returning() {
+        use std::time::Duration;
+
+        let installed = installed_fixture(5);
+        let (client, released, release, _arrived_rx) =
+            gated_front_bridge(FrontOutcome::BridgeFailure);
+        let retained = Arc::clone(&client);
+        let started = tokio::time::Instant::now();
+        let results = tokio::time::timeout(
+            Duration::from_secs(5),
+            sources_for_installed_all(client, &installed),
+        )
+        .await
+        .expect("fan-out returns promptly after a front bridge failure");
+        let elapsed = started.elapsed();
+        release.notify_waiters();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "fan-out waited {elapsed:?} for gated siblings behind a bridge failure"
+        );
+        assert!(
+            !released.load(Ordering::SeqCst),
+            "siblings were still gated when the fan-out returned"
+        );
+        assert!(
+            results[0]
+                .as_ref()
+                .expect_err("front slot")
+                .is_bridge_failure(),
+            "front error classifies as a bridge failure"
+        );
+        assert!(
+            Arc::try_unwrap(retained).is_ok(),
+            "aborted sibling tasks still hold client clones after the fan-out returned"
+        );
     }
 }

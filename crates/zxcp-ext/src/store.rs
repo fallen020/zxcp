@@ -114,6 +114,12 @@ const MIGRATIONS_SLICE: &[M<'static>] = &[
                GROUP BY chapter_url, source
            );",
     ),
+    M::up(
+        "ALTER TABLE queue ADD COLUMN finished_at INTEGER;
+         CREATE INDEX index_extensions_package ON index_extensions(package);
+         CREATE INDEX queue_state_chapter
+             ON queue (state, chapter_url, source_id, jar_path);",
+    ),
 ];
 const MIGRATIONS: Migrations<'static> = Migrations::from_slice(MIGRATIONS_SLICE);
 const LOWER_FUNCTION: &str = "zxcp_lower";
@@ -235,6 +241,13 @@ pub struct Store {
 // refresh_job_claim; expiry frees only jobs whose owner stopped refreshing.
 const CLAIM_LEASE_SECS: i64 = 1_800;
 
+/// Downloaded rows kept, newest by finish time first, so a later run can
+/// resume from the staging of a recently finished job
+/// (`find_latest_job_staging`). Older downloaded rows are deleted when a
+/// job finishes; queued, downloading, and error rows are never purged
+/// here, so only the downloaded subset stays bounded.
+const FINISHED_JOB_RETENTION: i64 = 1000;
+
 fn warn_missing_jar(package: &str, jar_path: &str) {
     use std::sync::{Mutex, OnceLock};
 
@@ -303,6 +316,14 @@ fn damaged(path: &Path, detail: String) -> Error {
 
 pub(crate) fn canonical_or_self(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn unix_now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 fn unix_now_secs() -> i64 {
@@ -1142,20 +1163,17 @@ impl Store {
         })?;
 
         let mut extensions = Vec::new();
-        let mut sources_by_repo: HashMap<String, Vec<SourceRecord>> = HashMap::new();
+        let mut sources_by_repo: HashMap<String, HashMap<String, Vec<SourceRecord>>> =
+            HashMap::new();
         for row in rows {
             let (mut extension, extension_lib, jar_url, index_url) = row?;
-            let sources = if let Some(sources) = sources_by_repo.get(&index_url) {
-                sources
+            let grouped = if let Some(grouped) = sources_by_repo.get(&index_url) {
+                grouped
             } else {
-                let sources = self.list_sources(&index_url)?;
-                sources_by_repo.entry(index_url).or_insert(sources)
+                let grouped = group_sources_by_package(self.list_sources(&index_url)?);
+                sources_by_repo.entry(index_url).or_insert(grouped)
             };
-            extension.sources = sources
-                .iter()
-                .filter(|source| source.package == extension.package)
-                .cloned()
-                .collect();
+            extension.sources = grouped.get(&extension.package).cloned().unwrap_or_default();
             extension.language = common_language(
                 extension
                     .sources
@@ -1355,11 +1373,13 @@ impl Store {
         downloaded_pages: i64,
         error: Option<&str>,
     ) -> Result<()> {
-        self.transact(|connection| {
+        let finished_at = (state == "downloaded").then(unix_now_millis);
+        let result = self.transact(|connection| {
             let updated = connection.execute(
-                "UPDATE queue SET state = ?2, claim_token = NULL, claimed_at = NULL
+                "UPDATE queue SET state = ?2, claim_token = NULL, claimed_at = NULL,
+                    finished_at = ?4
                  WHERE id = ?1 AND claim_token IS ?3",
-                params![job_id, state, claim_token],
+                params![job_id, state, claim_token, finished_at],
             )?;
             if updated == 0 {
                 let exists: Option<i64> = connection
@@ -1387,7 +1407,25 @@ impl Store {
                 params![job_id, staging_path, total_pages, downloaded_pages, error],
             )?;
             Ok(())
-        })
+        });
+        // Purge after the finish commits, best-effort: a purge failure
+        // must never roll back a completed download record.
+        if result.is_ok()
+            && state == "downloaded"
+            && let Err(error) = self.connection.execute(
+                "DELETE FROM queue
+                 WHERE state = 'downloaded'
+                   AND id NOT IN (
+                       SELECT id FROM queue
+                       WHERE state = 'downloaded'
+                       ORDER BY finished_at DESC, id DESC LIMIT ?1
+                   )",
+                params![FINISHED_JOB_RETENTION],
+            )
+        {
+            eprintln!("warning: could not purge old finished jobs: {error}");
+        }
+        result
     }
 
     /// Reads one queued job with its persisted download details.
@@ -1484,6 +1522,19 @@ impl Store {
             .map_err(Error::from)
             .map(std::option::Option::flatten)
     }
+}
+
+fn group_sources_by_package(sources: Vec<SourceRecord>) -> HashMap<String, Vec<SourceRecord>> {
+    let mut grouped: HashMap<String, Vec<SourceRecord>> = HashMap::new();
+    for source in sources {
+        match grouped.get_mut(&source.package) {
+            Some(group) => group.push(source),
+            None => {
+                grouped.insert(source.package.clone(), vec![source]);
+            }
+        }
+    }
+    grouped
 }
 
 fn job_from_row(row: &Row<'_>) -> rusqlite::Result<DownloadJob> {
