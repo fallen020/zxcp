@@ -67,7 +67,7 @@ fn global_args() -> [Arg; 8] {
             .long("config")
             .global(true)
             .value_name("FILE")
-            .help("Read settings from this JSON file"),
+            .help("Read settings from this JSON file; an explicit --data-dir overrides its data_dir and the file is still validated"),
     ]
 }
 
@@ -75,7 +75,7 @@ fn source_selector() -> Arg {
     Arg::new("source")
         .long("source")
         .value_name("SOURCE")
-        .help("Source id or name, needed when the URL is ambiguous")
+        .help("Source id or name, or PACKAGE:SOURCE_ID, needed when the URL is ambiguous")
 }
 
 fn command_tree() -> Command {
@@ -83,7 +83,7 @@ fn command_tree() -> Command {
         .version(env!("CARGO_PKG_VERSION"))
         .about("CLI downloader for comics")
         .long_about(format!(
-            "CLI downloader for comics. Bridge requests time out after {} seconds and Java version probes time out after {} seconds.",
+            "CLI downloader for comics. Bridge requests time out after {} seconds and Java version probes time out after {} seconds. Exit codes: 0 success, 1 general error, 2 usage error, 3 partial download (mixed outcome), 4 confirmation required, 5 bridge unavailable or incompatible. Relative --config and --data-dir paths resolve against the current working directory.",
             zxcp_bridge::BRIDGE_REQUEST_TIMEOUT.as_secs(),
             zxcp_bridge::JAVA_PROBE_TIMEOUT.as_secs()
         ))
@@ -120,10 +120,14 @@ fn repo_command() -> Command {
         .subcommand(
             Command::new("remove")
                 .about("Remove a configured repository")
+                .arg(Arg::new("name").value_name("NAME").help(
+                    "Name of the repository to remove; with --url it must match that repository",
+                ))
                 .arg(
-                    Arg::new("name")
-                        .value_name("NAME")
-                        .help("Name of the repository to remove"),
+                    Arg::new("url")
+                        .long("url")
+                        .value_name("INDEX_URL")
+                        .help("Index URL (or base URL) of one repository to remove"),
                 ),
         )
 }

@@ -6,17 +6,14 @@ use std::{fs, io::Write, path::Path, sync::Arc};
 
 use serde_json::{Value, json};
 use zxcp_bridge::{SourceInfo, SpawnTransport};
-use zxcp_core::{EXIT_BRIDGE_UNAVAILABLE, EXIT_TRUST_CONFIRMATION_REQUIRED};
 use zxcp_ext::{BrowseExtension, Store, install as ext_install};
 
 use crate::{
     bridge::{connect_client, sources_for_installed, verify_artifact_with},
     cli::ExtCommand,
     config::DATABASE_FILE,
-    confirmation::{
-        Confirmation, confirm_prompt, identity_confirmed, is_trust_error, trust_details,
-    },
-    output::{report_to, report_with_details},
+    confirmation::{Confirmation, confirm_prompt, identity_confirmed},
+    output::{Failure, failure_for_bridge_error, failure_for_ext_error, report_ext_error},
 };
 
 pub(crate) async fn run_ext_info(
@@ -27,37 +24,31 @@ pub(crate) async fn run_ext_info(
     stdout: &mut (dyn Write + Send),
     stderr: &mut (dyn Write + Send),
 ) -> i32 {
+    if package.trim().is_empty() {
+        return Failure::Usage.report(stdout, stderr, "package must not be empty", json);
+    }
     let database = data_dir.join(DATABASE_FILE);
     let store = match Store::open(&database) {
         Ok(store) => store,
-        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
     };
     let installed = match store.find_installed(package) {
         Ok(Some(row)) => row,
         Ok(None) => {
-            return report_to(
+            return Failure::Error.report(
                 stdout,
                 stderr,
                 &format!("extension is not installed: {package}"),
                 json,
-                1,
-                "error",
             );
         }
-        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
     };
     let declared = (!installed.extension_lib.is_empty()).then(|| installed.extension_lib.clone());
     let mut client = match connect_client(factory, declared.as_deref(), None).await {
         Ok(client) => client,
         Err(error) => {
-            return report_to(
-                stdout,
-                stderr,
-                &error.to_string(),
-                json,
-                EXIT_BRIDGE_UNAVAILABLE,
-                "bridge_unavailable",
-            );
+            return Failure::BridgeUnavailable.report(stdout, stderr, &error.to_string(), json);
         }
     };
     let sources = match sources_for_installed(&client, &installed).await {
@@ -67,13 +58,9 @@ pub(crate) async fn run_ext_info(
                 "cannot list sources for {package} ({}): {error}",
                 installed.jar_path
             );
-            let (code, error_code) = if error.is_bridge_failure() {
-                (EXIT_BRIDGE_UNAVAILABLE, "bridge_unavailable")
-            } else {
-                (1, "error")
-            };
+            let failure = failure_for_bridge_error(&error);
             client.close().await;
-            return report_to(stdout, stderr, &message, json, code, error_code);
+            return failure.report(stdout, stderr, &message, json);
         }
     };
     let code = emit_sources(package, &sources, json, stdout, stderr);
@@ -126,7 +113,7 @@ fn emit_sources(
     };
     match written {
         Ok(()) => 0,
-        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => Failure::Error.report_write_failure(stderr, &error.to_string(), json),
     }
 }
 
@@ -139,7 +126,7 @@ pub(crate) fn run_ext(
     stderr: &mut (dyn Write + Send),
 ) -> i32 {
     if let Err(error) = fs::create_dir_all(data_dir) {
-        return report_to(stdout, stderr, &error.to_string(), json, 1, "error");
+        return Failure::Error.report(stdout, stderr, &error.to_string(), json);
     }
     let database = data_dir.join(DATABASE_FILE);
     let outcome = Store::open(&database).and_then(|store| match action {
@@ -163,7 +150,7 @@ pub(crate) fn run_ext(
             let human = browse_human(&rows);
             emit_browse(&data, &human, json, quiet, stdout, stderr)
         }
-        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => Failure::Error.report(stdout, stderr, &error.to_string(), json),
     }
 }
 
@@ -183,8 +170,11 @@ pub(crate) async fn run_install(
 ) -> i32 {
     let json = options.json;
     let yes = options.yes;
+    if package.trim().is_empty() {
+        return Failure::Usage.report(stdout, stderr, "package must not be empty", json);
+    }
     if let Err(error) = tokio::fs::create_dir_all(data_dir).await {
-        return report_to(stdout, stderr, &error.to_string(), json, 1, "error");
+        return Failure::Error.report(stdout, stderr, &error.to_string(), json);
     }
     let database = data_dir.join(DATABASE_FILE);
     let prepare_dir = data_dir.to_path_buf();
@@ -199,8 +189,8 @@ pub(crate) async fn run_install(
         Ok(Ok(ext_install::Preparation::AlreadyInstalled(row))) => {
             return emit_install(&ext_install::outcome(&row, true), json, stdout, stderr);
         }
-        Ok(Err(error)) => return report_install_error(&error, json, stdout, stderr),
-        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Ok(Err(error)) => return report_ext_error(&error, None, json, stdout, stderr),
+        Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
     };
 
     let verification = verify_artifact_with(factory, &pending.staging_path).await;
@@ -212,18 +202,14 @@ pub(crate) async fn run_install(
                 pending.staging_path.display()
             );
             discard_pending(pending).await;
-            let (code, error_code) = if error.is_bridge_failure() {
-                (EXIT_BRIDGE_UNAVAILABLE, "bridge_unavailable")
-            } else {
-                (1, "error")
-            };
-            return report_to(stdout, stderr, &message, json, code, error_code);
+            let failure = failure_for_bridge_error(&error);
+            return failure.report(stdout, stderr, &message, json);
         }
     };
 
     let fingerprint = match ext_install::select_signer(&pending.repository.signing_key, &digests) {
         Ok(fingerprint) => fingerprint,
-        Err(error) if is_trust_error(&error) => {
+        Err(error) if failure_for_ext_error(&error) == Failure::TrustConfirmationRequired => {
             let proposed = match &error {
                 zxcp_ext::Error::FingerprintChanged { actual, .. } => actual.clone(),
                 _ => digests.first().cloned().unwrap_or_default(),
@@ -232,12 +218,12 @@ pub(crate) async fn run_install(
                 proposed
             } else {
                 discard_pending(pending).await;
-                return report_install_error(&error, json, stdout, stderr);
+                return report_ext_error(&error, None, json, stdout, stderr);
             }
         }
         Err(error) => {
             discard_pending(pending).await;
-            return report_install_error(&error, json, stdout, stderr);
+            return report_ext_error(&error, None, json, stdout, stderr);
         }
     };
 
@@ -247,10 +233,10 @@ pub(crate) async fn run_install(
             .await;
     match outcome {
         Ok(Ok(installed)) => emit_install(&installed, json, stdout, stderr),
-        Ok(Err(error)) => report_install_error(&error, json, stdout, stderr),
+        Ok(Err(error)) => report_ext_error(&error, None, json, stdout, stderr),
         Err(error) => {
             discard_pending(cleanup).await;
-            report_to(stdout, stderr, &error.to_string(), json, 1, "error")
+            Failure::Error.report(stdout, stderr, &error.to_string(), json)
         }
     }
 }
@@ -264,8 +250,11 @@ pub(crate) async fn run_ext_remove(
     stderr: &mut (dyn Write + Send),
     confirmation: &Arc<Confirmation>,
 ) -> i32 {
+    if package.trim().is_empty() {
+        return Failure::Usage.report(stdout, stderr, "package must not be empty", json);
+    }
     if let Err(error) = tokio::fs::create_dir_all(data_dir).await {
-        return report_to(stdout, stderr, &error.to_string(), json, 1, "error");
+        return Failure::Error.report(stdout, stderr, &error.to_string(), json);
     }
     let database = data_dir.join(DATABASE_FILE);
     let remove_database = database.clone();
@@ -281,18 +270,16 @@ pub(crate) async fn run_ext_remove(
     .await
     {
         Ok(Ok(installed)) => installed,
-        Ok(Err(error)) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
-        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Ok(Err(error)) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
+        Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
     };
     let prompt = format!("remove installed extension {package}? [y/N]");
     if !confirm_prompt(&prompt, yes, stderr, confirmation).await {
-        return report_with_details(
+        return Failure::ConfirmationRequired.report_with_details(
             stdout,
             stderr,
-            "removal needs confirmation",
+            "removal needs confirmation; pass --yes or answer y at the prompt to confirm",
             json,
-            1,
-            "error",
             &json!({ "package": package }),
         );
     }
@@ -322,8 +309,8 @@ pub(crate) async fn run_ext_remove(
     .await;
     let installed = match removed {
         Ok(Ok(installed)) => installed,
-        Ok(Err(error)) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
-        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Ok(Err(error)) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
+        Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
     };
     let data = json!({
         "ok": true,
@@ -339,7 +326,7 @@ pub(crate) async fn run_ext_remove(
     };
     match written {
         Ok(()) => 0,
-        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => Failure::Error.report_write_failure(stderr, &error.to_string(), json),
     }
 }
 
@@ -380,28 +367,7 @@ fn emit_install(
     };
     match written {
         Ok(()) => 0,
-        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
-    }
-}
-
-fn report_install_error(
-    error: &zxcp_ext::Error,
-    json: bool,
-    stdout: &mut (dyn Write + Send),
-    stderr: &mut (dyn Write + Send),
-) -> i32 {
-    if is_trust_error(error) {
-        report_with_details(
-            stdout,
-            stderr,
-            &error.to_string(),
-            json,
-            EXIT_TRUST_CONFIRMATION_REQUIRED,
-            "trust_confirmation_required",
-            &trust_details(error),
-        )
-    } else {
-        report_to(stdout, stderr, &error.to_string(), json, 1, "error")
+        Err(error) => Failure::Error.report_write_failure(stderr, &error.to_string(), json),
     }
 }
 
@@ -494,6 +460,6 @@ fn emit_browse(
     };
     match written {
         Ok(()) => 0,
-        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => Failure::Error.report_write_failure(stderr, &error.to_string(), json),
     }
 }

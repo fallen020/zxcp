@@ -37,6 +37,9 @@ pub const EXIT_SUCCESS: i32 = 0;
 /// Exit code returned when a command fails without a more specific code.
 pub const EXIT_ERROR: i32 = 1;
 
+/// Exit code returned when the invocation itself is invalid.
+pub const EXIT_USAGE: i32 = 2;
+
 /// Exit code returned when at least one Chapter succeeded and at least one failed.
 pub const EXIT_PARTIAL_DOWNLOAD: i32 = 3;
 
@@ -107,6 +110,7 @@ mod tests {
     fn success_and_error_exit_codes_are_zero_and_one() {
         assert_eq!(EXIT_SUCCESS, 0);
         assert_eq!(EXIT_ERROR, 1);
+        assert_eq!(EXIT_USAGE, 2);
     }
 
     #[test]

@@ -30,13 +30,14 @@ use zxcp_cli::{
 use zxcp_core::{EXIT_BRIDGE_UNAVAILABLE, EXIT_TRUST_CONFIRMATION_REQUIRED};
 use zxcp_ext::{
     ExtensionRecord, Repository, Store,
-    index::{Extension, ExtensionList, Index, Resources},
+    index::{Extension, ExtensionList, Index, Resources, Source},
     store::InstalledExtension,
 };
 
 const FINGERPRINT: &str = "9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d671a5a75d4da2";
 const OTHER: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const NOT_GZIP: &[u8] = include_bytes!("../../zxcp-ext/tests/fixtures/index-not-gzip.bin");
+const NO_KEY: &[u8] = include_bytes!("../../zxcp-ext/tests/fixtures/index-no-signing-key.pb.gz");
 
 fn test_dir(name: &str) -> tempfile::TempDir {
     common::test_dir(&format!("cli-update-{name}"))
@@ -325,10 +326,83 @@ fn repo_remove(data_dir: &Path, name: &str, json: bool, yes: bool) -> Cli {
         config: None,
         command: Command::Repo {
             action: RepoCommand::Remove {
-                name: name.to_owned(),
+                name: Some(name.to_owned()),
+                url: None,
             },
         },
     }
+}
+
+fn repo_remove_url(data_dir: &Path, url: &str, json: bool, yes: bool) -> Cli {
+    Cli {
+        json,
+        yes,
+        data_dir: Some(data_dir.to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
+        command: Command::Repo {
+            action: RepoCommand::Remove {
+                name: None,
+                url: Some(url.to_owned()),
+            },
+        },
+    }
+}
+
+fn repo_add_cli(data_dir: &Path, url: &str, json: bool, yes: bool) -> Cli {
+    Cli {
+        json,
+        yes,
+        data_dir: Some(data_dir.to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
+        command: Command::Repo {
+            action: RepoCommand::Add {
+                url: url.to_owned(),
+            },
+        },
+    }
+}
+
+fn index_with_sources(key: &str, sources: &[(&str, &str, &str)]) -> Vec<u8> {
+    // One extension alpha carrying the given (id, name, base_url) sources.
+    let extension = Extension {
+        name: "Alpha Name".to_owned(),
+        package_name: "dev.example.alpha".to_owned(),
+        extension_lib: "1.6".to_owned(),
+        version_code: 1,
+        version_name: "1.6.1".to_owned(),
+        sources: sources
+            .iter()
+            .map(|(id, name, base_url)| Source {
+                id: id.parse().expect("numeric source id"),
+                name: (*name).to_owned(),
+                language: "en".to_owned(),
+                home_url: (*base_url).to_owned(),
+                ..Source::default()
+            })
+            .collect(),
+        ..Extension::default()
+    };
+    let index = Index {
+        name: "Comic Repository".to_owned(),
+        signing_key: key.to_owned(),
+        extension_list: Some(ExtensionList {
+            extensions: vec![extension],
+        }),
+        ..Index::default()
+    };
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder
+        .write_all(&index.encode_to_vec())
+        .expect("encode index");
+    encoder.finish().expect("finish index")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -656,9 +730,9 @@ fn a_repository_removal_without_a_tty_fails_instead_of_hanging() {
         .output()
         .expect("run repo remove");
 
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(EXIT_TRUST_CONFIRMATION_REQUIRED));
     let error: Value = serde_json::from_slice(&output.stdout).expect("stdout is one JSON object");
-    assert_eq!(error["code"], "error");
+    assert_eq!(error["code"], "confirmation_required");
     let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(store.list_repositories().expect("list").len(), 1);
 }
@@ -705,7 +779,7 @@ async fn a_quiet_interactive_removal_declines_without_asking() {
 
     let (code, stdout, stderr) = dispatch(cli, confirmation).await;
 
-    assert_eq!(code, 1, "stderr: {stderr}");
+    assert_eq!(code, EXIT_TRUST_CONFIRMATION_REQUIRED, "stderr: {stderr}");
     assert_eq!(
         called.load(Ordering::SeqCst),
         0,
@@ -713,7 +787,7 @@ async fn a_quiet_interactive_removal_declines_without_asking() {
     );
     let error = parse_json(&stdout);
     assert_eq!(error["ok"], false);
-    assert_eq!(error["code"], "error");
+    assert_eq!(error["code"], "confirmation_required");
     let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(store.list_repositories().expect("list").len(), 1);
 }
@@ -756,7 +830,10 @@ async fn removing_a_repository_keeps_installed_extensions_after_confirmation() {
         no_confirmation(),
     )
     .await;
-    assert_eq!(declined, 1, "stderr: {stderr}");
+    assert_eq!(
+        declined, EXIT_TRUST_CONFIRMATION_REQUIRED,
+        "stderr: {stderr}"
+    );
     assert!(stderr.contains("installed"), "stderr: {stderr}");
     let (accepted, stdout, stderr) = dispatch(
         repo_remove(dir.path(), "Comic Repository", true, false),
@@ -765,7 +842,8 @@ async fn removing_a_repository_keeps_installed_extensions_after_confirmation() {
     .await;
     assert_eq!(accepted, 0, "stderr: {stderr}");
     let data = parse_json(&stdout);
-    assert_eq!(data["removedInstalledExtensions"], 1);
+    assert_eq!(data["keptInstalledExtensions"], 1);
+    assert_eq!(data["removedInstalledExtensions"], 0);
     let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(
         store.list_repositories().expect("list"),
@@ -909,6 +987,74 @@ async fn an_index_lookup_database_error_is_reported_instead_of_not_indexed() {
     assert!(
         !combined.contains("no index entry"),
         "database error was hidden as not indexed: {combined}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ext_update_without_a_package_or_all_is_a_usage_error_without_a_store_write() {
+    for (name, package, all) in [
+        ("neither", None, false),
+        ("both", Some("dev.example.alpha"), true),
+        ("empty-package", Some(""), false),
+    ] {
+        let dir = test_dir(&format!("update-usage-{name}"));
+        let (code, stdout, stderr) = dispatch(
+            ext_update(dir.path(), package, all, true, false),
+            no_confirmation(),
+        )
+        .await;
+
+        assert_eq!(code, 2, "{name}: stderr: {stderr}, stdout: {stdout}");
+        let error = parse_json(&stdout);
+        assert_eq!(error["code"], "usage", "{name}");
+        assert_eq!(error["ok"], false, "{name}");
+        assert!(
+            !dir.path().join("zxcp.sqlite3").exists(),
+            "{name}: validation created a store"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_error_during_the_update_scan_aborts_the_whole_scan() {
+    // A database error while scanning update targets aborts the scan, so a
+    // damaged store is not reported as a per-package outcome.
+    let dir = test_dir("scan-db-abort");
+    seed_catalog(
+        dir.path(),
+        &[extension("dev.example.alpha", 106_002, "1.6", None)],
+    );
+    let alpha_jar = dir.path().join("extensions/alpha.jar");
+    let beta_jar = dir.path().join("extensions/beta.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &alpha_jar);
+    seed_installed(dir.path(), "dev.example.beta", 106_001, "1.6", &beta_jar);
+    rusqlite::Connection::open(dir.path().join("zxcp.sqlite3"))
+        .expect("open database")
+        .execute_batch("DROP TABLE index_extensions;")
+        .expect("drop index table");
+
+    let (code, stdout, stderr) = dispatch(
+        ext_update(dir.path(), None, true, true, false),
+        no_confirmation(),
+    )
+    .await;
+
+    assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
+    let error = parse_json(&stdout);
+    assert_eq!(error["code"], "error");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("database error")),
+        "error: {error}"
+    );
+    assert_eq!(
+        installed_row(dir.path(), "dev.example.alpha").version_code,
+        106_001
+    );
+    assert_eq!(
+        installed_row(dir.path(), "dev.example.beta").version_code,
+        106_001
     );
 }
 
@@ -1122,9 +1268,9 @@ async fn a_different_signer_is_refused_even_with_yes() {
     .await;
     server.abort();
 
-    assert_eq!(code, 1, "stderr: {stderr}");
+    assert_eq!(code, EXIT_TRUST_CONFIRMATION_REQUIRED, "stderr: {stderr}");
     let data = parse_json(&stdout);
-    assert_eq!(data["code"], "error");
+    assert_eq!(data["code"], "trust_confirmation_required");
     assert_eq!(data["details"]["results"][0]["ok"], false);
     assert!(
         data["details"]["results"][0]["message"]
@@ -1266,9 +1412,9 @@ async fn an_injected_confirmation_declines_extension_removal() {
     )
     .await;
 
-    assert_eq!(code, 1, "stderr: {stderr}");
+    assert_eq!(code, EXIT_TRUST_CONFIRMATION_REQUIRED, "stderr: {stderr}");
     let error = parse_json(&stdout);
-    assert_eq!(error["code"], "error");
+    assert_eq!(error["code"], "confirmation_required");
     assert_eq!(error["details"]["package"], "dev.example.alpha");
     assert!(
         stderr.contains("remove installed extension"),
@@ -1293,9 +1439,9 @@ fn extension_removal_without_a_tty_fails_instead_of_hanging() {
         .output()
         .expect("run ext remove");
 
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(EXIT_TRUST_CONFIRMATION_REQUIRED));
     let error: Value = serde_json::from_slice(&output.stdout).expect("stdout is one JSON object");
-    assert_eq!(error["code"], "error");
+    assert_eq!(error["code"], "confirmation_required");
     assert!(String::from_utf8_lossy(&output.stderr).contains("remove installed extension"));
     assert!(jar.exists());
 }
@@ -1391,6 +1537,351 @@ async fn a_rotated_key_between_confirmation_and_storage_is_not_fetched_twice() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_update_diff_includes_source_changes() {
+    let old = index_with_sources(FINGERPRINT, &[("1", "Alpha", "https://alpha.test")]);
+    let new = index_with_sources(
+        FINGERPRINT,
+        &[
+            ("1", "Alpha Renamed", "https://alpha.test"),
+            ("2", "Beta", "https://beta.test"),
+        ],
+    );
+    let (url, server) = serve_indices(vec![old, new]).await;
+    let dir = test_dir("source-diff");
+    assert_eq!(add_repo(dir.path(), &url).await, 0);
+
+    let (code, stdout, stderr) =
+        dispatch(repo_update(dir.path(), true, false), no_confirmation()).await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let row = &parse_json(&stdout)["repositories"][0];
+    assert_eq!(row["sourcesAdded"], json!(["dev.example.alpha/2"]));
+    assert_eq!(row["sourcesRemoved"], json!([]));
+    assert_eq!(row["sourcesChanged"], json!(["dev.example.alpha/1"]));
+    assert!(stderr.contains("sources added 1"), "stderr: {stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_add_yes_confirms_a_changed_fingerprint_and_prints_the_pin() {
+    let old = index_bytes(FINGERPRINT, &[("dev.example.alpha", 1, "1.6", None)]);
+    let changed = index_bytes(OTHER, &[("dev.example.alpha", 2, "1.6", None)]);
+    let (url, server) = serve_indices(vec![old, changed]).await;
+    let dir = test_dir("add-yes-changed");
+    assert_eq!(add_repo(dir.path(), &url).await, 0);
+
+    let (code, stdout, stderr) = dispatch(
+        repo_add_cli(dir.path(), &url, false, true),
+        no_confirmation(),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert!(
+        stdout.contains(OTHER),
+        "human output omits the pin: {stdout}"
+    );
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    assert_eq!(
+        store
+            .find_repository(&url)
+            .expect("find repository")
+            .expect("repository exists")
+            .signing_key,
+        OTHER
+    );
+    assert_eq!(
+        store.list_indexed_by_repository(&url).expect("index rows")[0].version_code,
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_add_prompt_confirms_a_changed_fingerprint() {
+    let old = index_bytes(FINGERPRINT, &[("dev.example.alpha", 1, "1.6", None)]);
+    let changed = index_bytes(OTHER, &[("dev.example.alpha", 2, "1.6", None)]);
+    let (url, server) = serve_indices(vec![old, changed]).await;
+    let dir = test_dir("add-prompt-changed");
+    assert_eq!(add_repo(dir.path(), &url).await, 0);
+
+    let (code, stdout, stderr) = dispatch(
+        repo_add_cli(dir.path(), &url, true, false),
+        Box::new(|prompt| {
+            assert!(prompt.contains(OTHER), "prompt: {prompt}");
+            true
+        }),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse_json(&stdout);
+    assert_eq!(data["repository"]["fingerprint"], OTHER);
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    assert_eq!(
+        store
+            .find_repository(&url)
+            .expect("find repository")
+            .expect("repository exists")
+            .signing_key,
+        OTHER
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_update_after_signing_key_removal_is_a_trust_failure_with_details() {
+    let old = index_bytes(FINGERPRINT, &[("dev.example.alpha", 1, "1.6", None)]);
+    let (url, server) = serve_indices(vec![old, NO_KEY.to_vec()]).await;
+    let dir = test_dir("update-key-removed");
+    assert_eq!(add_repo(dir.path(), &url).await, 0);
+
+    let (code, stdout, stderr) =
+        dispatch(repo_update(dir.path(), true, false), no_confirmation()).await;
+    server.abort();
+
+    assert_eq!(code, EXIT_TRUST_CONFIRMATION_REQUIRED, "stderr: {stderr}");
+    let error = parse_json(&stdout);
+    assert_eq!(error["code"], "trust_confirmation_required");
+    assert_eq!(error["details"]["pinnedFingerprint"], FINGERPRINT);
+    assert_eq!(error["details"]["candidateFingerprint"], "NO_SIGNING_KEY");
+    assert!(
+        error["details"]["repositories"].is_array(),
+        "details: {error}"
+    );
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    assert_eq!(
+        store
+            .find_repository(&url)
+            .expect("find repository")
+            .expect("repository exists")
+            .signing_key,
+        FINGERPRINT
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_cannot_overwrite_a_pin_changed_while_the_prompt_was_open() {
+    let third = "2222222222222222222222222222222222222222222222222222222222222222";
+    let old = index_bytes(FINGERPRINT, &[("dev.example.alpha", 1, "1.6", None)]);
+    let changed = index_bytes(OTHER, &[("dev.example.alpha", 2, "1.6", None)]);
+    let (url, server) = serve_indices(vec![old, changed]).await;
+    let dir = test_dir("prompt-pin-moved");
+    assert_eq!(add_repo(dir.path(), &url).await, 0);
+    let database = dir.path().join("zxcp.sqlite3");
+    let moved_pin = third.to_owned();
+    let callback_url = url.clone();
+    let confirmation: Confirmation = Box::new(move |_prompt| {
+        // Another run re-pins the repository while this prompt is open.
+        let connection = rusqlite::Connection::open(&database).expect("open database");
+        connection
+            .execute(
+                "UPDATE repos SET signing_key = ?1 WHERE index_url = ?2",
+                rusqlite::params![moved_pin, callback_url],
+            )
+            .expect("move pin");
+        true
+    });
+
+    let (code, stdout, stderr) = dispatch(repo_update(dir.path(), true, false), confirmation).await;
+    server.abort();
+
+    assert_eq!(code, EXIT_TRUST_CONFIRMATION_REQUIRED, "stderr: {stderr}");
+    let error = parse_json(&stdout);
+    assert_eq!(error["code"], "trust_confirmation_required");
+    assert_eq!(error["details"]["candidateFingerprint"], third);
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    assert_eq!(
+        store
+            .find_repository(&url)
+            .expect("find repository")
+            .expect("repository exists")
+            .signing_key,
+        third
+    );
+    assert_eq!(
+        store.list_indexed_by_repository(&url).expect("index rows")[0].version_code,
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_pin_is_detected_before_the_extension_list_is_fetched() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test server");
+    let address = listener.local_addr().expect("local address");
+    let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = Arc::clone(&paths);
+    let old = index_bytes(FINGERPRINT, &[("dev.example.alpha", 1, "1.6", None)]);
+    let server = tokio::spawn(async move {
+        let mut requests = 0usize;
+        while let Ok((mut socket, _)) = listener.accept().await {
+            requests += 1;
+            let payload = if requests == 1 {
+                old.clone()
+            } else {
+                let changed_index = Index {
+                    name: "Comic Repository".to_owned(),
+                    signing_key: OTHER.to_owned(),
+                    extension_list_url: Some(format!("http://{address}/extensionList.pb")),
+                    ..Index::default()
+                };
+                let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+                encoder
+                    .write_all(&changed_index.encode_to_vec())
+                    .expect("encode index");
+                encoder.finish().expect("finish index")
+            };
+            let recorded = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                let read = socket.read(&mut buffer).await.expect("read request");
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                recorded.lock().expect("recorded paths").push(path);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&payload).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    let dir = test_dir("pin-before-list");
+    let url = format!("http://{address}/index.pb");
+    assert_eq!(add_repo(dir.path(), &url).await, 0);
+    paths.lock().expect("recorded paths").clear();
+
+    let (code, stdout, stderr) =
+        dispatch(repo_update(dir.path(), true, false), no_confirmation()).await;
+    server.abort();
+
+    assert_eq!(code, EXIT_TRUST_CONFIRMATION_REQUIRED, "stderr: {stderr}");
+    assert_eq!(parse_json(&stdout)["code"], "trust_confirmation_required");
+    let fetched = paths.lock().expect("recorded paths").clone();
+    assert_eq!(
+        fetched,
+        vec!["/index.pb".to_owned()],
+        "fetched: {fetched:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_removed_during_refresh_is_not_recreated() {
+    let dir = test_dir("vanished-during-refresh");
+    let database = dir.path().join("zxcp.sqlite3");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test server");
+    let address = listener.local_addr().expect("local address");
+    let payload = index_bytes(FINGERPRINT, &[("dev.example.alpha", 1, "1.6", None)]);
+    let delete_database = database.clone();
+    let server = tokio::spawn(async move {
+        let mut requests = 0usize;
+        while let Ok((mut socket, _)) = listener.accept().await {
+            requests += 1;
+            if requests == 2 {
+                // The repository is removed while the refresh fetch is in flight.
+                let connection =
+                    rusqlite::Connection::open(&delete_database).expect("open database");
+                connection
+                    .execute("DELETE FROM repos", [])
+                    .expect("remove repository during refresh");
+            }
+            let payload = payload.clone();
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&payload).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    let url = format!("http://{address}/index.pb");
+    assert_eq!(add_repo(dir.path(), &url).await, 0);
+
+    let (code, stdout, stderr) =
+        dispatch(repo_update(dir.path(), true, false), no_confirmation()).await;
+    server.abort();
+
+    assert_eq!(code, 1, "stderr: {stderr}, stdout: {stdout}");
+    let error = parse_json(&stdout);
+    assert_eq!(error["code"], "error");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("repository not found")),
+        "error: {error}"
+    );
+    let store = Store::open(&database).expect("reopen database");
+    assert_eq!(
+        store.list_repositories().expect("list repositories"),
+        [] as [zxcp_ext::Repository; 0],
+        "refresh recreated the removed repository"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_of_two_same_name_repositories_can_be_removed_by_url() {
+    let dir = test_dir("remove-by-url");
+    let first_url = "http://127.0.0.1:1/index.pb";
+    let second_url = "http://127.0.0.1:2/index.pb";
+    let jar = dir.path().join("extensions/alpha.jar");
+    {
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        let mut first = repository(first_url);
+        first.name = "Comic".to_owned();
+        let mut second = repository(second_url);
+        second.name = "Comic".to_owned();
+        store
+            .add_repository_with_extensions(
+                &first,
+                &[],
+                &[extension("dev.example.alpha", 1, "1.6", None)],
+            )
+            .expect("seed first repository");
+        store
+            .add_repository_with_extensions(
+                &second,
+                &[],
+                &[extension("dev.example.beta", 1, "1.6", None)],
+            )
+            .expect("seed second repository");
+    }
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &jar);
+
+    let (code, stdout, stderr) = dispatch(
+        repo_remove_url(dir.path(), first_url, true, true),
+        no_confirmation(),
+    )
+    .await;
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse_json(&stdout);
+    assert_eq!(data["keptInstalledExtensions"], 1);
+    assert_eq!(data["removedInstalledExtensions"], 0);
+    assert_eq!(data["indexUrl"], first_url);
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let remaining = store.list_repositories().expect("list repositories");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].index_url, second_url);
+    assert!(
+        store
+            .find_installed("dev.example.alpha")
+            .expect("find installed")
+            .is_some()
+    );
+}
+
 #[test]
 fn removing_an_ambiguous_repository_name_is_refused() {
     let dir = test_dir("ambiguous-repo");
@@ -1411,13 +1902,185 @@ fn removing_an_ambiguous_repository_name_is_refused() {
 
     assert_eq!(output.status.code(), Some(1));
     let error: Value = serde_json::from_slice(&output.stdout).expect("stdout is one JSON object");
+    let message = error["message"].as_str().expect("error message");
     assert!(
-        error["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("multiple repositories are named Comic"))
+        message.contains("multiple repositories are named Comic"),
+        "{message}"
+    );
+    assert!(message.contains("http://127.0.0.1:0/index.pb"), "{message}");
+    assert!(message.contains("http://127.0.0.1:1/index.pb"), "{message}");
+    assert!(message.contains("--url"), "{message}");
+    assert_eq!(
+        error["details"]["candidates"],
+        json!(["http://127.0.0.1:0/index.pb", "http://127.0.0.1:1/index.pb"])
     );
     let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(store.list_repositories().expect("list").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_remove_without_a_selector_is_a_usage_error() {
+    let dir = test_dir("remove-no-selector");
+    let cli = Cli {
+        json: true,
+        yes: false,
+        data_dir: Some(dir.path().to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
+        command: Command::Repo {
+            action: RepoCommand::Remove {
+                name: None,
+                url: None,
+            },
+        },
+    };
+    let (code, stdout, stderr) = dispatch(cli, no_confirmation()).await;
+    assert_eq!(code, 2, "stderr: {stderr}");
+    assert_eq!(parse_json(&stdout)["code"], "usage");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_remove_with_a_mismatched_name_and_url_is_a_usage_error() {
+    let dir = test_dir("remove-mismatch");
+    let url = "http://127.0.0.1:1/index.pb";
+    {
+        let mut repo = repository(url);
+        repo.name = "Comic".to_owned();
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store.add_repository(&repo, &[]).expect("seed repository");
+    }
+    let cli = Cli {
+        json: true,
+        yes: true,
+        data_dir: Some(dir.path().to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
+        command: Command::Repo {
+            action: RepoCommand::Remove {
+                name: Some("Other".to_owned()),
+                url: Some(url.to_owned()),
+            },
+        },
+    };
+    let (code, stdout, stderr) = dispatch(cli, no_confirmation()).await;
+    assert_eq!(code, 2, "stderr: {stderr}");
+    assert_eq!(parse_json(&stdout)["code"], "usage");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    assert_eq!(store.list_repositories().expect("list").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_remove_by_base_url_removes_the_index_repository() {
+    let dir = test_dir("remove-by-base-url");
+    let url = "http://127.0.0.1:1/index.pb";
+    {
+        let mut repo = repository(url);
+        repo.name = "Comic".to_owned();
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store.add_repository(&repo, &[]).expect("seed repository");
+    }
+    let (code, stdout, stderr) = dispatch(
+        repo_remove_url(dir.path(), "http://127.0.0.1:1", true, true),
+        no_confirmation(),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(parse_json(&stdout)["indexUrl"], url);
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    assert_eq!(store.list_repositories().expect("list").len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_add_with_an_empty_url_is_a_usage_error() {
+    let dir = test_dir("add-empty-url");
+    let (code, stdout, stderr) =
+        dispatch(repo_add_cli(dir.path(), "", true, false), no_confirmation()).await;
+    assert_eq!(code, 2, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(parse_json(&stdout)["code"], "usage");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_update_trust_failure_wins_over_an_earlier_general_failure() {
+    // Aardvark fails to fetch (general error, recorded first by name order).
+    // Zebra has a changed key and the prompt is declined. The trust outcome
+    // is the reported failure either way, so the exit code does not depend
+    // on repository names.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test server");
+    let address = listener.local_addr().expect("local address");
+    let changed = index_bytes(OTHER, &[("dev.example.alpha", 2, "1.6", None)]);
+    let refreshed = index_bytes(FINGERPRINT, &[("dev.example.alpha", 2, "1.6", None)]);
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let changed = changed.clone();
+            let refreshed = refreshed.clone();
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                let read = socket.read(&mut buffer).await.expect("read request");
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                let (status, payload) = if path.starts_with("/zebra") {
+                    ("200 OK", changed)
+                } else if path.starts_with("/zulu") {
+                    ("200 OK", refreshed)
+                } else {
+                    ("404 Not Found", b"not found".to_vec())
+                };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&payload).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    let dir = test_dir("update-mixed-failures");
+    let zulu_url = format!("http://{address}/zulu/index.pb");
+    {
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        for (name, path) in [("Aardvark", "aardvark"), ("Zebra", "zebra")] {
+            let mut repo = repository(&format!("http://{address}/{path}/index.pb"));
+            repo.name = name.to_owned();
+            store.add_repository(&repo, &[]).expect("seed repository");
+        }
+        let mut zulu = repository(&zulu_url);
+        zulu.name = "Zulu".to_owned();
+        store
+            .add_repository_with_extensions(
+                &zulu,
+                &[],
+                &[extension("dev.example.alpha", 1, "1.6", None)],
+            )
+            .expect("seed zulu repository");
+    }
+
+    let (code, stdout, stderr) =
+        dispatch(repo_update(dir.path(), true, false), no_confirmation()).await;
+    server.abort();
+
+    assert_eq!(code, EXIT_TRUST_CONFIRMATION_REQUIRED, "stderr: {stderr}");
+    let error = parse_json(&stdout);
+    assert_eq!(error["code"], "trust_confirmation_required");
+    assert_eq!(error["details"]["pinnedFingerprint"], FINGERPRINT);
+    assert_eq!(error["details"]["candidateFingerprint"], OTHER);
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    assert_eq!(
+        store
+            .list_indexed_by_repository(&zulu_url)
+            .expect("index rows")[0]
+            .version_code,
+        2,
+        "repositories after the declined one must still refresh"
+    );
 }
 
 fn relative_dir(name: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {

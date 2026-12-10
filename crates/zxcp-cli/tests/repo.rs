@@ -292,7 +292,11 @@ async fn a_later_fingerprint_change_is_reported_and_the_pin_is_kept() {
     let failure: Value = serde_json::from_slice(&third.stdout).expect("JSON failure object");
     assert_eq!(failure["code"], "trust_confirmation_required");
     assert_eq!(failure["ok"], false);
-    assert_eq!(failure["details"], serde_json::json!({}));
+    assert_eq!(failure["details"]["pinnedFingerprint"], FINGERPRINT);
+    assert_eq!(
+        failure["details"]["candidateFingerprint"],
+        "1111111111111111111111111111111111111111111111111111111111111111"
+    );
     let listed = json_output(&["repo", "list"], dir.path());
     assert_eq!(listed["repositories"][0]["fingerprint"], FINGERPRINT);
 }
@@ -373,6 +377,53 @@ async fn an_unconfirmed_fingerprint_exits_four_and_stores_nothing() {
     assert_eq!(failure["code"], "trust_confirmation_required");
     let listed = json_output(&["repo", "list"], dir.path());
     assert_eq!(listed["repositories"].as_array().expect("array").len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_add_after_key_removal_reports_the_pinned_fingerprint() {
+    let (base, server) = serve(|_| vec![("/index.pb", NO_KEY.to_vec())]).await;
+    let dir = data_dir("add-key-removed");
+    {
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .add_repository(
+                &Repository {
+                    name: "Comic Repository".to_owned(),
+                    index_url: format!("{base}/index.pb"),
+                    badge: "verified".to_owned(),
+                    website: "https://example.test".to_owned(),
+                    signing_key: FINGERPRINT.to_owned(),
+                },
+                &[],
+            )
+            .expect("seed pinned repository");
+    }
+    let output = cli(dir.path())
+        .arg("--json")
+        .arg("repo")
+        .arg("add")
+        .arg(format!("{base}/index.pb"))
+        .output()
+        .expect("run repo add");
+    server.abort();
+
+    assert_eq!(
+        output.status.code(),
+        Some(zxcp_core::EXIT_TRUST_CONFIRMATION_REQUIRED)
+    );
+    let failure: Value = serde_json::from_slice(&output.stdout).expect("JSON failure object");
+    assert_eq!(failure["code"], "trust_confirmation_required");
+    assert_eq!(failure["details"]["pinnedFingerprint"], FINGERPRINT);
+    assert_eq!(failure["details"]["candidateFingerprint"], "NO_SIGNING_KEY");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    assert_eq!(
+        store
+            .find_repository(&format!("{base}/index.pb"))
+            .expect("find repository")
+            .expect("repository exists")
+            .signing_key,
+        FINGERPRINT
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -609,6 +660,52 @@ fn repo_list_with_a_closed_stdout_exits_one_without_panicking() {
 
     let status = child.wait().expect("wait for repo list");
 
-    assert_ne!(status.code(), Some(101));
-    assert_ne!(status.code(), Some(0));
+    assert_eq!(status.code(), Some(1));
+}
+
+#[test]
+fn repo_list_escapes_terminal_control_characters_in_repository_names() {
+    let dir = data_dir("escape-name");
+    {
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .add_repository(
+                &Repository {
+                    name: "Bad\u{1b}[31mRepo\nNext".to_owned(),
+                    index_url: "https://example.test/index.pb".to_owned(),
+                    badge: "community".to_owned(),
+                    website: "https://example.test".to_owned(),
+                    signing_key: FINGERPRINT.to_owned(),
+                },
+                &[],
+            )
+            .expect("insert repository");
+    }
+
+    let output = cli(dir.path())
+        .arg("repo")
+        .arg("list")
+        .output()
+        .expect("repo list");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let table = String::from_utf8(output.stdout).expect("table is UTF-8");
+    assert!(!table.contains('\u{1b}'), "raw escape in output: {table:?}");
+    assert!(
+        table.contains("\\u{001b}"),
+        "escaped name missing: {table:?}"
+    );
+    assert!(
+        table.contains("\\nNext"),
+        "escaped newline missing: {table:?}"
+    );
+    assert_eq!(
+        table.lines().count(),
+        2,
+        "table split by embedded newline: {table:?}"
+    );
 }

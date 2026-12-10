@@ -68,7 +68,8 @@ const EXPECTED_JSON: &str = r#"{
         "url": "https://series.test/a",
         "thumbnailUrl": "https://series.test/cover.jpg",
         "sourceId": "123",
-        "sourceName": "Alpha Source"
+        "sourceName": "Alpha Source",
+        "package": "dev.example.alpha"
     }],
     "details": {
         "errors": []
@@ -597,6 +598,90 @@ async fn the_json_output_matches_the_checked_in_snapshot() {
     assert_eq!(actual, expected);
 }
 
+#[tokio::test]
+async fn an_exact_source_id_wins_over_another_sources_name() {
+    let dir = test_dir("exact-id-priority");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
+    seed_installed(dir.path(), "dev.example.beta", "beta.jar");
+    // Alpha provides id 123. Beta provides a source whose name is also 123.
+    let beta_named = r#"{"sources":[{"id":"456","name":"123","language":"fr"}]}"#;
+    let factory = search_factory(
+        vec![("alpha.jar", ALPHA_SOURCES), ("beta.jar", beta_named)],
+        vec![("123", page(ALPHA_PAGE)), ("456", page(BETA_PAGE))],
+        None,
+    );
+
+    let (code, stdout, stderr) = run(search("series", Some("123"), &[], dir.path()), factory).await;
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["count"], 1);
+    assert_eq!(data["results"][0]["sourceId"], "123");
+    assert_eq!(data["results"][0]["package"], "dev.example.alpha");
+}
+
+#[tokio::test]
+async fn a_package_qualified_selector_selects_one_same_name_source() {
+    let dir = test_dir("qualified-selector");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
+    seed_installed(dir.path(), "dev.example.beta", "beta.jar");
+    let factory = search_factory(
+        vec![("alpha.jar", ALPHA_SOURCES), ("beta.jar", BETA_SOURCES)],
+        vec![("123", page(ALPHA_PAGE)), ("456", page(BETA_PAGE))],
+        None,
+    );
+
+    let (code, stdout, stderr) = run(
+        search("series", Some("dev.example.beta:456"), &[], dir.path()),
+        factory,
+    )
+    .await;
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["count"], 1);
+    assert_eq!(data["results"][0]["sourceId"], "456");
+    assert_eq!(data["results"][0]["package"], "dev.example.beta");
+}
+
+#[tokio::test]
+async fn selector_less_search_does_not_duplicate_one_source_results() {
+    let dir = test_dir("dedup-results");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
+    seed_installed(dir.path(), "dev.example.beta", "beta.jar");
+    // Both packages provide the same source id and return the same series.
+    let factory = search_factory(
+        vec![("alpha.jar", ALPHA_SOURCES), ("beta.jar", ALPHA_SOURCES)],
+        vec![("123", page(ALPHA_PAGE))],
+        None,
+    );
+
+    let (code, stdout, stderr) = run(search("series", None, &[], dir.path()), factory).await;
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["count"], 1, "results: {}", data["results"]);
+}
+
+#[tokio::test]
+async fn an_empty_source_selector_is_a_usage_error_without_a_store_write() {
+    let dir = test_dir("empty-selector");
+    // No seed: validation must happen before the store is created.
+    let (code, stdout, _) = run(
+        search("series", Some(""), &[], dir.path()),
+        standard_factory(),
+    )
+    .await;
+
+    assert_eq!(code, 2);
+    let error = parse(&stdout);
+    assert_eq!(error["code"], "usage");
+    assert!(
+        !dir.path().join("zxcp.sqlite3").exists(),
+        "empty selector created a store"
+    );
+}
+
 struct FailingWriter;
 
 impl Write for FailingWriter {
@@ -641,6 +726,75 @@ async fn human_output_goes_to_stdout_without_json() {
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(stdout.contains("Alpha Series"), "stdout: {stdout}");
     assert!(!stdout.trim_start().starts_with('{'), "stdout: {stdout}");
+}
+
+#[tokio::test]
+async fn a_selector_on_an_empty_store_is_a_usage_error() {
+    let dir = test_dir("empty-store-selector");
+
+    let (code, stdout, _) = run(
+        search("alpha", Some("missing"), &[], dir.path()),
+        standard_factory(),
+    )
+    .await;
+
+    assert_eq!(code, 2);
+    let error = parse(&stdout);
+    assert_eq!(error["code"], "usage");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("no source matches missing")),
+        "error: {error}"
+    );
+}
+
+struct FailFirstStdout {
+    attempts: usize,
+    written: Vec<u8>,
+}
+
+impl Write for FailFirstStdout {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.attempts += 1;
+        if self.attempts == 1 {
+            return Err(std::io::Error::other("stdout is closed"));
+        }
+        self.written.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_stdout_failure_in_the_search_result_writes_no_second_result() {
+    let dir = test_dir("stdout-fails-once");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
+    let mut stdout = FailFirstStdout {
+        attempts: 0,
+        written: Vec::new(),
+    };
+    let mut stderr = Vec::new();
+    let code = run_with_streams(
+        search("series", None, &[], dir.path()),
+        standard_factory(),
+        &mut stdout,
+        &mut stderr,
+        no_confirmation(),
+    )
+    .await;
+
+    assert_eq!(code, 1);
+    assert_eq!(stdout.attempts, 1, "a second result was written to stdout");
+    assert!(stdout.written.is_empty(), "stdout received a second result");
+    assert!(
+        String::from_utf8_lossy(&stderr).contains("stdout is closed"),
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
 }
 
 #[tokio::test]

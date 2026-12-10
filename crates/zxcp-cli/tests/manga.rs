@@ -278,7 +278,7 @@ async fn manga_returns_series_fields_and_chapters() {
 }
 
 #[tokio::test]
-async fn an_unmatched_source_selector_is_an_error() {
+async fn an_unmatched_source_selector_is_a_usage_error() {
     let dir = test_dir("no-source");
     seed_installed(dir.path(), PACKAGE, "extension.jar");
     let (code, stdout, _) = run(
@@ -287,13 +287,33 @@ async fn an_unmatched_source_selector_is_an_error() {
     )
     .await;
 
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     let error = parse(&stdout);
+    assert_eq!(error["code"], "usage");
     assert!(
         error["message"]
             .as_str()
             .is_some_and(|m| m.contains("no source matches missing"))
     );
+}
+
+#[tokio::test]
+async fn a_package_qualified_source_selector_selects_one_source() {
+    let dir = test_dir("qualified");
+    seed_installed(dir.path(), PACKAGE, "alpha.jar");
+    seed_installed(dir.path(), "dev.example.beta", "beta.jar");
+    let (code, stdout, stderr) = run(
+        manga(
+            "https://series.test/a",
+            Some("dev.example.beta:123"),
+            dir.path(),
+        ),
+        standard_factory(),
+    )
+    .await;
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(parse(&stdout)["title"], "Alpha Series");
 }
 
 #[tokio::test]
@@ -311,7 +331,15 @@ async fn an_ambiguous_source_requires_a_selector_and_lists_candidates() {
     let error = parse(&stdout);
     let message = error["message"].as_str().expect("error message");
     assert!(message.contains("source is ambiguous"), "{message}");
-    assert!(message.contains("Alpha Source (123)"), "{message}");
+    assert!(
+        message.contains("Alpha Source (123) from dev.example.alpha"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Alpha Source (123) from dev.example.beta"),
+        "{message}"
+    );
+    assert!(message.contains("dev.example.alpha:123"), "{message}");
     assert!(message.contains("--source"), "{message}");
 }
 
@@ -356,6 +384,71 @@ async fn a_failing_source_list_warns_and_continues() {
         stderr.contains("warning: cannot list sources"),
         "stderr: {stderr}"
     );
+}
+
+#[tokio::test]
+async fn a_selector_on_an_empty_store_is_a_usage_error() {
+    let dir = test_dir("empty-store-selector");
+
+    let (code, stdout, _) = run(
+        manga("https://series.test/a", Some("missing"), dir.path()),
+        standard_factory(),
+    )
+    .await;
+
+    assert_eq!(code, 2);
+    let error = parse(&stdout);
+    assert_eq!(error["code"], "usage");
+}
+
+#[tokio::test]
+async fn an_empty_series_url_and_empty_selector_are_usage_errors() {
+    let dir = test_dir("empty-inputs");
+    for (url, source) in [
+        ("", None),
+        ("https://series.test/a", Some("")),
+        ("https://series.test/a", Some("  ")),
+    ] {
+        let (code, stdout, _) = run(manga(url, source, dir.path()), standard_factory()).await;
+        assert_eq!(code, 2, "url: {url:?} source: {source:?}");
+        assert_eq!(parse(&stdout)["code"], "usage");
+    }
+    assert!(
+        !dir.path().join("zxcp.sqlite3").exists(),
+        "empty inputs created a store"
+    );
+}
+
+#[tokio::test]
+async fn a_source_listed_twice_is_searched_once() {
+    let dir = test_dir("duplicate-listing");
+    seed_installed(dir.path(), PACKAGE, "extension.jar");
+    let duplicated = r#"{"sources":[
+        {"id":"123","name":"Alpha Source","language":"en"},
+        {"id":"123","name":"Alpha Source","language":"en"}
+    ]}"#;
+    let factory = responding_factory(
+        vec![
+            (
+                "source.list",
+                Reply::Result(serde_json::from_str(duplicated).expect("source result")),
+            ),
+            (
+                "getMangaUpdate",
+                Reply::Result(serde_json::from_str(DETAILS).expect("detail result")),
+            ),
+        ],
+        None,
+    );
+
+    let (code, stdout, stderr) = run(
+        manga("https://series.test/a", Some("123"), dir.path()),
+        factory,
+    )
+    .await;
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(parse(&stdout)["title"], "Alpha Series");
 }
 
 #[tokio::test]

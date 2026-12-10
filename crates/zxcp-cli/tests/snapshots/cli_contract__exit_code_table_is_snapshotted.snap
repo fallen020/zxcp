@@ -1,5 +1,6 @@
 ---
 source: crates/zxcp-cli/tests/cli_contract.rs
+assertion_line: 540
 expression: EXIT_CODE_TABLE
 ---
 [
@@ -17,7 +18,7 @@ expression: EXIT_CODE_TABLE
     ),
     (
         3,
-        "partial download",
+        "partial download (mixed outcome)",
     ),
     (
         4,

@@ -146,7 +146,7 @@ pub fn load_repository(
     index_url: &str,
     pinned_fingerprint: Option<&str>,
 ) -> Result<LoadedRepository> {
-    let index = decode_index(&fetch_bytes(index_url)?)?;
+    let index = load_index(index_url)?;
     if let Some(pinned) = pinned_fingerprint
         && index.signing_key != pinned
     {
@@ -155,6 +155,30 @@ pub fn load_repository(
             actual: index.signing_key.clone(),
         });
     }
+    finish_loading_repository(index_url, index)
+}
+
+/// Fetches and decodes only the index document for a repository.
+///
+/// Splitting the load lets callers check a pinned fingerprint before the
+/// separately published extension list is fetched.
+///
+/// # Errors
+///
+/// Returns the same errors as [`load_repository`] for the first fetch.
+pub fn load_index(index_url: &str) -> Result<Index> {
+    decode_index(&fetch_bytes(index_url)?)
+}
+
+/// Builds a loaded repository from a fetched index, fetching the separately
+/// published extension list when the index names one.
+///
+/// # Errors
+///
+/// Returns [`Error::Fetch`] or [`Error::HttpStatus`] when the extension list
+/// cannot be fetched, or [`Error::InvalidExtensionList`] when it cannot be
+/// decoded.
+pub fn finish_loading_repository(index_url: &str, index: Index) -> Result<LoadedRepository> {
     let extensions = if let Some(list_url) = index.extension_list_url {
         decode_extension_list(&fetch_bytes(&list_url)?)?.extensions
     } else if let Some(list) = index.extension_list {

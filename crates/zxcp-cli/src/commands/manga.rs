@@ -5,14 +5,17 @@
 use std::{io::Write, path::Path};
 
 use serde_json::json;
-use zxcp_bridge::{SourceInfo, SpawnTransport};
-use zxcp_core::{EXIT_BRIDGE_UNAVAILABLE, library_version_supported};
+use zxcp_bridge::SpawnTransport;
+use zxcp_core::library_version_supported;
 use zxcp_ext::Store;
 
 use crate::{
-    bridge::{connect_client, sources_for_installed},
+    bridge::{
+        SelectedSource, connect_client, select_sources, source_candidate_label,
+        sources_for_installed,
+    },
     config::DATABASE_FILE,
-    output::report_to,
+    output::{Failure, failure_for_bridge_error},
 };
 
 pub(crate) async fn run_manga(
@@ -24,14 +27,20 @@ pub(crate) async fn run_manga(
     stdout: &mut (dyn Write + Send),
     stderr: &mut (dyn Write + Send),
 ) -> i32 {
+    if url.trim().is_empty() {
+        return Failure::Usage.report(stdout, stderr, "series URL must not be empty", json);
+    }
+    if selector.is_some_and(|value| value.trim().is_empty()) {
+        return Failure::Usage.report(stdout, stderr, "--source must not be empty", json);
+    }
     let database = data_dir.join(DATABASE_FILE);
     let store = match Store::open(&database) {
         Ok(store) => store,
-        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
     };
     let installed = match store.list_installed() {
         Ok(rows) => rows,
-        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
     };
     let declared: Vec<String> = installed
         .iter()
@@ -41,44 +50,28 @@ pub(crate) async fn run_manga(
         .iter()
         .find(|version| !library_version_supported(version))
     {
-        return report_to(
+        return Failure::Error.report(
             stdout,
             stderr,
             &format!("extension library version {version} is not supported"),
             json,
-            1,
-            "error",
         );
     }
     let mut client = match connect_client(factory, declared.first().map(String::as_str), None).await
     {
         Ok(client) => client,
         Err(error) => {
-            return report_to(
-                stdout,
-                stderr,
-                &error.to_string(),
-                json,
-                EXIT_BRIDGE_UNAVAILABLE,
-                "bridge_unavailable",
-            );
+            return Failure::BridgeUnavailable.report(stdout, stderr, &error.to_string(), json);
         }
     };
-    let mut matches: Vec<(String, SourceInfo)> = Vec::new();
+    let mut candidates: Vec<SelectedSource> = Vec::new();
     for record in &installed {
         let sources = match sources_for_installed(&client, record).await {
             Ok(sources) => sources,
             Err(error) if error.is_bridge_failure() => {
                 let message = format!("cannot list sources for {}: {error}", record.package);
                 client.close().await;
-                return report_to(
-                    stdout,
-                    stderr,
-                    &message,
-                    json,
-                    EXIT_BRIDGE_UNAVAILABLE,
-                    "bridge_unavailable",
-                );
+                return Failure::BridgeUnavailable.report(stdout, stderr, &message, json);
             }
             Err(error) => {
                 let _ = writeln!(
@@ -91,22 +84,18 @@ pub(crate) async fn run_manga(
             }
         };
         for source in sources {
-            let matches_selector = match selector {
-                Some(value) => source.id == value || source.name.eq_ignore_ascii_case(value),
-                None => true,
-            };
-            if matches_selector {
-                matches.push((record.jar_path.clone(), source));
-            }
+            candidates.push(SelectedSource {
+                package: record.package.clone(),
+                jar_path: record.jar_path.clone(),
+                source,
+            });
         }
     }
+    let matches = select_sources(candidates, selector);
     if matches.len() > 1 {
-        let candidates: Vec<_> = matches
-            .iter()
-            .map(|(_, source)| format!("{} ({})", source.name, source.id))
-            .collect();
+        let candidates: Vec<_> = matches.iter().map(source_candidate_label).collect();
         client.close().await;
-        return report_to(
+        return Failure::Error.report(
             stdout,
             stderr,
             &format!(
@@ -114,20 +103,27 @@ pub(crate) async fn run_manga(
                 candidates.join(", ")
             ),
             json,
-            1,
-            "error",
         );
     }
-    let Some((jar_path, source)) = matches.into_iter().next() else {
-        let message = match selector {
-            Some(value) => format!("no source matches {value}"),
-            None => "no source is available; install an extension first".to_owned(),
+    let Some(selected) = matches.into_iter().next() else {
+        let (message, failure) = match selector {
+            Some(value) => (
+                format!(
+                    "no source matches {value}; pass --source PACKAGE:SOURCE_ID to name one package"
+                ),
+                Failure::Usage,
+            ),
+            None => (
+                "no source is available; install an extension first".to_owned(),
+                Failure::Error,
+            ),
         };
         client.close().await;
-        return report_to(stdout, stderr, &message, json, 1, "error");
+        return failure.report(stdout, stderr, &message, json);
     };
+    let source = &selected.source;
     let update = match client
-        .get_manga_update(Path::new(&jar_path), &source.id, url)
+        .get_manga_update(Path::new(&selected.jar_path), &source.id, url)
         .await
     {
         Ok(update) => update,
@@ -136,13 +132,9 @@ pub(crate) async fn run_manga(
                 "cannot load series details from {} ({}): {error}",
                 source.name, source.id
             );
-            let (code, error_code) = if error.is_bridge_failure() {
-                (EXIT_BRIDGE_UNAVAILABLE, "bridge_unavailable")
-            } else {
-                (1, "error")
-            };
+            let failure = failure_for_bridge_error(&error);
             client.close().await;
-            return report_to(stdout, stderr, &message, json, code, error_code);
+            return failure.report(stdout, stderr, &message, json);
         }
     };
     let code = emit_manga(&update, source.name.as_str(), json, stdout, stderr);
@@ -208,7 +200,7 @@ fn emit_manga(
     };
     match written {
         Ok(()) => 0,
-        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => Failure::Error.report_write_failure(stderr, &error.to_string(), json),
     }
 }
 

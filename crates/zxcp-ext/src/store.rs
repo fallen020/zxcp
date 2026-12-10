@@ -710,6 +710,51 @@ impl Store {
         Ok(usize::try_from(count).unwrap_or_default())
     }
 
+    /// Counts installed extensions that come from the repository with `index_url`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Database`] when the query fails.
+    pub fn installed_count_for_index_url(&self, index_url: &str) -> Result<usize> {
+        let count: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM installed_extensions i
+             JOIN index_extensions e ON e.package = i.package
+             JOIN repos r ON r.id = e.repo_id
+             WHERE r.index_url = ?1",
+            params![index_url],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or_default())
+    }
+
+    /// Removes one repository by its index URL. Its source and index rows are
+    /// removed by foreign keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::RepositoryNotFound`] when no repository has that index
+    /// URL, or [`Error::Database`] when a statement fails.
+    pub fn remove_repository_by_index_url(&self, index_url: &str) -> Result<()> {
+        self.transact(|connection| {
+            let id: Option<i64> = connection
+                .query_row(
+                    "SELECT id FROM repos WHERE index_url = ?1",
+                    params![index_url],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match id {
+                Some(id) => {
+                    connection.execute("DELETE FROM repos WHERE id = ?1", params![id])?;
+                    Ok(())
+                }
+                None => Err(Error::RepositoryNotFound {
+                    url: index_url.to_owned(),
+                }),
+            }
+        })
+    }
+
     /// Removes a repository by name. Its source and index rows are removed by foreign keys.
     ///
     /// Installed extensions are stored separately and keep their rows and fingerprints.

@@ -326,6 +326,57 @@ fn no_published_jar(root: &Path) -> bool {
 }
 
 #[tokio::test]
+async fn an_empty_package_is_a_usage_error_for_install_info_and_remove() {
+    let dir = test_dir("empty-package");
+    for action in [
+        ExtCommand::Install {
+            package: String::new(),
+        },
+        ExtCommand::Info {
+            package: "  ".to_owned(),
+        },
+        ExtCommand::Remove {
+            package: String::new(),
+        },
+    ] {
+        let cli = Cli {
+            json: true,
+            yes: false,
+            data_dir: Some(dir.path().to_path_buf()),
+            quiet: false,
+            verbose: 0,
+            no_color: false,
+            no_progress: false,
+            config: None,
+            command: Command::Ext { action },
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = run_with_streams(
+            cli,
+            responding_factory(vec![], None),
+            &mut stdout,
+            &mut stderr,
+            no_confirmation(),
+        )
+        .await;
+        assert_eq!(code, 2, "stderr: {}", String::from_utf8_lossy(&stderr));
+        let error = parse_json(&String::from_utf8(stdout).expect("stdout is UTF-8"));
+        assert_eq!(error["code"], "usage");
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("package must not be empty")),
+            "error: {error}"
+        );
+    }
+    assert!(
+        !dir.path().join("zxcp.sqlite3").exists(),
+        "empty package created a store"
+    );
+}
+
+#[tokio::test]
 async fn a_signed_extension_is_installed_with_one_json_object() {
     let dir = test_dir("signed");
     let (jar, fingerprint) = signed_jar("signed-key", "signer");

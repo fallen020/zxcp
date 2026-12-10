@@ -15,13 +15,13 @@ use crate::{
         download::{DownloadOptions, run_download},
         install::{InstallOptions, run_ext, run_ext_info, run_ext_remove, run_install},
         manga::run_manga,
-        repo::{run_repo, run_repo_remove, run_repo_update},
+        repo::{run_repo, run_repo_add, run_repo_remove, run_repo_update},
         search::{SearchOptions, run_search},
         update::run_ext_update,
     },
     config::{prepare_data_dir, resolve_data_dir},
     confirmation::{Confirmation, no_confirmation, terminal_confirmation},
-    output::{EXIT_USAGE, report_to},
+    output::Failure,
 };
 
 const DEFAULT_PADDING_WIDTH: usize = 3;
@@ -38,7 +38,7 @@ const DEFAULT_RETRY_DELAYS: &str = "2,4,8";
     name = "zxcp",
     version,
     about = "CLI downloader for comics",
-    long_about = "CLI downloader for comics. Bridge requests time out after 120 seconds and Java version probes time out after 10 seconds."
+    long_about = "CLI downloader for comics. Bridge requests time out after 120 seconds and Java version probes time out after 10 seconds. Exit codes: 0 success, 1 general error, 2 usage error, 3 partial download (mixed outcome), 4 confirmation required, 5 bridge unavailable or incompatible. Relative --config and --data-dir paths resolve against the current working directory."
 )]
 pub struct Cli {
     /// Print results as JSON.
@@ -69,7 +69,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_progress: bool,
 
-    /// Read settings from this JSON file.
+    /// Read settings from this JSON file; an explicit --data-dir overrides its data_dir and the file is still validated.
     #[arg(long, global = true, value_name = "FILE")]
     pub config: Option<PathBuf>,
 
@@ -102,7 +102,7 @@ pub enum Command {
     Manga {
         /// Series URL published by a source.
         url: String,
-        /// Source id or name, needed when the URL is ambiguous.
+        /// Source id or name, or PACKAGE:SOURCE_ID, needed when the URL is ambiguous.
         #[arg(long)]
         source: Option<String>,
     },
@@ -111,7 +111,7 @@ pub enum Command {
     Download {
         /// Chapter URL published by a source; omit to resume unfinished jobs.
         url: Option<String>,
-        /// Source id or name, needed when the URL is ambiguous.
+        /// Source id or name, or PACKAGE:SOURCE_ID, needed when the URL is ambiguous.
         #[arg(long)]
         source: Option<String>,
         /// Directory that receives the source and series folders.
@@ -129,7 +129,7 @@ pub enum Command {
     Search {
         /// Text to match in Series titles.
         query: String,
-        /// Source id or name that limits the search.
+        /// Source id or name, or PACKAGE:SOURCE_ID, that limits the search.
         #[arg(long)]
         source: Option<String>,
         /// Filter as `NAME=VALUE`; repeat for several filters.
@@ -169,8 +169,11 @@ pub enum RepoCommand {
 
     /// Remove a configured repository.
     Remove {
-        /// Name of the repository to remove.
-        name: String,
+        /// Name of the repository to remove; with --url it must match that repository.
+        name: Option<String>,
+        /// Index URL (or base URL) of one repository to remove.
+        #[arg(long, value_name = "INDEX_URL")]
+        url: Option<String>,
     },
 }
 
@@ -221,7 +224,7 @@ pub enum JreCommand {
 }
 
 /// Resolves the data directory on a blocking worker.
-async fn resolved_data_dir(cli: &Cli) -> Result<PathBuf, (i32, &'static str, String)> {
+async fn resolved_data_dir(cli: &Cli) -> Result<PathBuf, (Failure, String)> {
     let explicit = cli.data_dir.clone();
     let config = cli.config.clone();
     match tokio::task::spawn_blocking(move || {
@@ -230,8 +233,8 @@ async fn resolved_data_dir(cli: &Cli) -> Result<PathBuf, (i32, &'static str, Str
     .await
     {
         Ok(Ok(directory)) => Ok(directory),
-        Ok(Err(message)) => Err((EXIT_USAGE, "usage", message)),
-        Err(error) => Err((1, "error", error.to_string())),
+        Ok(Err(message)) => Err((Failure::Usage, message)),
+        Err(error) => Err((Failure::Error, error.to_string())),
     }
 }
 
@@ -354,32 +357,18 @@ pub(crate) async fn run_impl(cli: Cli) -> i32 {
     let mut stderr = std::io::stderr();
     let requested_dir = match resolved_data_dir(&cli).await {
         Ok(directory) => directory,
-        Err((code, error_code, message)) => {
-            return report_to(&mut stdout, &mut stderr, &message, json, code, error_code);
+        Err((failure, message)) => {
+            return failure.report(&mut stdout, &mut stderr, &message, json);
         }
     };
     let data_dir = match tokio::task::spawn_blocking(move || prepare_data_dir(&requested_dir)).await
     {
         Ok(Ok(directory)) => directory,
         Ok(Err(error)) => {
-            return report_to(
-                &mut stdout,
-                &mut stderr,
-                &error.to_string(),
-                json,
-                1,
-                "error",
-            );
+            return Failure::Error.report(&mut stdout, &mut stderr, &error.to_string(), json);
         }
         Err(error) => {
-            return report_to(
-                &mut stdout,
-                &mut stderr,
-                &error.to_string(),
-                json,
-                1,
-                "error",
-            );
+            return Failure::Error.report(&mut stdout, &mut stderr, &error.to_string(), json);
         }
     };
     let mut cli = cli;
@@ -427,7 +416,7 @@ fn flush_blocking(
         }
         Err(error) => {
             if code == 0 {
-                report_to(stdout, stderr, &error.to_string(), json, 1, "error")
+                Failure::Error.report(stdout, stderr, &error.to_string(), json)
             } else {
                 code
             }
@@ -471,15 +460,15 @@ pub(crate) async fn run_with_streams_impl(
     }
     let requested_dir = match resolved_data_dir(&cli).await {
         Ok(directory) => directory,
-        Err((code, error_code, message)) => {
-            return report_to(stdout, stderr, &message, json, code, error_code);
+        Err((failure, message)) => {
+            return failure.report(stdout, stderr, &message, json);
         }
     };
     let prepare_dir = requested_dir.clone();
     let data_dir = match tokio::task::spawn_blocking(move || prepare_data_dir(&prepare_dir)).await {
         Ok(Ok(directory)) => directory,
-        Ok(Err(error)) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
-        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Ok(Err(error)) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
+        Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
     };
     let confirmation = if quiet && !yes {
         no_confirmation()
@@ -496,12 +485,24 @@ pub(crate) async fn run_with_streams_impl(
             Command::Completions { .. } => 0,
             Command::Handshake => run_handshake_with(factory, json, stdout, stderr).await,
             Command::Repo { action } => match action {
+                RepoCommand::Add { url } => {
+                    run_repo_add(&url, json, yes, &data_dir, stdout, stderr, &confirmation).await
+                }
                 RepoCommand::Update => {
                     run_repo_update(json, yes, &data_dir, stdout, stderr, &confirmation).await
                 }
-                RepoCommand::Remove { name } => {
-                    run_repo_remove(&name, json, yes, &data_dir, stdout, stderr, &confirmation)
-                        .await
+                RepoCommand::Remove { name, url } => {
+                    run_repo_remove(
+                        name.as_deref(),
+                        url.as_deref(),
+                        json,
+                        yes,
+                        &data_dir,
+                        stdout,
+                        stderr,
+                        &confirmation,
+                    )
+                    .await
                 }
                 other => {
                     let outcome = tokio::task::spawn_blocking(move || {
@@ -520,13 +521,11 @@ pub(crate) async fn run_with_streams_impl(
                     .await;
                     match outcome {
                         Ok(result) => flush_blocking(result, stdout, stderr, json),
-                        Err(error) => report_to(
+                        Err(error) => Failure::Error.report(
                             stdout,
                             stderr,
                             &join_failure_message(error),
                             json,
-                            1,
-                            "error",
                         ),
                     }
                 }
@@ -588,13 +587,11 @@ pub(crate) async fn run_with_streams_impl(
                     .await;
                     match outcome {
                         Ok(result) => flush_blocking(result, stdout, stderr, json),
-                        Err(error) => report_to(
+                        Err(error) => Failure::Error.report(
                             stdout,
                             stderr,
                             &join_failure_message(error),
                             json,
-                            1,
-                            "error",
                         ),
                     }
                 }
@@ -674,14 +671,9 @@ pub(crate) async fn run_with_streams_impl(
                 .await;
                 match outcome {
                     Ok(result) => flush_blocking(result, stdout, stderr, json),
-                    Err(error) => report_to(
-                        stdout,
-                        stderr,
-                        &join_failure_message(error),
-                        json,
-                        1,
-                        "error",
-                    ),
+                    Err(error) => {
+                        Failure::Error.report(stdout, stderr, &join_failure_message(error), json)
+                    }
                 }
             }
         }

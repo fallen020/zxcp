@@ -9,7 +9,6 @@ use std::{
 
 use serde_json::{Value, json};
 use zxcp_bridge::{BridgeClient, BridgeSession, SpawnTransport};
-use zxcp_core::EXIT_BRIDGE_UNAVAILABLE;
 use zxcp_ext::{
     ExtensionRecord, Store, can_update, install as ext_install, store::InstalledExtension,
 };
@@ -17,7 +16,7 @@ use zxcp_ext::{
 use crate::{
     commands::install::discard_pending,
     config::DATABASE_FILE,
-    output::{report_to, report_with_details},
+    output::{Failure, failure_for_ext_error},
 };
 
 struct UpdateTarget {
@@ -33,6 +32,7 @@ struct UpdateOutcome {
     signer_fingerprint: Option<String>,
     message: Option<String>,
     bridge_failure: bool,
+    trust_failure: bool,
 }
 
 impl UpdateOutcome {
@@ -45,6 +45,7 @@ impl UpdateOutcome {
             signer_fingerprint: Some(installed.signer_fingerprint.clone()),
             message: None,
             bridge_failure: false,
+            trust_failure: false,
         }
     }
 
@@ -57,12 +58,20 @@ impl UpdateOutcome {
             signer_fingerprint: None,
             message: Some(message),
             bridge_failure: false,
+            trust_failure: false,
         }
     }
 
     fn bridge_failure(package: &str, message: String) -> Self {
         Self {
             bridge_failure: true,
+            ..Self::failure(package, message)
+        }
+    }
+
+    fn trust_failure(package: &str, message: String) -> Self {
+        Self {
+            trust_failure: true,
             ..Self::failure(package, message)
         }
     }
@@ -96,11 +105,6 @@ fn update_targets(
     package: Option<&str>,
     all: bool,
 ) -> Result<Vec<UpdateTarget>, zxcp_ext::Error> {
-    if all && package.is_some() {
-        return Err(zxcp_ext::Error::InstallIo {
-            detail: "choose either a package or --all, not both".to_owned(),
-        });
-    }
     let store = Store::open(database)?;
     let installed = if all {
         store.list_installed()?
@@ -117,6 +121,8 @@ fn update_targets(
     };
     let mut targets = Vec::new();
     for row in installed {
+        // A database error aborts the scan so a damaged store is never
+        // reported as per-package outcomes.
         let indexed = store
             .find_extension(&row.package)?
             .map(|entry| entry.extension);
@@ -214,7 +220,7 @@ async fn finish_update(prepared: PreparedUpdate, client: &BridgeClient) -> Updat
             Ok(fingerprint) => fingerprint,
             Err(zxcp_ext::Error::FingerprintChanged { pinned, actual }) => {
                 discard_pending(pending).await;
-                return UpdateOutcome::failure(
+                return UpdateOutcome::trust_failure(
                     &package,
                     format!(
                         "update refused for {package}: signer changed from {pinned} to {actual}"
@@ -236,7 +242,13 @@ async fn finish_update(prepared: PreparedUpdate, client: &BridgeClient) -> Updat
         .await
     {
         Ok(Ok(installed)) => UpdateOutcome::success(&installed),
-        Ok(Err(error)) => UpdateOutcome::failure(&package, error.to_string()),
+        Ok(Err(error)) => {
+            if failure_for_ext_error(&error) == Failure::TrustConfirmationRequired {
+                UpdateOutcome::trust_failure(&package, error.to_string())
+            } else {
+                UpdateOutcome::failure(&package, error.to_string())
+            }
+        }
         Err(error) => {
             discard_pending(cleanup).await;
             UpdateOutcome::failure(&package, error.to_string())
@@ -253,8 +265,22 @@ pub(crate) async fn run_ext_update(
     stdout: &mut (dyn Write + Send),
     stderr: &mut (dyn Write + Send),
 ) -> i32 {
+    if all && package.is_some() {
+        return Failure::Usage.report(
+            stdout,
+            stderr,
+            "choose either a package or --all, not both",
+            json,
+        );
+    }
+    if !all && package.is_none() {
+        return Failure::Usage.report(stdout, stderr, "ext update needs a package or --all", json);
+    }
+    if package.is_some_and(|value| value.trim().is_empty()) {
+        return Failure::Usage.report(stdout, stderr, "package must not be empty", json);
+    }
     if let Err(error) = tokio::fs::create_dir_all(data_dir).await {
-        return report_to(stdout, stderr, &error.to_string(), json, 1, "error");
+        return Failure::Error.report(stdout, stderr, &error.to_string(), json);
     }
     let database = data_dir.join(DATABASE_FILE);
     let targets_database = database.clone();
@@ -265,8 +291,10 @@ pub(crate) async fn run_ext_update(
     .await
     {
         Ok(Ok(targets)) => targets,
-        Ok(Err(error)) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
-        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Ok(Err(error)) => {
+            return failure_for_ext_error(&error).report(stdout, stderr, &error.to_string(), json);
+        }
+        Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
     };
 
     let mut outcomes: Vec<Option<UpdateOutcome>> = Vec::new();
@@ -287,14 +315,7 @@ pub(crate) async fn run_ext_update(
                 for (_, prepared) in ready {
                     discard_pending(prepared.pending).await;
                 }
-                return report_to(
-                    stdout,
-                    stderr,
-                    &error.to_string(),
-                    json,
-                    EXIT_BRIDGE_UNAVAILABLE,
-                    "bridge_unavailable",
-                );
+                return Failure::BridgeUnavailable.report(stdout, stderr, &error.to_string(), json);
             }
         };
         for (slot, prepared) in ready {
@@ -307,23 +328,24 @@ pub(crate) async fn run_ext_update(
     let rows: Vec<Value> = outcomes.iter().map(UpdateOutcome::json).collect();
     let human: Vec<String> = outcomes.iter().map(UpdateOutcome::human).collect();
     let bridge_failed = outcomes.iter().any(|outcome| outcome.bridge_failure);
-    let (failure_code, failure_name) = if bridge_failed {
-        (EXIT_BRIDGE_UNAVAILABLE, "bridge_unavailable")
+    let trust_failed = outcomes.iter().any(|outcome| outcome.trust_failure);
+    let failure = if bridge_failed {
+        Failure::BridgeUnavailable
+    } else if trust_failed {
+        Failure::TrustConfirmationRequired
     } else {
-        (1, "error")
+        Failure::Error
     };
     if json && !all_succeeded {
         for line in &human {
             let _ = writeln!(stderr, "{line}");
         }
         let failed = outcomes.iter().filter(|outcome| !outcome.ok).count();
-        return report_with_details(
+        return failure.report_with_details(
             stdout,
             stderr,
             &format!("{failed} extension update(s) failed"),
             json,
-            failure_code,
-            failure_name,
             &json!({ "results": rows }),
         );
     }
@@ -358,12 +380,12 @@ pub(crate) async fn run_ext_update(
     };
     match written {
         Ok(()) => {
-            if bridge_failed {
-                EXIT_BRIDGE_UNAVAILABLE
+            if all_succeeded {
+                0
             } else {
-                i32::from(!all_succeeded)
+                failure.exit_code()
             }
         }
-        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => Failure::Error.report_write_failure(stderr, &error.to_string(), json),
     }
 }

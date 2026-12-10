@@ -14,12 +14,11 @@ use zxcp_bridge::{
     Notification, SourceInfo, SpawnTransport, install_jre, list_jre, remove_jre, resolve_java,
     spawn_bridge,
 };
-use zxcp_core::EXIT_BRIDGE_UNAVAILABLE;
 use zxcp_ext::store::InstalledExtension;
 
 use crate::{
     cli::JreCommand,
-    output::{emit_output_to, report_to},
+    output::{Failure, emit_output_to},
 };
 
 /// Runs the handshake and writes its result to the supplied output streams.
@@ -53,17 +52,10 @@ pub async fn run_handshake_with(
             };
             match written {
                 Ok(()) => 0,
-                Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+                Err(error) => Failure::Error.report_write_failure(stderr, &error.to_string(), json),
             }
         }
-        Err(error) => report_to(
-            stdout,
-            stderr,
-            &error.to_string(),
-            json,
-            EXIT_BRIDGE_UNAVAILABLE,
-            "bridge_unavailable",
-        ),
+        Err(error) => Failure::BridgeUnavailable.report(stdout, stderr, &error.to_string(), json),
     }
 }
 
@@ -150,7 +142,7 @@ pub fn run_jre_with(
             };
             emit_output_to(&message, display_human, json, quiet, stdout, stderr)
         }
-        Err(message) => report_to(stdout, stderr, &message, json, 1, "error"),
+        Err(message) => Failure::Error.report(stdout, stderr, &message, json),
     }
 }
 
@@ -184,6 +176,87 @@ pub(crate) async fn sources_for_installed(
     installed: &InstalledExtension,
 ) -> Result<Vec<SourceInfo>, BridgeError> {
     client.list_sources(Path::new(&installed.jar_path)).await
+}
+
+/// One source together with its package and artifact.
+#[derive(Clone, Debug)]
+pub(crate) struct SelectedSource {
+    /// Package identifier.
+    pub(crate) package: String,
+    /// Path of the package artifact.
+    pub(crate) jar_path: String,
+    /// Source as listed by the bridge.
+    pub(crate) source: SourceInfo,
+}
+
+/// Label that distinguishes same-name sources by package.
+pub(crate) fn source_candidate_label(candidate: &SelectedSource) -> String {
+    format!(
+        "{} ({}) from {} (--source {}:{})",
+        candidate.source.name,
+        candidate.source.id,
+        candidate.package,
+        candidate.package,
+        candidate.source.id
+    )
+}
+
+/// Selects sources for an optional selector.
+///
+/// Candidates listed twice for one package and artifact are counted once.
+/// An exact source id match wins over a name match. Any selector containing
+/// a colon is qualified: it restricts the match to the named package, where
+/// an exact id wins over a case-insensitive name, and an unknown package
+/// matches nothing. Package and id comparisons are case-sensitive. Without
+/// a selector every distinct candidate is returned.
+pub(crate) fn select_sources(
+    candidates: Vec<SelectedSource>,
+    selector: Option<&str>,
+) -> Vec<SelectedSource> {
+    let mut seen = std::collections::HashSet::new();
+    let candidates: Vec<SelectedSource> = candidates
+        .into_iter()
+        .filter(|candidate| {
+            seen.insert((
+                candidate.package.clone(),
+                candidate.jar_path.clone(),
+                candidate.source.id.clone(),
+            ))
+        })
+        .collect();
+    let Some(selector) = selector else {
+        return candidates;
+    };
+    if let Some((package, qualified)) = selector.split_once(':') {
+        let in_package: Vec<SelectedSource> = candidates
+            .into_iter()
+            .filter(|candidate| candidate.package == package)
+            .collect();
+        let by_id: Vec<SelectedSource> = in_package
+            .iter()
+            .filter(|candidate| candidate.source.id == qualified)
+            .cloned()
+            .collect();
+        if !by_id.is_empty() {
+            return by_id;
+        }
+        return in_package
+            .into_iter()
+            .filter(|candidate| candidate.source.name.eq_ignore_ascii_case(qualified))
+            .collect();
+    }
+    let by_id: Vec<SelectedSource> = candidates
+        .iter()
+        .filter(|candidate| candidate.source.id == selector)
+        .cloned()
+        .collect();
+    if !by_id.is_empty() {
+        return by_id;
+    }
+    candidates
+        .into_iter()
+        .filter(|candidate| candidate.source.name.eq_ignore_ascii_case(selector))
+        .collect()
 }
 
 /// Verifies the signers of a staged artifact through a bridge started by `factory`.
@@ -241,8 +314,79 @@ pub(crate) fn drain_notifications(
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use zxcp_bridge::SourceInfo;
 
-    use super::{Notification, write_notification};
+    use super::{Notification, SelectedSource, select_sources, write_notification};
+
+    fn candidate(package: &str, jar_path: &str, id: &str, name: &str) -> SelectedSource {
+        SelectedSource {
+            package: package.to_owned(),
+            jar_path: jar_path.to_owned(),
+            source: SourceInfo {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                language: "en".to_owned(),
+            },
+        }
+    }
+
+    fn sample() -> Vec<SelectedSource> {
+        vec![
+            candidate("dev.example.alpha", "alpha.jar", "123", "Alpha Source"),
+            candidate("dev.example.beta", "beta.jar", "456", "Beta Source"),
+            // A name that looks like a qualified selector in another package.
+            candidate(
+                "dev.example.gamma",
+                "gamma.jar",
+                "789",
+                "dev.example.alpha:123",
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_qualified_selector_with_an_unknown_package_matches_nothing() {
+        assert!(select_sources(sample(), Some("dev.example.missing:123")).is_empty());
+        assert!(select_sources(sample(), Some(":123")).is_empty());
+        assert!(select_sources(sample(), Some("dev.example.alpha:")).is_empty());
+    }
+
+    #[test]
+    fn a_qualified_selector_does_not_fall_through_to_a_name_match() {
+        // Only a source whose name equals the qualified string exists. The
+        // named package is absent, so nothing may be selected.
+        let candidates = vec![candidate(
+            "dev.example.gamma",
+            "gamma.jar",
+            "789",
+            "dev.example.alpha:123",
+        )];
+        assert!(select_sources(candidates, Some("dev.example.alpha:123")).is_empty());
+        let selected = select_sources(sample(), Some("dev.example.alpha:123"));
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].package, "dev.example.alpha");
+    }
+
+    #[test]
+    fn duplicate_listings_of_one_source_select_once() {
+        let mut candidates = sample();
+        candidates.push(candidate(
+            "dev.example.alpha",
+            "alpha.jar",
+            "123",
+            "Alpha Source",
+        ));
+        let selected = select_sources(candidates, Some("123"));
+        assert_eq!(selected.len(), 1);
+        let all = select_sources(
+            vec![
+                candidate("dev.example.alpha", "alpha.jar", "123", "Alpha Source"),
+                candidate("dev.example.alpha", "alpha.jar", "123", "Alpha Source"),
+            ],
+            None,
+        );
+        assert_eq!(all.len(), 1);
+    }
 
     #[test]
     fn progress_notices_are_written_only_when_enabled() {

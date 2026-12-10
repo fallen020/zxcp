@@ -19,7 +19,7 @@ use zxcp_bridge::{
     BridgeClient, BridgeError, Chapter, HttpFetcher, Page, SeriesUpdate, SourceInfo,
     SpawnTransport, headers_for_cross_origin,
 };
-use zxcp_core::{EXIT_BRIDGE_UNAVAILABLE, EXIT_PARTIAL_DOWNLOAD, library_version_supported};
+use zxcp_core::library_version_supported;
 use zxcp_download::{
     ChapterFailure, ChapterRequest, ChapterResult, JobHandle, PAGE_CONCURRENCY, Retry,
     download_chapter,
@@ -30,9 +30,12 @@ use zxcp_ext::{
 };
 
 use crate::{
-    bridge::{connect_client, drain_notifications, sources_for_installed, write_notification},
+    bridge::{
+        SelectedSource, connect_client, drain_notifications, select_sources,
+        source_candidate_label, sources_for_installed, write_notification,
+    },
     config::DATABASE_FILE,
-    output::{EXIT_USAGE, report_to, report_with_details},
+    output::Failure,
 };
 
 const NOTIFICATION_QUEUE: usize = 64;
@@ -363,6 +366,7 @@ pub fn parse_retry_delays(input: &str) -> Result<Vec<Duration>, String> {
 
 #[derive(Clone)]
 struct SourceCandidate {
+    package: String,
     jar_path: String,
     source: SourceInfo,
 }
@@ -415,6 +419,7 @@ async fn source_catalog(
             Ok(sources) => {
                 for source in sources {
                     candidates.push(SourceCandidate {
+                        package: record.package.clone(),
                         jar_path: record.jar_path.clone(),
                         source,
                     });
@@ -845,13 +850,14 @@ fn emit_download_summary(
         .iter()
         .filter(|outcome| outcome.result.is_err())
         .collect();
-    let code = if failed.is_empty() {
-        0
+    let failure = if failed.is_empty() {
+        None
     } else if succeeded.is_empty() {
-        1
+        Some(Failure::Error)
     } else {
-        EXIT_PARTIAL_DOWNLOAD
+        Some(Failure::PartialDownload)
     };
+    let code = failure.map_or(0, Failure::exit_code);
     let mut human = download_human_lines(outcomes);
     if human.is_empty() {
         human.push("no chapters to download".to_owned());
@@ -890,7 +896,12 @@ fn emit_download_summary(
                     .err()
                     .map(|failure| (outcome, failure))
             }) else {
-                return report_to(stdout, stderr, "no failed chapters", json, 1, "error");
+                return Failure::Error.report(
+                    stdout,
+                    stderr,
+                    "download failure was not recorded",
+                    json,
+                );
             };
             let mut details = json!({
                 "job": first.job_id,
@@ -904,14 +915,14 @@ fn emit_download_summary(
             if !first_failure.failed_pages.is_empty() {
                 details["failedPages"] = json!(first_failure.failed_pages);
             }
-            let message = if code == EXIT_PARTIAL_DOWNLOAD {
+            let message = if failure == Some(Failure::PartialDownload) {
                 "some chapters failed".to_owned()
             } else {
                 first_failure.message.clone()
             };
             json!({
                 "ok": false,
-                "code": if code == EXIT_PARTIAL_DOWNLOAD { "partial_download" } else { "error" },
+                "code": failure.map_or("error", Failure::code),
                 "message": message,
                 "details": details,
             })
@@ -927,7 +938,7 @@ fn emit_download_summary(
     };
     match written {
         Ok(()) => code,
-        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => Failure::Error.report_write_failure(stderr, &error.to_string(), json),
     }
 }
 
@@ -973,19 +984,18 @@ pub(crate) async fn run_download(
         json,
         no_progress,
     } = options;
+    if url.is_some_and(|value| value.trim().is_empty()) {
+        return Failure::Usage.report(stdout, stderr, "chapter URL must not be empty", json);
+    }
+    if selector.is_some_and(|value| value.trim().is_empty()) {
+        return Failure::Usage.report(stdout, stderr, "--source must not be empty", json);
+    }
     if padding_width == 0 {
-        return report_to(
-            stdout,
-            stderr,
-            "padding width must be positive",
-            json,
-            EXIT_USAGE,
-            "usage",
-        );
+        return Failure::Usage.report(stdout, stderr, "padding width must be positive", json);
     }
     let delays = match parse_retry_delays(retry_delays) {
         Ok(delays) => delays,
-        Err(message) => return report_to(stdout, stderr, &message, json, EXIT_USAGE, "usage"),
+        Err(message) => return Failure::Usage.report(stdout, stderr, &message, json),
     };
     let database = data_dir.join(DATABASE_FILE);
     let prepared = tokio::task::spawn_blocking({
@@ -995,20 +1005,18 @@ pub(crate) async fn run_download(
     .await;
     let (installed, declared) = match prepared {
         Ok(Ok(rows)) => rows,
-        Ok(Err(message)) => return report_to(stdout, stderr, &message, json, 1, "error"),
-        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Ok(Err(message)) => return Failure::Error.report(stdout, stderr, &message, json),
+        Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
     };
     if let Some(version) = declared
         .iter()
         .find(|version| !library_version_supported(version))
     {
-        return report_to(
+        return Failure::Error.report(
             stdout,
             stderr,
             &format!("extension library version {version} is not supported"),
             json,
-            1,
-            "error",
         );
     }
 
@@ -1018,14 +1026,7 @@ pub(crate) async fn run_download(
             Ok(client) => Arc::new(client),
             Err(error) => {
                 drain_notifications(&mut receiver, stderr, no_progress);
-                return report_to(
-                    stdout,
-                    stderr,
-                    &error.to_string(),
-                    json,
-                    EXIT_BRIDGE_UNAVAILABLE,
-                    "bridge_unavailable",
-                );
+                return Failure::BridgeUnavailable.report(stdout, stderr, &error.to_string(), json);
             }
         };
     let mut closed = false;
@@ -1046,14 +1047,7 @@ pub(crate) async fn run_download(
         Ok(catalog) => catalog,
         Err(error) => {
             drain_notifications(&mut receiver, stderr, no_progress);
-            return report_to(
-                stdout,
-                stderr,
-                &error.to_string(),
-                json,
-                EXIT_BRIDGE_UNAVAILABLE,
-                "bridge_unavailable",
-            );
+            return Failure::BridgeUnavailable.report(stdout, stderr, &error.to_string(), json);
         }
     };
     for warning in warnings {
@@ -1061,26 +1055,65 @@ pub(crate) async fn run_download(
         let _ = stderr.flush();
     }
 
+    // A selector on a queued run limits which jobs run. It uses the same
+    // selection and the same no-match outcome as the URL form.
+    let queued_selection: Option<Vec<SelectedSource>> = match (url, selector) {
+        (None, Some(value)) => {
+            let selected = select_sources(
+                catalog
+                    .iter()
+                    .map(|candidate| SelectedSource {
+                        package: candidate.package.clone(),
+                        jar_path: candidate.jar_path.clone(),
+                        source: candidate.source.clone(),
+                    })
+                    .collect(),
+                Some(value),
+            );
+            if selected.is_empty() {
+                drain_notifications(&mut receiver, stderr, no_progress);
+                return Failure::Usage.report(
+                    stdout,
+                    stderr,
+                    &format!(
+                        "no source matches {value}; pass --source PACKAGE:SOURCE_ID to name one package"
+                    ),
+                    json,
+                );
+            }
+            Some(selected)
+        }
+        _ => None,
+    };
+
     let mut target_job_id: Option<i64> = None;
     if let Some(url) = url {
-        let matches: Vec<_> = catalog
+        let selected = select_sources(
+            catalog
+                .iter()
+                .map(|candidate| SelectedSource {
+                    package: candidate.package.clone(),
+                    jar_path: candidate.jar_path.clone(),
+                    source: candidate.source.clone(),
+                })
+                .collect(),
+            selector,
+        );
+        let matches: Vec<SourceCandidate> = selected
             .iter()
-            .filter(|candidate| match selector {
-                Some(value) => {
-                    candidate.source.id == value
-                        || candidate.source.name.eq_ignore_ascii_case(value)
-                }
-                None => true,
+            .filter_map(|wanted| {
+                catalog.iter().find(|candidate| {
+                    candidate.package == wanted.package
+                        && candidate.jar_path == wanted.jar_path
+                        && candidate.source.id == wanted.source.id
+                })
             })
             .cloned()
             .collect();
         if matches.len() > 1 {
-            let candidates: Vec<_> = matches
-                .iter()
-                .map(|candidate| format!("{} ({})", candidate.source.name, candidate.source.id))
-                .collect();
+            let candidates: Vec<_> = selected.iter().map(source_candidate_label).collect();
             drain_notifications(&mut receiver, stderr, no_progress);
-            return report_to(
+            return Failure::Error.report(
                 stdout,
                 stderr,
                 &format!(
@@ -1088,21 +1121,23 @@ pub(crate) async fn run_download(
                     candidates.join(", ")
                 ),
                 json,
-                1,
-                "error",
             );
         }
         let Some(candidate) = matches.into_iter().next() else {
-            let message = match selector {
-                Some(value) => format!("no source matches {value}"),
-                None => "no source is available; install an extension first".to_owned(),
-            };
-            let (code, error_code) = match selector {
-                Some(_) => (EXIT_USAGE, "usage"),
-                None => (1, "error"),
+            let (message, failure) = match selector {
+                Some(value) => (
+                    format!(
+                        "no source matches {value}; pass --source PACKAGE:SOURCE_ID to name one package"
+                    ),
+                    Failure::Usage,
+                ),
+                None => (
+                    "no source is available; install an extension first".to_owned(),
+                    Failure::Error,
+                ),
             };
             drain_notifications(&mut receiver, stderr, no_progress);
-            return report_to(stdout, stderr, &message, json, code, error_code);
+            return failure.report(stdout, stderr, &message, json);
         };
         let manga_url = series_url_candidate(url);
         let enqueued = tokio::task::spawn_blocking({
@@ -1118,11 +1153,11 @@ pub(crate) async fn run_download(
             }
             Ok(Err(message)) => {
                 drain_notifications(&mut receiver, stderr, no_progress);
-                return report_to(stdout, stderr, &message, json, 1, "error");
+                return Failure::Error.report(stdout, stderr, &message, json);
             }
             Err(error) => {
                 drain_notifications(&mut receiver, stderr, no_progress);
-                return report_to(stdout, stderr, &error.to_string(), json, 1, "error");
+                return Failure::Error.report(stdout, stderr, &error.to_string(), json);
             }
         }
     }
@@ -1139,11 +1174,41 @@ pub(crate) async fn run_download(
     .await;
     let jobs = match queued {
         Ok(Ok(jobs)) => jobs,
-        Ok(Err(message)) => return report_to(stdout, stderr, &message, json, 1, "error"),
-        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Ok(Err(message)) => return Failure::Error.report(stdout, stderr, &message, json),
+        Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
     };
     let jobs = if let Some(id) = target_job_id {
         jobs.into_iter().filter(|job| job.id == id).collect()
+    } else {
+        jobs
+    };
+    let jobs = if let Some(selected) = &queued_selection {
+        jobs.into_iter()
+            .filter(|job| {
+                let candidate = if let (Some(id), Some(jar)) = (&job.source_id, &job.jar_path) {
+                    catalog
+                        .iter()
+                        .find(|candidate| candidate.source.id == *id && candidate.jar_path == *jar)
+                } else {
+                    let by_name: Vec<_> = catalog
+                        .iter()
+                        .filter(|candidate| candidate.source.name == job.source)
+                        .collect();
+                    if by_name.len() == 1 {
+                        Some(by_name[0])
+                    } else {
+                        None
+                    }
+                };
+                candidate.is_some_and(|candidate| {
+                    selected.iter().any(|wanted| {
+                        wanted.package == candidate.package
+                            && wanted.jar_path == candidate.jar_path
+                            && wanted.source.id == candidate.source.id
+                    })
+                })
+            })
+            .collect()
     } else {
         jobs
     };
@@ -1250,14 +1315,7 @@ pub(crate) async fn run_download(
     drop(context);
     if let Some(error) = fatal {
         if outcomes.is_empty() {
-            let code = report_to(
-                stdout,
-                stderr,
-                &error.to_string(),
-                json,
-                EXIT_BRIDGE_UNAVAILABLE,
-                "bridge_unavailable",
-            );
+            let code = Failure::BridgeUnavailable.report(stdout, stderr, &error.to_string(), json);
             close_arc_client(client).await;
             return code;
         }
@@ -1271,13 +1329,11 @@ pub(crate) async fn run_download(
         }
         let (succeeded, failed) = download_outcome_lists(&outcomes);
         let details = json!({ "succeeded": succeeded, "failed": failed });
-        let code = report_with_details(
+        let code = Failure::BridgeUnavailable.report_with_details(
             stdout,
             stderr,
             &error.to_string(),
             json,
-            EXIT_BRIDGE_UNAVAILABLE,
-            "bridge_unavailable",
             &details,
         );
         close_arc_client(client).await;

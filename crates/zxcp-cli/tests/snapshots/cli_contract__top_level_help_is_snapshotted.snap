@@ -1,8 +1,9 @@
 ---
 source: crates/zxcp-cli/tests/cli_contract.rs
-expression: "String::from_utf8(output.stdout).expect(\"help is UTF-8\")"
+assertion_line: 553
+expression: normalize_help_for_snapshot(text)
 ---
-CLI downloader for comics. Bridge requests time out after 120 seconds and Java version probes time out after 10 seconds.
+CLI downloader for comics. Bridge requests time out after 120 seconds and Java version probes time out after 10 seconds. Exit codes: 0 success, 1 general error, 2 usage error, 3 partial download (mixed outcome), 4 confirmation required, 5 bridge unavailable or incompatible. Relative --config and --data-dir paths resolve against the current working directory.
 
 Usage: zxcp [OPTIONS] <COMMAND>
 
@@ -40,7 +41,7 @@ Options:
           Suppress progress notices
 
       --config <FILE>
-          Read settings from this JSON file
+          Read settings from this JSON file; an explicit --data-dir overrides its data_dir and the file is still validated
 
   -h, --help
           Print help (see a summary with '-h')

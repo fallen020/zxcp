@@ -1202,6 +1202,76 @@ async fn two_sources_with_the_same_name_both_run() {
 }
 
 #[tokio::test]
+async fn a_selector_on_a_queued_run_downloads_only_matching_jobs() {
+    let dir = test_dir("queued-selector");
+    let mut routes = HashMap::new();
+    routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
+    for index in 0..2 {
+        routes.insert(format!("/page-{index}.bin"), PNG.to_vec());
+    }
+    let (base, server) = image_server(routes, None).await;
+    let specs: Vec<_> = (0..2).map(|index| Spec::new(index, &base, true)).collect();
+    seed(dir.path(), &specs);
+    {
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        for spec in &specs {
+            store
+                .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
+                .expect("queue chapter");
+        }
+    }
+    let output = dir.path().join("out");
+    let mut cli = queue_run(dir.path(), &output);
+    if let Command::Download { source, .. } = &mut cli.command {
+        *source = Some("dev.example.source2:201".to_owned());
+    }
+    let (code, stdout, stderr) = run(cli, factory(&base, specs.clone())).await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    // A one-chapter success is the chapter object itself, with no list.
+    assert_eq!(data["chapterUrl"], specs[1].chapter_url, "data: {data}");
+    assert!(data["chapters"].is_null(), "second job also ran: {data}");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let unfinished = store.find_unfinished_jobs().expect("unfinished jobs");
+    assert_eq!(unfinished.len(), 1, "the other source job must stay queued");
+    assert_eq!(unfinished[0].chapter_url, specs[0].chapter_url);
+}
+
+#[tokio::test]
+async fn a_selector_matching_no_queued_source_is_a_usage_error() {
+    let dir = test_dir("queued-selector-missing");
+    let (base, server) = image_server(HashMap::new(), None).await;
+    let specs: Vec<_> = (0..2).map(|index| Spec::new(index, &base, true)).collect();
+    seed(dir.path(), &specs);
+    {
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        for spec in &specs {
+            store
+                .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
+                .expect("queue chapter");
+        }
+    }
+    let output = dir.path().join("out");
+    let mut cli = queue_run(dir.path(), &output);
+    if let Command::Download { source, .. } = &mut cli.command {
+        *source = Some("missing".to_owned());
+    }
+    let (code, stdout, stderr) = run(cli, factory(&base, specs)).await;
+    server.abort();
+
+    assert_eq!(code, 2, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(parse(&stdout)["code"], "usage");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    assert_eq!(
+        store.find_unfinished_jobs().expect("unfinished jobs").len(),
+        2,
+        "no job may run for an unmatched selector"
+    );
+}
+
+#[tokio::test]
 async fn retry_delays_are_validated_and_configurable() {
     assert_eq!(
         parse_retry_delays("1,2,3").expect("valid schedule"),

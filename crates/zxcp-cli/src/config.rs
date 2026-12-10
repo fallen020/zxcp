@@ -26,28 +26,52 @@ pub(crate) fn prepare_data_dir(directory: &Path) -> std::io::Result<PathBuf> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConfigFile {
     data_dir: Option<PathBuf>,
 }
 
 /// Resolves the data directory from the explicit flag, the config file, then the default.
 ///
+/// An explicit config file is always read and validated, even when an explicit
+/// data directory is present. The explicit directory then wins for the data
+/// directory only. Relative paths resolve against the current working
+/// directory.
+///
 /// # Errors
 ///
-/// Returns a usage message when the requested config file cannot be read or parsed.
+/// Returns a usage message when the requested config file cannot be read or
+/// parsed, names an unknown key, or sets an empty data directory, and when
+/// the explicit data directory is empty.
 pub(crate) fn resolve_data_dir(
     explicit: Option<&Path>,
     config: Option<&Path>,
 ) -> Result<PathBuf, String> {
+    let from_config = match config {
+        Some(path) => {
+            let contents = fs::read_to_string(path)
+                .map_err(|error| format!("cannot read config {}: {error}", path.display()))?;
+            let parsed: ConfigFile = serde_json::from_str(&contents)
+                .map_err(|error| format!("invalid config {}: {error}", path.display()))?;
+            if parsed
+                .data_dir
+                .as_ref()
+                .is_some_and(|directory| directory.to_string_lossy().trim().is_empty())
+            {
+                return Err(format!(
+                    "invalid config {}: data_dir must not be empty",
+                    path.display()
+                ));
+            }
+            parsed.data_dir
+        }
+        None => None,
+    };
     if let Some(directory) = explicit {
+        if directory.to_string_lossy().trim().is_empty() {
+            return Err("data directory must not be empty".to_owned());
+        }
         return Ok(directory.to_path_buf());
     }
-    let Some(path) = config else {
-        return Ok(default_data_dir());
-    };
-    let contents = fs::read_to_string(path)
-        .map_err(|error| format!("cannot read config {}: {error}", path.display()))?;
-    let parsed: ConfigFile = serde_json::from_str(&contents)
-        .map_err(|error| format!("invalid config {}: {error}", path.display()))?;
-    Ok(parsed.data_dir.unwrap_or_else(default_data_dir))
+    Ok(from_config.unwrap_or_else(default_data_dir))
 }

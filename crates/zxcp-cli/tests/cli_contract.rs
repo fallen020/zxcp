@@ -106,27 +106,38 @@ fn global_flags_are_accepted_on_several_commands() {
     let data = TempDir::new().expect("data directory");
     let config = config_file(&config, &json!({}));
 
-    for args in [
-        vec!["repo", "list"],
-        vec!["ext", "list"],
-        vec!["jre", "list"],
-        vec!["search", "nothing"],
-    ] {
+    // Each command has one expected outcome under the same flag set. Search
+    // on an empty data directory exits 1 with the no-source error.
+    let expected: &[(&[&str], Option<i32>)] = &[
+        (&["repo", "list"], Some(0)),
+        (&["ext", "list"], Some(0)),
+        (&["jre", "list"], Some(0)),
+        (&["search", "nothing"], Some(1)),
+    ];
+    for (args, code) in expected {
         let output = cli()
             .args(["-q", "-vv", "--no-color", "--no-progress"])
             .arg("--config")
             .arg(&config)
             .arg("--data-dir")
             .arg(data.path())
-            .args(args.clone())
+            .args(*args)
             .output()
             .expect("run with global flags");
 
-        assert_ne!(
+        assert_eq!(
             output.status.code(),
-            Some(2),
-            "command {args:?} rejected flags"
+            *code,
+            "command {args:?} stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
+        if *args == ["search", "nothing"] {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("no source is available"),
+                "stderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }
 
@@ -134,6 +145,15 @@ fn global_flags_are_accepted_on_several_commands() {
 fn the_config_data_dir_is_used_without_an_explicit_one() {
     let config = TempDir::new().expect("config directory");
     let data = TempDir::new().expect("data directory");
+    // Seed the runtime manifest only in the configured directory. The seeded
+    // version in the list result proves that directory was read.
+    let jre_dir = data.path().join("jre");
+    std::fs::create_dir_all(&jre_dir).expect("create runtime directory");
+    std::fs::write(
+        jre_dir.join("manifest.json"),
+        br#"{"version":"21-test","directory":"runtime-test","os":"linux","arch":"x86_64"}"#,
+    )
+    .expect("write runtime manifest");
     let config = config_file(&config, &json!({ "data_dir": data.path() }));
 
     let output = cli()
@@ -147,7 +167,8 @@ fn the_config_data_dir_is_used_without_an_explicit_one() {
     assert!(output.status.success());
     let result: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
     assert_eq!(result["ok"], true);
-    assert!(data.path().join("jre").exists() || data.path().exists());
+    assert_eq!(result["installed"]["version"], "21-test");
+    assert_eq!(result["installed"]["directory"], "runtime-test");
 }
 
 #[test]
@@ -189,6 +210,166 @@ fn a_missing_config_is_a_usage_error() {
     assert_eq!(output.status.code(), Some(2));
     let error: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
     assert_eq!(error["code"], "usage");
+}
+
+#[test]
+fn an_explicit_data_dir_still_requires_a_valid_config() {
+    let dir = TempDir::new().expect("directory");
+    let data = TempDir::new().expect("data directory");
+    let malformed = dir.path().join("bad.json");
+    std::fs::write(&malformed, b"{not json").expect("write malformed config");
+
+    for config in [malformed, dir.path().join("absent.json")] {
+        let output = cli()
+            .arg("--json")
+            .arg("--config")
+            .arg(&config)
+            .arg("--data-dir")
+            .arg(data.path())
+            .args(["jre", "list"])
+            .output()
+            .expect("run with explicit data dir and bad config");
+
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "config: {}",
+            config.display()
+        );
+        let error: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
+        assert_eq!(error["code"], "usage");
+    }
+}
+
+#[test]
+fn an_unknown_config_key_is_a_usage_error() {
+    let config = TempDir::new().expect("config directory");
+    let config = config_file(&config, &json!({ "dta_dir": "/tmp/nowhere" }));
+
+    let output = cli()
+        .arg("--json")
+        .arg("--config")
+        .arg(&config)
+        .args(["jre", "list"])
+        .output()
+        .expect("run with unknown config key");
+
+    assert_eq!(output.status.code(), Some(2));
+    let error: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
+    assert_eq!(error["code"], "usage");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("unknown field")),
+        "message: {}",
+        error["message"]
+    );
+}
+
+#[test]
+fn an_empty_config_data_dir_is_a_usage_error() {
+    let config = TempDir::new().expect("config directory");
+    let config = config_file(&config, &json!({ "data_dir": "" }));
+
+    let output = cli()
+        .arg("--json")
+        .arg("--config")
+        .arg(&config)
+        .args(["jre", "list"])
+        .output()
+        .expect("run with empty config data dir");
+
+    assert_eq!(output.status.code(), Some(2));
+    let error: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
+    assert_eq!(error["code"], "usage");
+}
+
+#[test]
+fn a_whitespace_only_data_dir_is_a_usage_error() {
+    let config_dir = TempDir::new().expect("config directory");
+    let config = config_file(&config_dir, &json!({ "data_dir": " " }));
+
+    let from_config = cli()
+        .current_dir(config_dir.path())
+        .arg("--json")
+        .arg("--config")
+        .arg(&config)
+        .args(["jre", "list"])
+        .output()
+        .expect("run with whitespace config data dir");
+    assert_eq!(from_config.status.code(), Some(2));
+    assert!(
+        !config_dir.path().join(" ").exists(),
+        "whitespace data dir was created"
+    );
+
+    let work = TempDir::new().expect("working directory");
+    let from_flag = cli()
+        .current_dir(work.path())
+        .arg("--json")
+        .arg("--data-dir")
+        .arg(" ")
+        .args(["jre", "list"])
+        .output()
+        .expect("run with whitespace data dir flag");
+    assert_eq!(from_flag.status.code(), Some(2));
+    assert!(
+        !work.path().join(" ").exists(),
+        "whitespace data dir was created"
+    );
+
+    let empty_flag = cli()
+        .current_dir(work.path())
+        .arg("--json")
+        .arg("--data-dir")
+        .arg("")
+        .args(["jre", "list"])
+        .output()
+        .expect("run with empty data dir flag");
+    assert_eq!(empty_flag.status.code(), Some(2));
+}
+
+#[test]
+fn a_relative_config_data_dir_resolves_against_the_working_directory() {
+    let work = TempDir::new().expect("working directory");
+    let config_dir = TempDir::new().expect("config directory");
+    let config = config_file(&config_dir, &json!({ "data_dir": "relative-data" }));
+
+    let output = cli()
+        .current_dir(work.path())
+        .arg("--json")
+        .arg("--config")
+        .arg(&config)
+        .args(["repo", "list"])
+        .output()
+        .expect("run with relative config data dir");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        work.path().join("relative-data/zxcp.sqlite3").exists(),
+        "relative data dir was not created under the working directory"
+    );
+    assert!(
+        !config_dir.path().join("relative-data").exists(),
+        "relative data dir resolved against the config directory"
+    );
+}
+
+#[test]
+fn top_level_help_documents_every_exit_code_in_the_table() {
+    let output = cli().arg("--help").output().expect("run --help");
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).expect("help is UTF-8");
+    for (code, description) in EXIT_CODE_TABLE {
+        assert!(
+            text.contains(&format!("{code} {description}")),
+            "help omits exit code {code} ({description}): {text}"
+        );
+    }
 }
 
 #[test]

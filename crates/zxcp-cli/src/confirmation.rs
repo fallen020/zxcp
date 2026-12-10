@@ -79,14 +79,6 @@ fn candidate_fingerprint(error: &zxcp_ext::Error) -> Option<&str> {
     }
 }
 
-pub(crate) fn is_trust_error(error: &zxcp_ext::Error) -> bool {
-    matches!(
-        error,
-        zxcp_ext::Error::FingerprintChanged { .. }
-            | zxcp_ext::Error::TrustConfirmationRequired { .. }
-    )
-}
-
 pub(crate) fn trust_details(error: &zxcp_ext::Error) -> Value {
     let mut details = serde_json::Map::new();
     if let zxcp_ext::Error::FingerprintChanged { pinned, .. } = error {
@@ -94,6 +86,18 @@ pub(crate) fn trust_details(error: &zxcp_ext::Error) -> Value {
     }
     if let Some(fingerprint) = candidate_fingerprint(error) {
         details.insert("candidateFingerprint".to_owned(), json!(fingerprint));
+    } else if matches!(
+        error,
+        zxcp_ext::Error::TrustConfirmationRequired {
+            candidate: None,
+            ..
+        }
+    ) {
+        // No fingerprint was published, so there is no candidate identity.
+        details.insert(
+            "candidateFingerprint".to_owned(),
+            json!(zxcp_ext::index::NO_SIGNING_KEY),
+        );
     }
     Value::Object(details)
 }

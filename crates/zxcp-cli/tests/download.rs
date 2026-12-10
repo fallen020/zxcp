@@ -620,6 +620,84 @@ async fn an_unmatched_source_selector_is_a_usage_error() {
 }
 
 #[tokio::test]
+async fn a_package_qualified_source_selector_downloads_the_chapter() {
+    let dir = test_dir("qualified-source");
+    seed_installed(dir.path());
+    let (base, server) = image_server(routes(true)).await;
+    let output = dir.path().join("out");
+    let (code, stdout, stderr) = run(
+        download(
+            CHAPTER_URL,
+            Some("dev.example.alpha:123"),
+            &output,
+            dir.path(),
+        ),
+        bridge_factory(&base, true, false),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(parse(&stdout)["command"], "download");
+}
+
+#[tokio::test]
+async fn an_empty_chapter_url_is_a_usage_error_without_a_queue_write() {
+    let dir = test_dir("empty-url");
+    let factory = respond::responding_factory(
+        vec![(
+            "source.list",
+            Reply::Result(serde_json::from_str(SOURCES).expect("source result")),
+        )],
+        None,
+    );
+    let (code, stdout, stderr) = run(
+        download("", None, &dir.path().join("out"), dir.path()),
+        factory,
+    )
+    .await;
+
+    assert_eq!(code, 2, "stderr: {stderr}, stdout: {stdout}");
+    let error = parse(&stdout);
+    assert_eq!(error["code"], "usage");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("chapter URL")),
+        "error: {error}"
+    );
+    assert!(
+        !dir.path().join("zxcp.sqlite3").exists(),
+        "empty URL created a store or queue row"
+    );
+}
+
+#[tokio::test]
+async fn a_selector_on_an_empty_store_is_a_usage_error() {
+    let dir = test_dir("empty-store-selector");
+    let factory = respond::responding_factory(
+        vec![(
+            "source.list",
+            Reply::Result(serde_json::from_str(SOURCES).expect("source result")),
+        )],
+        None,
+    );
+    let (code, stdout, _) = run(
+        download(
+            CHAPTER_URL,
+            Some("missing"),
+            &dir.path().join("out"),
+            dir.path(),
+        ),
+        factory,
+    )
+    .await;
+
+    assert_eq!(code, 2);
+    assert_eq!(parse(&stdout)["code"], "usage");
+}
+
+#[tokio::test]
 async fn a_chapter_url_absent_from_the_series_is_a_general_error() {
     let dir = test_dir("unknown-chapter");
     seed_installed(dir.path());

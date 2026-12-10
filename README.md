@@ -82,7 +82,8 @@ Copy the generated file into the directory your shell reads for completions (for
 | `zxcp repo add <URL>` | Add a repository by index URL or base URL. |
 | `zxcp repo list` | List configured repositories. |
 | `zxcp repo update` | Refetch stored repository indexes. |
-| `zxcp repo remove <NAME>` | Remove a configured repository. |
+| `zxcp repo remove <NAME>` or `zxcp repo remove --url <INDEX_URL>` | Remove a configured repository. |
+| `zxcp repo remove <NAME> --url <INDEX_URL>` | Remove one repository when names are duplicated. |
 | `zxcp ext list` | List extensions from stored indexes. |
 | `zxcp ext search <QUERY>` | Find extensions by name or source name. |
 | `zxcp ext install <PACKAGE>` | Download and verify an extension JAR artifact. |
@@ -104,6 +105,7 @@ zxcp repo add https://example.invalid/index.pb
 zxcp ext search action
 zxcp ext install com.example.extension
 zxcp search "series title" --source 123456789
+zxcp search "series title" --source com.example.extension:123456789
 zxcp manga https://example.invalid/series/1 --source 123456789
 zxcp download https://example.invalid/chapter/1 --source 123456789 -o ./downloads
 zxcp --json repo list

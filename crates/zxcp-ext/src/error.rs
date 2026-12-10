@@ -96,7 +96,7 @@ pub enum Error {
     },
 
     /// Several repositories share the name used to select one for removal.
-    #[error("multiple repositories are named {name}; use a unique name")]
+    #[error("multiple repositories are named {name}")]
     AmbiguousRepositoryName {
         /// The name that matched more than one repository.
         name: String,
