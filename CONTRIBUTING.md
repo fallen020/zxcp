@@ -15,7 +15,7 @@ Install these tools first:
 
 Detekt 1.23.8 fails on JDK 25, so the JVM gate runs on Java 21. The Kotlin host uses the committed Gradle wrapper in `bridge-jvm/`, so no system Gradle install is needed.
 
-The workflow lint downloads a pinned actionlint build on Linux x86_64 when none is installed. On other platforms, put actionlint 1.7.12 on your `PATH` first.
+The workflow lint uses `actionlint` from your `PATH`. If it is not installed, the workflow step is skipped with an install hint (exit stays green); CI installs a pinned, checksum-verified 1.7.12 build instead. Install locally from https://github.com/rhysd/actionlint/releases.
 
 Build the bridge JAR before running a build or tests that need it:
 
@@ -70,12 +70,27 @@ python3 scripts/check.py
 
 The script runs the scopes in this order:
 
-- Python. Ruff format and lint run when a Python check file changed (a direct `scripts/*.py` file, a module under `scripts/tests/`, `scripts/pyproject.toml`, or `scripts/.gitignore`). The unit tests in `scripts/tests/` run whenever the python scope runs.
+- Python. Ruff format and lint run when a Python check file changed (a direct `scripts/*.py` file, a module under `scripts/tests/`, `scripts/pyproject.toml`, `scripts/uv.lock`, or `scripts/.gitignore`). The unit tests in `scripts/tests/` run whenever the python scope runs.
 - Rust. `cargo fmt --check`, Clippy with warnings denied, `cargo test`, and `cargo doc`.
-- JVM. `ktlintCheck`, `detekt`, `test`, and `build` in one Gradle call.
+- JVM. `ktlintCheck`, `detekt`, `check`, and `bridgeJar` in one Gradle call.
 - Workflow. `actionlint` over `.github/workflows/*.yml` and `*.yaml`.
 
 A failing step stops the run. The default run includes every scope, workflow linting included. Use `--only` to run a subset in the same order.
+
+## Running checks
+
+`scripts/check.py` accepts scopes (`python`, `rust`, `jvm`, `workflow`) or individual step ids (`python:ruff-check`, `rust:clippy`, `jvm:gradle`, and so on) in `--only`. A unique prefix or substring also works, so `--only clippy` runs the Clippy step. Useful options:
+
+- `--quick` runs only Ruff format and lint, `cargo fmt`, Clippy, and actionlint.
+- `--fix` applies formatting (Ruff format and `cargo fmt`) instead of only checking, and lists the files it changed.
+- `--changed` runs only the scopes whose inputs changed since the base ref (`--base`/`--since <ref>` sets that ref; without `--changed` or `--plan` it only affects Python change detection). A change under `bridge-jvm/` also runs the JVM step before the Rust steps, because the Rust build embeds the bridge JAR. Selecting zero steps is a usage error.
+- `--keep-going` runs the remaining steps after a failure. `-v` streams full command output live. `--format` takes `pretty`, `plain`, `json`, or `github` (JSON Lines go to stdout, human text to stderr).
+- `--list` prints the steps that would run without running them; add `--format json` for machine-readable output. Per-step logs land in `target/zxcp-check/`.
+- `--doctor` prints installed tool versions against what the gates expect. `--jobs N` runs scope lanes in parallel (steps stay serial within a lane); `--timeout <secs>` bounds each step.
+
+Exit codes are `0` (pass), `1` (a gate step failed), `2` (usage error), and `3` (environment failure, such as a missing tool). Step summaries always show the real child exit code.
+
+Optional local hook (not installed by the scripts): point `.git/hooks/pre-commit` at `python3 scripts/check.py --quick --changed` to run the quick changed-scopes gate before committing. Set `ZXCP_SKIP_HOOKS=1` in the hook to bypass it.
 
 For more gate options, run:
 
