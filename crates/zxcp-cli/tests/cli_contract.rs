@@ -38,6 +38,16 @@ fn config_file(dir: &TempDir, body: &Value) -> std::path::PathBuf {
     path
 }
 
+fn entry_names(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .expect("read directory entries")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .collect();
+    names.sort();
+    names
+}
+
 #[test]
 fn top_level_help_lists_every_command_with_a_description() {
     let output = cli().arg("--help").output().expect("run --help");
@@ -288,6 +298,7 @@ fn an_empty_config_data_dir_is_a_usage_error() {
 fn a_whitespace_only_data_dir_is_a_usage_error() {
     let config_dir = TempDir::new().expect("config directory");
     let config = config_file(&config_dir, &json!({ "data_dir": " " }));
+    let config_before = entry_names(config_dir.path());
 
     let from_config = cli()
         .current_dir(config_dir.path())
@@ -298,12 +309,14 @@ fn a_whitespace_only_data_dir_is_a_usage_error() {
         .output()
         .expect("run with whitespace config data dir");
     assert_eq!(from_config.status.code(), Some(2));
-    assert!(
-        !config_dir.path().join(" ").exists(),
-        "whitespace data dir was created"
+    assert_eq!(
+        entry_names(config_dir.path()),
+        config_before,
+        "directory entries changed"
     );
 
     let work = TempDir::new().expect("working directory");
+    let work_before = entry_names(work.path());
     let from_flag = cli()
         .current_dir(work.path())
         .arg("--json")
@@ -313,9 +326,10 @@ fn a_whitespace_only_data_dir_is_a_usage_error() {
         .output()
         .expect("run with whitespace data dir flag");
     assert_eq!(from_flag.status.code(), Some(2));
-    assert!(
-        !work.path().join(" ").exists(),
-        "whitespace data dir was created"
+    assert_eq!(
+        entry_names(work.path()),
+        work_before,
+        "directory entries changed"
     );
 
     let empty_flag = cli()

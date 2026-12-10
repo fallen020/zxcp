@@ -191,7 +191,11 @@ fn request(root: &Path) -> ChapterRequest {
 }
 
 fn series_dir(root: &Path) -> PathBuf {
-    root.join("Alpha Source").join("Alpha Series")
+    // Production canonicalizes the series directory, so expected paths
+    // must canonicalize the output prefix when the temp directory is
+    // reached through a symlink.
+    let base = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    base.join("Alpha Source").join("Alpha Series")
 }
 
 fn seed_owner(staging: &Path) {

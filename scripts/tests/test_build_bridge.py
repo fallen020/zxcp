@@ -420,7 +420,7 @@ class SigintWrapperTests(unittest.TestCase):
                 "sys.modules['bb'] = mod\n"
                 "spec.loader.exec_module(mod)\n"
                 f"Path({str(ready)!r}).write_text('ready')\n"
-                "code = mod.main([])\n"
+                "code = mod.main(['--format', 'plain'])\n"
                 "print('CODE', code, flush=True)\n"
                 "sys.exit(code)\n"
             )
