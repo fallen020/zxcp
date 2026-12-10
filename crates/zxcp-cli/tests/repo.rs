@@ -514,6 +514,68 @@ async fn a_non_protobuf_index_is_rejected_with_a_clear_error() {
     );
 }
 
+struct FailingWriter;
+
+impl std::io::Write for FailingWriter {
+    fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("stdout is closed"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::other("stdout is closed"))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_update_human_write_failure_exits_one() {
+    use zxcp_cli::{Cli, Command as CliCommand, RepoCommand, no_confirmation, run_with_streams};
+
+    let (base, server) = serve(|_| vec![("/index.pb", INLINE.to_vec())]).await;
+    let dir = data_dir("update-write-failure");
+    {
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open store");
+        store
+            .add_repository(
+                &Repository {
+                    name: "Comic Repository".to_owned(),
+                    index_url: format!("{base}/index.pb"),
+                    badge: "community".to_owned(),
+                    website: "https://example.test".to_owned(),
+                    signing_key: FINGERPRINT.to_owned(),
+                },
+                &[],
+            )
+            .expect("insert repository");
+    }
+    let cli = Cli {
+        json: false,
+        yes: false,
+        data_dir: Some(dir.path().to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
+        command: CliCommand::Repo {
+            action: RepoCommand::Update,
+        },
+    };
+    let mut stderr = Vec::new();
+    let code = run_with_streams(
+        cli,
+        Box::new(|| Box::pin(async { Err(zxcp_bridge::BridgeError::JarNotEmbedded) })),
+        &mut FailingWriter,
+        &mut stderr,
+        no_confirmation(),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, 1);
+    let errors = String::from_utf8_lossy(&stderr);
+    assert!(errors.contains("stdout is closed"), "stderr: {errors}");
+}
+
 #[test]
 fn repo_list_with_a_closed_stdout_exits_one_without_panicking() {
     let dir = data_dir("closed-stdout");

@@ -9,14 +9,22 @@ use std::{
     ffi::OsString,
     future::Future,
     path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
 };
 
-use tokio::process::Command;
+use tokio::{io::AsyncReadExt, process::Command};
 
 use crate::jre::managed_java_path;
 
 /// The lowest Java version the CLI can use.
 pub const MIN_JAVA_MAJOR: u32 = 21;
+
+/// How long one `java -version` probe may run.
+pub const JAVA_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most probe output kept from each stream; the rest is discarded.
+pub const PROBE_OUTPUT_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Where a Java candidate came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,16 +92,22 @@ impl JavaSources {
     ) -> Self {
         let executable = java_executable_name();
         let mut candidates = Vec::new();
-        if let Some(java) = zxcp_java {
+        // An empty value means unset. A relative JAVA_HOME is skipped, so
+        // the JAVA_HOME candidate cannot resolve against the working directory.
+        if let Some(java) = zxcp_java.filter(|value| !value.is_empty()) {
             candidates.push(JavaCandidate {
                 kind: CandidateKind::Override,
                 path: PathBuf::from(java),
             });
         }
-        if let Some(home) = java_home {
+        if let Some(home) = java_home
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute())
+        {
             candidates.push(JavaCandidate {
                 kind: CandidateKind::Home,
-                path: PathBuf::from(home).join("bin").join(executable),
+                path: home.join("bin").join(executable),
             });
         }
         if let Some(java) = managed_java_path(data_dir) {
@@ -104,7 +118,7 @@ impl JavaSources {
         }
         if let Some(path_var) = path_var {
             for directory in std::env::split_paths(&path_var) {
-                if directory.as_os_str().is_empty() {
+                if directory.as_os_str().is_empty() || !directory.is_absolute() {
                     continue;
                 }
                 candidates.push(JavaCandidate {
@@ -128,28 +142,141 @@ pub trait VersionProbe {
 }
 
 /// A probe that starts the candidate with `java -version`.
-pub struct CommandProbe;
+#[derive(Debug, Clone, Copy)]
+pub struct CommandProbe {
+    timeout: Duration,
+}
+
+impl Default for CommandProbe {
+    fn default() -> Self {
+        Self::new(JAVA_PROBE_TIMEOUT)
+    }
+}
+
+impl CommandProbe {
+    /// Creates a probe with a non-default timeout, for tests proving the bound.
+    #[must_use]
+    pub fn new(timeout: Duration) -> Self {
+        Self { timeout }
+    }
+}
 
 impl VersionProbe for CommandProbe {
     async fn version(&self, java: &Path) -> Result<String, JavaError> {
-        let output = Command::new(java)
-            .arg("-version")
-            .output()
-            .await
-            .map_err(|error| JavaError::ProbeFailed {
-                path: java.to_path_buf(),
+        let path = java.to_path_buf();
+        let probe_path = path.clone();
+        let run = async move {
+            let mut child = Command::new(&probe_path)
+                .arg("-version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|error| JavaError::ProbeFailed {
+                    path: probe_path.clone(),
+                    message: error.to_string(),
+                })?;
+            let stdout = child.stdout.take().ok_or_else(|| JavaError::ProbeFailed {
+                path: probe_path.clone(),
+                message: "could not capture version output".to_owned(),
+            })?;
+            let stderr = child.stderr.take().ok_or_else(|| JavaError::ProbeFailed {
+                path: probe_path.clone(),
+                message: "could not capture version output".to_owned(),
+            })?;
+            let (out, err) = tokio::try_join!(
+                read_capped(stdout, &probe_path),
+                read_capped(stderr, &probe_path),
+            )?;
+            let status = child.wait().await.map_err(|error| JavaError::ProbeFailed {
+                path: probe_path.clone(),
                 message: error.to_string(),
             })?;
-        let mut text = String::from_utf8_lossy(&output.stderr).into_owned();
-        text.push_str(&String::from_utf8_lossy(&output.stdout));
-        if !output.status.success() {
+            Ok::<_, JavaError>((status, out, err))
+        };
+        let (status, stdout, stderr) = match tokio::time::timeout(self.timeout, run).await {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(JavaError::Timeout {
+                    path,
+                    timeout: self.timeout,
+                });
+            }
+        };
+        let mut text = String::from_utf8_lossy(&stderr.head).into_owned();
+        text.push_str(&String::from_utf8_lossy(&stdout.head));
+        if !status.success() {
+            let mut detail = String::from_utf8_lossy(&stderr.tail).into_owned();
+            detail.push_str(&String::from_utf8_lossy(&stdout.tail));
+            let detail: String = detail
+                .trim()
+                .chars()
+                .rev()
+                .take(512)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let message = if detail.is_empty() {
+                format!("{status}")
+            } else {
+                format!("{status}: {detail}")
+            };
             return Err(JavaError::ProbeFailed {
                 path: java.to_path_buf(),
-                message: format!("{}", output.status),
+                message,
             });
         }
         Ok(text)
     }
+}
+
+/// One stream's probe output: the head kept for version parsing and the
+/// tail kept so a failed candidate still reports what it printed.
+struct CappedOutput {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+}
+
+const PROBE_TAIL_BYTES: usize = 4096;
+
+/// Drains the stream to the end (so a noisy candidate never blocks on a
+/// full pipe) while retaining at most the capped head and a short tail.
+async fn read_capped<R>(mut reader: R, path: &Path) -> Result<CappedOutput, JavaError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut output = CappedOutput {
+        head: Vec::new(),
+        tail: Vec::new(),
+    };
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = reader
+            .read(&mut chunk)
+            .await
+            .map_err(|error| JavaError::ProbeFailed {
+                path: path.to_path_buf(),
+                message: error.to_string(),
+            })?;
+        if read == 0 {
+            break;
+        }
+        let bytes = &chunk[..read];
+        let room = usize::try_from(PROBE_OUTPUT_MAX_BYTES)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(output.head.len());
+        output
+            .head
+            .extend_from_slice(&bytes[..room.min(bytes.len())]);
+        output.tail.extend_from_slice(bytes);
+        if output.tail.len() > PROBE_TAIL_BYTES {
+            let excess = output.tail.len() - PROBE_TAIL_BYTES;
+            output.tail.drain(..excess);
+        }
+    }
+    Ok(output)
 }
 
 /// A failure to find or validate a Java executable.
@@ -180,6 +307,15 @@ pub enum JavaError {
         path: PathBuf,
         /// The version it reported.
         version: u32,
+    },
+
+    /// The candidate did not answer `java -version` within its timeout.
+    #[error("java -version at {path} timed out after {timeout:?}")]
+    Timeout {
+        /// The candidate that timed out.
+        path: PathBuf,
+        /// The timeout that elapsed.
+        timeout: Duration,
     },
 
     /// No candidate was new enough.
@@ -246,7 +382,7 @@ pub async fn resolve_java(
             None if explicit => {
                 return Err(JavaError::Unparsable {
                     path: candidate.path.clone(),
-                    output,
+                    output: output.chars().take(512).collect(),
                 });
             }
             None => {

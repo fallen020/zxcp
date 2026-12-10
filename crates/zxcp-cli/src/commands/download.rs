@@ -407,7 +407,7 @@ struct DownloadContext {
 async fn source_catalog(
     client: &BridgeClient,
     installed: &[InstalledExtension],
-) -> Result<(Vec<SourceCandidate>, Vec<String>), BridgeError> {
+) -> Result<(Vec<SourceCandidate>, Vec<String>), String> {
     let mut candidates = Vec::new();
     let mut warnings = Vec::new();
     for record in installed {
@@ -419,6 +419,12 @@ async fn source_catalog(
                         source,
                     });
                 }
+            }
+            Err(error) if error.is_bridge_failure() => {
+                return Err(format!(
+                    "cannot list sources for {}: {error}",
+                    record.package
+                ));
             }
             Err(error) => warnings.push(format!(
                 "cannot list sources for {}: {error}",
@@ -524,13 +530,6 @@ fn failure_outcome(
         chapter_number,
         result: Err(failure),
     }
-}
-
-fn is_fatal_bridge(error: &BridgeError) -> bool {
-    !matches!(
-        error,
-        BridgeError::Rejected { .. } | BridgeError::Cancelled { .. }
-    )
 }
 
 async fn record_failure(handle: &StoredJob, staging: Option<&Path>, message: &str) -> String {
@@ -654,7 +653,7 @@ async fn run_source_group(
         .await
         {
             Ok(resolved) => resolved,
-            Err(PrepFailure::Bridge(error)) if is_fatal_bridge(&error) => {
+            Err(PrepFailure::Bridge(error)) if error.is_bridge_failure() => {
                 // Record this job too: the row must not sit in its pre-claim
                 // state with no record of why the run stopped here. A live
                 // claim by another run makes this a no-op by design.
@@ -835,8 +834,8 @@ fn download_outcome_lists(outcomes: &[ChapterOutcome]) -> (Vec<Value>, Vec<Value
 fn emit_download_summary(
     outcomes: &[ChapterOutcome],
     json: bool,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
 ) -> i32 {
     let succeeded: Vec<_> = outcomes
         .iter()
@@ -960,8 +959,8 @@ pub(crate) struct DownloadOptions<'a> {
 )]
 pub(crate) async fn run_download(
     options: DownloadOptions<'_>,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
 ) -> i32 {
     let DownloadOptions {
         url,
@@ -1245,9 +1244,13 @@ pub(crate) async fn run_download(
         }
     }
     drain_notifications(&mut receiver, stderr, no_progress);
+    // Explicit close on both tail exits. Earlier returns in this command
+    // rely on the drain-loop backstop in wait_for_reaps.
+    let client = Arc::clone(&context.client);
+    drop(context);
     if let Some(error) = fatal {
         if outcomes.is_empty() {
-            return report_to(
+            let code = report_to(
                 stdout,
                 stderr,
                 &error.to_string(),
@@ -1255,6 +1258,8 @@ pub(crate) async fn run_download(
                 EXIT_BRIDGE_UNAVAILABLE,
                 "bridge_unavailable",
             );
+            close_arc_client(client).await;
+            return code;
         }
         // The fatal error sets the exit code; chapters finished before it
         // are reported beside it instead of being discarded.
@@ -1266,7 +1271,7 @@ pub(crate) async fn run_download(
         }
         let (succeeded, failed) = download_outcome_lists(&outcomes);
         let details = json!({ "succeeded": succeeded, "failed": failed });
-        return report_with_details(
+        let code = report_with_details(
             stdout,
             stderr,
             &error.to_string(),
@@ -1275,8 +1280,18 @@ pub(crate) async fn run_download(
             "bridge_unavailable",
             &details,
         );
+        close_arc_client(client).await;
+        return code;
     }
-    emit_download_summary(&outcomes, json, stdout, stderr)
+    let code = emit_download_summary(&outcomes, json, stdout, stderr);
+    close_arc_client(client).await;
+    code
+}
+
+async fn close_arc_client(client: Arc<BridgeClient>) {
+    if let Ok(mut owned) = Arc::try_unwrap(client) {
+        owned.close().await;
+    }
 }
 
 #[cfg(test)]

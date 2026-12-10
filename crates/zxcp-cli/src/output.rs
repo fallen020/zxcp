@@ -34,31 +34,34 @@ pub const FAILURE_CODES: &[&str] = &[
 
 pub(crate) const EXIT_USAGE: i32 = 2;
 
-pub(crate) fn report(
+/// Writes a success message to the caller's streams. Quiet suppresses the
+/// human-mode success message; errors never pass through here.
+pub(crate) fn emit_output_to(
     message: &str,
+    human: Option<&str>,
     json: bool,
     quiet: bool,
-    exit_code: i32,
-    error_code: &str,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
 ) -> i32 {
-    let mut stdout = std::io::stdout().lock();
-    let mut stderr = std::io::stderr().lock();
     if quiet && !json {
-        return exit_code;
+        return 0;
     }
-    report_to(
-        &mut stdout,
-        &mut stderr,
-        message,
-        json,
-        exit_code,
-        error_code,
-    )
+    if json
+        && !quiet
+        && let Some(text) = human
+    {
+        let _ = writeln!(stderr, "{text}");
+    }
+    match writeln!(stdout, "{message}") {
+        Ok(()) => 0,
+        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+    }
 }
 
 pub(crate) fn report_to(
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
     message: &str,
     json: bool,
     exit_code: i32,
@@ -76,8 +79,8 @@ pub(crate) fn report_to(
 }
 
 pub(crate) fn report_with_details(
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
     message: &str,
     json: bool,
     exit_code: i32,
@@ -103,31 +106,6 @@ pub(crate) fn report_with_details(
         let _ = writeln!(stderr, "{message}");
     }
     exit_code
-}
-
-pub(crate) fn emit_output(message: &str, human: Option<&str>, json: bool, quiet: bool) -> i32 {
-    if quiet && !json {
-        return 0;
-    }
-    let mut stdout = std::io::stdout().lock();
-    let mut stderr = std::io::stderr().lock();
-    if json
-        && !quiet
-        && let Some(text) = human
-    {
-        let _ = writeln!(stderr, "{text}");
-    }
-    match writeln!(stdout, "{message}") {
-        Ok(()) => 0,
-        Err(error) => report_to(
-            &mut stdout,
-            &mut stderr,
-            &error.to_string(),
-            json,
-            1,
-            "error",
-        ),
-    }
 }
 
 #[cfg(test)]

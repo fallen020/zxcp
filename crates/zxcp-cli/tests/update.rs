@@ -27,7 +27,7 @@ use zxcp_bridge::{BoxedTransport, SpawnTransport};
 use zxcp_cli::{
     Cli, Command, Confirmation, ExtCommand, RepoCommand, no_confirmation, run_with_streams,
 };
-use zxcp_core::EXIT_TRUST_CONFIRMATION_REQUIRED;
+use zxcp_core::{EXIT_BRIDGE_UNAVAILABLE, EXIT_TRUST_CONFIRMATION_REQUIRED};
 use zxcp_ext::{
     ExtensionRecord, Repository, Store,
     index::{Extension, ExtensionList, Index, Resources},
@@ -177,6 +177,39 @@ fn verifying(digests: &[&str]) -> SpawnTransport {
                         "extensionLibVersions": [6],
                     }),
                     Some("verifyJar") => json!({ "signerDigests": digests }),
+                    _ => continue,
+                };
+                let frame = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                let mut bytes = serde_json::to_vec(&frame).expect("serialize response");
+                bytes.push(b'\n');
+                let _ = write.write_all(&bytes).await;
+                let _ = write.flush().await;
+            }
+        });
+        Box::pin(async move { Ok(Box::new(client_side) as BoxedTransport) })
+    })
+}
+
+fn disconnecting_on_verify() -> SpawnTransport {
+    Box::new(move || {
+        let (client_side, bridge_side) = duplex(64 * 1024);
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(bridge_side);
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let Some(id) = message.get("id").cloned() else {
+                    continue;
+                };
+                let result = match message.get("method").and_then(Value::as_str) {
+                    Some("initialize") => json!({
+                        "protocolVersion": 1,
+                        "bridgeVersion": "0.1.0",
+                        "extensionLibVersions": [6],
+                    }),
+                    Some("verifyJar") => break,
                     _ => continue,
                 };
                 let frame = json!({ "jsonrpc": "2.0", "id": id, "result": result });
@@ -935,6 +968,42 @@ async fn an_equal_code_with_a_higher_library_version_is_updated() {
     let stored = installed_row(dir.path(), "dev.example.alpha");
     assert_eq!(stored.extension_lib, "1.6");
     assert!(Path::new(&stored.jar_path).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_disconnect_during_verification_exits_five() {
+    let dir = test_dir("verify-disconnect");
+    let (url, server) = serve_artifact(b"new artifact".to_vec()).await;
+    seed_catalog(
+        dir.path(),
+        &[extension("dev.example.alpha", 106_002, "1.6", Some(&url))],
+    );
+    let old_jar = dir.path().join("extensions/old.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &old_jar);
+
+    let (code, stdout, stderr) = dispatch_with(
+        ext_update(dir.path(), Some("dev.example.alpha"), false, true, false),
+        disconnecting_on_verify(),
+        no_confirmation(),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, EXIT_BRIDGE_UNAVAILABLE, "stderr: {stderr}");
+    let data = parse_json(&stdout);
+    assert_eq!(data["code"], "bridge_unavailable");
+    assert_eq!(data["details"]["results"][0]["ok"], false);
+    let message = data["details"]["results"][0]["message"]
+        .as_str()
+        .expect("failure message");
+    assert!(
+        message.contains("verify") && message.contains("bridge"),
+        "message: {message}"
+    );
+    assert_eq!(
+        installed_row(dir.path(), "dev.example.alpha").version_code,
+        106_001
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

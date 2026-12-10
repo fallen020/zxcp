@@ -21,7 +21,7 @@ use crate::{
     },
     config::{prepare_data_dir, resolve_data_dir},
     confirmation::{Confirmation, no_confirmation, terminal_confirmation},
-    output::{EXIT_USAGE, report, report_to},
+    output::{EXIT_USAGE, report_to},
 };
 
 const DEFAULT_PADDING_WIDTH: usize = 3;
@@ -34,7 +34,12 @@ const DEFAULT_RETRY_DELAYS: &str = "2,4,8";
     reason = "each boolean is a separate clap switch with its own flag"
 )]
 #[derive(Debug, Parser)]
-#[command(name = "zxcp", version, about = "CLI downloader for comics")]
+#[command(
+    name = "zxcp",
+    version,
+    about = "CLI downloader for comics",
+    long_about = "CLI downloader for comics. Bridge requests time out after 120 seconds and Java version probes time out after 10 seconds."
+)]
 pub struct Cli {
     /// Print results as JSON.
     #[arg(long, global = true)]
@@ -245,14 +250,44 @@ pub fn tracing_level(quiet: bool, verbose: u8) -> LevelFilter {
     }
 }
 
+/// Quiet-mode stream wrapper. Muted writes are buffered (bounded) instead of
+/// discarded so a failing command can still report its errors afterwards.
 struct MutedWrite<'a> {
-    inner: &'a mut dyn Write,
+    inner: &'a mut (dyn Write + Send),
     muted: bool,
+    buffer: Vec<u8>,
+}
+
+const MAX_QUIET_BUFFER_BYTES: usize = 64 * 1024;
+const TRUNCATED_MARKER: &str = "...[truncated]\n";
+
+impl<'a> MutedWrite<'a> {
+    fn new(inner: &'a mut (dyn Write + Send), muted: bool) -> Self {
+        Self {
+            inner,
+            muted,
+            buffer: Vec::new(),
+        }
+    }
 }
 
 impl Write for MutedWrite<'_> {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         if self.muted {
+            self.buffer.extend_from_slice(buffer);
+            if self.buffer.len() > MAX_QUIET_BUFFER_BYTES {
+                // Evict through the next newline so the retained tail starts
+                // at a line boundary, and mark the loss at the buffer head.
+                let excess = self.buffer.len() - MAX_QUIET_BUFFER_BYTES;
+                let upto = self.buffer[excess..]
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .map_or(excess, |offset| excess + offset + 1);
+                self.buffer.drain(..upto);
+                if !self.buffer.starts_with(TRUNCATED_MARKER.as_bytes()) {
+                    self.buffer.splice(..0, TRUNCATED_MARKER.bytes());
+                }
+            }
             Ok(buffer.len())
         } else {
             self.inner.write(buffer)
@@ -260,7 +295,11 @@ impl Write for MutedWrite<'_> {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
+        if self.muted {
+            Ok(())
+        } else {
+            self.inner.flush()
+        }
     }
 }
 
@@ -271,22 +310,13 @@ fn generate_completions(shell: Shell, output: &mut dyn Write) -> i32 {
     0
 }
 
-async fn completions_to_process_stdout(shell: Shell) -> i32 {
-    match tokio::task::spawn_blocking(move || {
-        let mut stdout = std::io::stdout().lock();
-        generate_completions(shell, &mut stdout)
-    })
-    .await
-    {
-        Ok(code) => code,
-        Err(error) => {
-            eprintln!("zxcp: cannot generate completions: {error}");
-            1
-        }
-    }
-}
-
-async fn completions_to_stream(shell: Shell, stdout: &mut dyn Write) -> i32 {
+async fn completions_to_stream(
+    shell: Shell,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+) -> i32 {
+    // Generate into memory first, because the generator writes directly to
+    // its writer and a failing real stdout must never be its target.
     let bytes = match tokio::task::spawn_blocking(move || {
         let mut buffer = Vec::new();
         generate_completions(shell, &mut buffer);
@@ -296,14 +326,18 @@ async fn completions_to_stream(shell: Shell, stdout: &mut dyn Write) -> i32 {
     {
         Ok(bytes) => bytes,
         Err(error) => {
-            eprintln!("zxcp: cannot generate completions: {error}");
+            let _ = writeln!(
+                stderr,
+                "zxcp: cannot generate completions: {}",
+                join_failure_message(error)
+            );
             return 1;
         }
     };
     match stdout.write_all(&bytes) {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("zxcp: cannot write completions: {error}");
+            let _ = writeln!(stderr, "zxcp: cannot write completions: {error}");
             1
         }
     }
@@ -311,21 +345,42 @@ async fn completions_to_stream(shell: Shell, stdout: &mut dyn Write) -> i32 {
 
 pub(crate) async fn run_impl(cli: Cli) -> i32 {
     if let Command::Completions { shell } = &cli.command {
-        return completions_to_process_stdout(*shell).await;
+        let mut stdout = std::io::stdout();
+        let mut stderr = std::io::stderr();
+        return completions_to_stream(*shell, &mut stdout, &mut stderr).await;
     }
     let json = cli.json;
-    let quiet = cli.quiet;
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
     let requested_dir = match resolved_data_dir(&cli).await {
         Ok(directory) => directory,
         Err((code, error_code, message)) => {
-            return report(&message, json, quiet, code, error_code);
+            return report_to(&mut stdout, &mut stderr, &message, json, code, error_code);
         }
     };
     let data_dir = match tokio::task::spawn_blocking(move || prepare_data_dir(&requested_dir)).await
     {
         Ok(Ok(directory)) => directory,
-        Ok(Err(error)) => return report(&error.to_string(), json, quiet, 1, "error"),
-        Err(error) => return report(&error.to_string(), json, quiet, 1, "error"),
+        Ok(Err(error)) => {
+            return report_to(
+                &mut stdout,
+                &mut stderr,
+                &error.to_string(),
+                json,
+                1,
+                "error",
+            );
+        }
+        Err(error) => {
+            return report_to(
+                &mut stdout,
+                &mut stderr,
+                &error.to_string(),
+                json,
+                1,
+                "error",
+            );
+        }
     };
     let mut cli = cli;
     cli.data_dir = Some(data_dir.clone());
@@ -333,38 +388,12 @@ pub(crate) async fn run_impl(cli: Cli) -> i32 {
 }
 
 pub(crate) async fn run_with_impl(cli: Cli, factory: SpawnTransport) -> i32 {
-    if let Command::Completions { shell } = &cli.command {
-        return completions_to_process_stdout(*shell).await;
-    }
-    if matches!(
-        &cli.command,
-        Command::Handshake
-            | Command::Manga { .. }
-            | Command::Download { .. }
-            | Command::Search { .. }
-            | Command::Repo {
-                action: RepoCommand::Update | RepoCommand::Remove { .. },
-            }
-            | Command::Ext {
-                action: ExtCommand::Install { .. }
-                    | ExtCommand::Info { .. }
-                    | ExtCommand::Update { .. }
-                    | ExtCommand::Remove { .. },
-            }
-    ) {
-        let mut stdout = std::io::stdout().lock();
-        let mut stderr = std::io::stderr().lock();
-        return run_with_streams_impl(
-            cli,
-            factory,
-            &mut stdout,
-            &mut stderr,
-            terminal_confirmation(),
-        )
-        .await;
-    }
-    let mut stdout = std::io::sink();
-    let mut stderr = std::io::sink();
+    // The stdout and stderr handles are held across the command await, and
+    // each handle locks internally only during a single write. Holding a
+    // lock guard instead would block tracing writes from other worker
+    // threads at high verbosity for the whole command.
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
     run_with_streams_impl(
         cli,
         factory,
@@ -375,6 +404,53 @@ pub(crate) async fn run_with_impl(cli: Cli, factory: SpawnTransport) -> i32 {
     .await
 }
 
+/// Writes a blocking worker's buffered output to the caller's streams.
+/// Blocking commands own their buffers because borrowed writers cannot move
+/// into `spawn_blocking`; a failed flush of a successful result is an error.
+fn flush_blocking(
+    (code, stdout_bytes, stderr_bytes): (i32, Vec<u8>, Vec<u8>),
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+    json: bool,
+) -> i32 {
+    let stderr_failed = stderr.write_all(&stderr_bytes).is_err();
+    match stdout.write_all(&stdout_bytes) {
+        Ok(()) => {
+            // In human mode stderr carries errors, so losing it fails a
+            // successful result; in JSON mode it only carries the human
+            // echo beside the stdout result.
+            if code == 0 && stderr_failed && !json {
+                1
+            } else {
+                code
+            }
+        }
+        Err(error) => {
+            if code == 0 {
+                report_to(stdout, stderr, &error.to_string(), json, 1, "error")
+            } else {
+                code
+            }
+        }
+    }
+}
+
+/// Renders a failed blocking task, including the panic payload when the
+/// worker panicked, so the cause is not lost with the buffered output.
+fn join_failure_message(error: tokio::task::JoinError) -> String {
+    if error.is_panic() {
+        let payload = error.into_panic();
+        if let Some(message) = payload.downcast_ref::<String>() {
+            return message.clone();
+        }
+        if let Some(message) = payload.downcast_ref::<&'static str>() {
+            return (*message).to_owned();
+        }
+        return "blocking worker panicked".to_owned();
+    }
+    error.to_string()
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "stream setup and dispatch to every command form one entry point"
@@ -382,8 +458,8 @@ pub(crate) async fn run_with_impl(cli: Cli, factory: SpawnTransport) -> i32 {
 pub(crate) async fn run_with_streams_impl(
     cli: Cli,
     factory: SpawnTransport,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
     confirmation: Confirmation,
 ) -> i32 {
     let json = cli.json;
@@ -391,18 +467,8 @@ pub(crate) async fn run_with_streams_impl(
     let quiet = cli.quiet;
     let no_progress = cli.no_progress;
     if let Command::Completions { shell } = &cli.command {
-        return completions_to_stream(*shell, stdout).await;
+        return completions_to_stream(*shell, stdout, stderr).await;
     }
-    let mut muted_stderr = MutedWrite {
-        inner: stderr,
-        muted: quiet,
-    };
-    let stderr = &mut muted_stderr;
-    let mut muted_stdout = MutedWrite {
-        inner: stdout,
-        muted: quiet && !json,
-    };
-    let stdout = &mut muted_stdout;
     let requested_dir = match resolved_data_dir(&cli).await {
         Ok(directory) => directory,
         Err((code, error_code, message)) => {
@@ -421,142 +487,399 @@ pub(crate) async fn run_with_streams_impl(
         confirmation
     };
     let confirmation = Arc::new(confirmation);
-    match cli.command {
-        Command::Completions { .. } => 0,
-        Command::Handshake => run_handshake_with(factory, json, stdout, stderr).await,
-        Command::Repo { action } => match action {
-            RepoCommand::Update => {
-                run_repo_update(json, yes, &data_dir, stdout, stderr, &confirmation).await
+    let mut muted_stderr = MutedWrite::new(stderr, quiet);
+    let mut muted_stdout = MutedWrite::new(stdout, quiet && !json);
+    let code = {
+        let stdout: &mut (dyn Write + Send) = &mut muted_stdout;
+        let stderr: &mut (dyn Write + Send) = &mut muted_stderr;
+        match cli.command {
+            Command::Completions { .. } => 0,
+            Command::Handshake => run_handshake_with(factory, json, stdout, stderr).await,
+            Command::Repo { action } => match action {
+                RepoCommand::Update => {
+                    run_repo_update(json, yes, &data_dir, stdout, stderr, &confirmation).await
+                }
+                RepoCommand::Remove { name } => {
+                    run_repo_remove(&name, json, yes, &data_dir, stdout, stderr, &confirmation)
+                        .await
+                }
+                other => {
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        let mut buffered_stdout = Vec::new();
+                        let mut buffered_stderr = Vec::new();
+                        let code = run_repo(
+                            other,
+                            json,
+                            quiet,
+                            &data_dir,
+                            &mut buffered_stdout,
+                            &mut buffered_stderr,
+                        );
+                        (code, buffered_stdout, buffered_stderr)
+                    })
+                    .await;
+                    match outcome {
+                        Ok(result) => flush_blocking(result, stdout, stderr, json),
+                        Err(error) => report_to(
+                            stdout,
+                            stderr,
+                            &join_failure_message(error),
+                            json,
+                            1,
+                            "error",
+                        ),
+                    }
+                }
+            },
+            Command::Ext { action } => match action {
+                ExtCommand::Install { package } => {
+                    run_install(
+                        &package,
+                        InstallOptions { json, yes },
+                        factory,
+                        &data_dir,
+                        stdout,
+                        stderr,
+                        &confirmation,
+                    )
+                    .await
+                }
+                ExtCommand::Info { package } => {
+                    run_ext_info(&package, json, factory, &data_dir, stdout, stderr).await
+                }
+                ExtCommand::Update { package, all } => {
+                    run_ext_update(
+                        package.as_deref(),
+                        all,
+                        json,
+                        factory,
+                        &data_dir,
+                        stdout,
+                        stderr,
+                    )
+                    .await
+                }
+                ExtCommand::Remove { package } => {
+                    run_ext_remove(
+                        &package,
+                        json,
+                        yes,
+                        &data_dir,
+                        stdout,
+                        stderr,
+                        &confirmation,
+                    )
+                    .await
+                }
+                other => {
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        let mut buffered_stdout = Vec::new();
+                        let mut buffered_stderr = Vec::new();
+                        let code = run_ext(
+                            &other,
+                            json,
+                            quiet,
+                            &data_dir,
+                            &mut buffered_stdout,
+                            &mut buffered_stderr,
+                        );
+                        (code, buffered_stdout, buffered_stderr)
+                    })
+                    .await;
+                    match outcome {
+                        Ok(result) => flush_blocking(result, stdout, stderr, json),
+                        Err(error) => report_to(
+                            stdout,
+                            stderr,
+                            &join_failure_message(error),
+                            json,
+                            1,
+                            "error",
+                        ),
+                    }
+                }
+            },
+            Command::Manga { url, source } => {
+                run_manga(
+                    &url,
+                    source.as_deref(),
+                    json,
+                    factory,
+                    &data_dir,
+                    stdout,
+                    stderr,
+                )
+                .await
             }
-            RepoCommand::Remove { name } => {
-                run_repo_remove(&name, json, yes, &data_dir, stdout, stderr, &confirmation).await
+            Command::Download {
+                url,
+                source,
+                output,
+                padding_width,
+                retry_delays,
+            } => {
+                let current_dir = PathBuf::from(".");
+                let output_dir = output.as_deref().unwrap_or(current_dir.as_path());
+                run_download(
+                    DownloadOptions {
+                        url: url.as_deref(),
+                        selector: source.as_deref(),
+                        output: output_dir,
+                        padding_width,
+                        retry_delays: &retry_delays,
+                        data_dir: &data_dir,
+                        factory,
+                        json,
+                        no_progress,
+                    },
+                    stdout,
+                    stderr,
+                )
+                .await
             }
-            other => {
-                let outcome =
-                    tokio::task::spawn_blocking(move || run_repo(other, json, quiet, &data_dir))
-                        .await;
+            Command::Search {
+                query,
+                source,
+                filters,
+            } => {
+                run_search(
+                    SearchOptions {
+                        query: &query,
+                        selector: source.as_deref(),
+                        filter_args: &filters,
+                    },
+                    json,
+                    factory,
+                    &data_dir,
+                    stdout,
+                    stderr,
+                )
+                .await
+            }
+            Command::Jre { command } => {
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let mut buffered_stdout = Vec::new();
+                    let mut buffered_stderr = Vec::new();
+                    let code = run_jre_with(
+                        &command,
+                        &data_dir,
+                        &HttpFetcher,
+                        json,
+                        quiet,
+                        &mut buffered_stdout,
+                        &mut buffered_stderr,
+                    );
+                    (code, buffered_stdout, buffered_stderr)
+                })
+                .await;
                 match outcome {
-                    Ok(code) => code,
-                    Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+                    Ok(result) => flush_blocking(result, stdout, stderr, json),
+                    Err(error) => report_to(
+                        stdout,
+                        stderr,
+                        &join_failure_message(error),
+                        json,
+                        1,
+                        "error",
+                    ),
                 }
             }
-        },
-        Command::Ext { action } => match action {
-            ExtCommand::Install { package } => {
-                run_install(
-                    &package,
-                    InstallOptions { json, yes },
-                    factory,
-                    &data_dir,
-                    stdout,
-                    stderr,
-                    &confirmation,
-                )
-                .await
-            }
-            ExtCommand::Info { package } => {
-                run_ext_info(&package, json, factory, &data_dir, stdout, stderr).await
-            }
-            ExtCommand::Update { package, all } => {
-                run_ext_update(
-                    package.as_deref(),
-                    all,
-                    json,
-                    factory,
-                    &data_dir,
-                    stdout,
-                    stderr,
-                )
-                .await
-            }
-            ExtCommand::Remove { package } => {
-                run_ext_remove(
-                    &package,
-                    json,
-                    yes,
-                    &data_dir,
-                    stdout,
-                    stderr,
-                    &confirmation,
-                )
-                .await
-            }
-            other => {
-                let outcome =
-                    tokio::task::spawn_blocking(move || run_ext(&other, json, quiet, &data_dir))
-                        .await;
-                match outcome {
-                    Ok(code) => code,
-                    Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        }
+    };
+    if quiet && !json && code != 0 {
+        // Context buffered on stdout first, then the stderr text that
+        // usually ends with the failure itself.
+        let stderr_buffer = std::mem::take(&mut muted_stderr.buffer);
+        let stdout_buffer = std::mem::take(&mut muted_stdout.buffer);
+        let _ = muted_stderr.inner.write_all(&stdout_buffer);
+        let _ = muted_stderr.inner.write_all(&stderr_buffer);
+    }
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::Write as _,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use clap_complete::aot::Shell;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex},
+        sync::oneshot,
+    };
+    use zxcp_bridge::{BoxedTransport, SpawnTransport};
+
+    use super::{Cli, Command, run_with_impl};
+
+    fn handshake_cli() -> Cli {
+        Cli {
+            json: false,
+            yes: false,
+            data_dir: None,
+            quiet: false,
+            verbose: 2,
+            no_color: false,
+            no_progress: false,
+            config: None,
+            command: Command::Handshake,
+        }
+    }
+
+    fn gated_factory(
+        seen: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+        release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+    ) -> SpawnTransport {
+        Box::new(move || {
+            let seen = Arc::clone(&seen);
+            let release = Arc::clone(&release);
+            let (client_side, bridge_side) = duplex(64 * 1024);
+            tokio::spawn(async move {
+                let (read, mut write) = tokio::io::split(bridge_side);
+                let mut lines = BufReader::new(read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        continue;
+                    };
+                    if message.get("method").and_then(serde_json::Value::as_str)
+                        != Some("initialize")
+                    {
+                        continue;
+                    }
+                    if let Some(sender) = seen.lock().expect("seen lock").take() {
+                        let _ = sender.send(());
+                    }
+                    let waiter = release.lock().expect("release lock").take();
+                    if let Some(waiter) = waiter {
+                        let _ = waiter.await;
+                    }
+                    let id = message
+                        .get("id")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    let frame = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "bridgeVersion": "0.1.0",
+                            "extensionLibVersions": [6],
+                        },
+                    });
+                    let mut bytes = serde_json::to_vec(&frame).expect("serialize response");
+                    bytes.push(b'\n');
+                    let _ = write.write_all(&bytes).await;
+                    let _ = write.flush().await;
                 }
-            }
-        },
-        Command::Manga { url, source } => {
-            run_manga(
-                &url,
-                source.as_deref(),
-                json,
-                factory,
-                &data_dir,
-                stdout,
-                stderr,
-            )
-            .await
-        }
-        Command::Download {
-            url,
-            source,
-            output,
-            padding_width,
-            retry_delays,
-        } => {
-            let current_dir = PathBuf::from(".");
-            let output_dir = output.as_deref().unwrap_or(current_dir.as_path());
-            run_download(
-                DownloadOptions {
-                    url: url.as_deref(),
-                    selector: source.as_deref(),
-                    output: output_dir,
-                    padding_width,
-                    retry_delays: &retry_delays,
-                    data_dir: &data_dir,
-                    factory,
-                    json,
-                    no_progress,
-                },
-                stdout,
-                stderr,
-            )
-            .await
-        }
-        Command::Search {
-            query,
-            source,
-            filters,
-        } => {
-            run_search(
-                SearchOptions {
-                    query: &query,
-                    selector: source.as_deref(),
-                    filter_args: &filters,
-                },
-                json,
-                factory,
-                &data_dir,
-                stdout,
-                stderr,
-            )
-            .await
-        }
-        Command::Jre { command } => {
-            let outcome = tokio::task::spawn_blocking(move || {
-                run_jre_with(&command, &data_dir, &HttpFetcher, json, quiet)
-            })
-            .await;
-            match outcome {
-                Ok(code) => code,
-                Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+            });
+            Box::pin(async move { Ok(Box::new(client_side) as BoxedTransport) })
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tracing_style_write_is_not_blocked_while_a_command_runs() {
+        let (seen_tx, mut seen_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let factory = gated_factory(
+            Arc::new(Mutex::new(Some(seen_tx))),
+            Arc::new(Mutex::new(Some(release_rx))),
+        );
+        let dir = tempfile::TempDir::new().expect("data directory");
+        let mut cli = handshake_cli();
+        cli.data_dir = Some(dir.path().to_path_buf());
+        let command = run_with_impl(cli, factory);
+        tokio::pin!(command);
+
+        tokio::select! {
+            code = &mut command => panic!("command finished before the bridge saw initialize: {code}"),
+            seen = &mut seen_rx => {
+                seen.expect("seen channel open");
             }
         }
+
+        let (done_tx, done_rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = std::io::stderr().write_all(b"tracing probe\n");
+            let _ = std::io::stdout().write_all(b"tracing probe\n");
+            let _ = done_tx.send(());
+        });
+        let writer_finished = tokio::select! {
+            done = tokio::time::timeout(Duration::from_secs(5), done_rx) => Some(done),
+            code = &mut command => {
+                let _ = release_tx.send(());
+                panic!("command finished while the writer thread was still blocked: {code}");
+            }
+        };
+
+        let _ = release_tx.send(());
+        let code = command.await;
+
+        assert_eq!(code, 0);
+        assert!(
+            matches!(writer_finished, Some(Ok(Ok(())))),
+            "a write from another thread blocked for the whole command (stdout/stderr lock held across await)"
+        );
+    }
+
+    struct FailingWriter;
+
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("stdout is closed"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("stdout is closed"))
+        }
+    }
+
+    #[test]
+    fn muted_output_evicts_at_a_newline_and_marks_truncation() {
+        let mut sink = Vec::new();
+        let mut muted = super::MutedWrite::new(&mut sink, true);
+        let head = "a".repeat(40 * 1024);
+        let middle = "b".repeat(40 * 1024);
+
+        muted
+            .write_all(format!("{head}\n{middle}\ntail\n").as_bytes())
+            .expect("muted write succeeds");
+
+        let buffered = String::from_utf8_lossy(&muted.buffer).into_owned();
+        assert!(
+            buffered.starts_with(super::TRUNCATED_MARKER),
+            "buffer head: {:?}",
+            &buffered[..buffered.len().min(64)]
+        );
+        assert!(
+            buffered.ends_with("b\ntail\n") || buffered.ends_with("tail\n"),
+            "buffer tail missing"
+        );
+        assert!(buffered.len() <= super::MAX_QUIET_BUFFER_BYTES + super::TRUNCATED_MARKER.len());
+    }
+
+    #[tokio::test]
+    async fn a_panicking_blocking_worker_reports_its_panic_message() {
+        let error = tokio::task::spawn_blocking(|| panic!("worker boom"))
+            .await
+            .expect_err("worker panics");
+
+        let message = super::join_failure_message(error);
+
+        assert!(message.contains("worker boom"), "message: {message}");
+    }
+
+    #[tokio::test]
+    async fn completions_to_a_failing_stdout_return_one_without_panicking() {
+        let mut stderr = Vec::new();
+        let code = super::completions_to_stream(Shell::Bash, &mut FailingWriter, &mut stderr).await;
+
+        assert_eq!(code, 1);
+        let errors = String::from_utf8_lossy(&stderr);
+        assert!(
+            errors.contains("cannot write completions"),
+            "stderr: {errors}"
+        );
     }
 }

@@ -35,7 +35,7 @@ pub fn no_confirmation() -> Confirmation {
 pub(crate) async fn identity_confirmed(
     error: &zxcp_ext::Error,
     yes: bool,
-    stderr: &mut dyn Write,
+    stderr: &mut (dyn Write + Send),
     confirmation: &Arc<Confirmation>,
 ) -> bool {
     confirm_prompt(&trust_prompt(error), yes, stderr, confirmation).await
@@ -44,7 +44,7 @@ pub(crate) async fn identity_confirmed(
 pub(crate) async fn confirm_prompt(
     prompt: &str,
     yes: bool,
-    stderr: &mut dyn Write,
+    stderr: &mut (dyn Write + Send),
     confirmation: &Arc<Confirmation>,
 ) -> bool {
     if yes {

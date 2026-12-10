@@ -21,5 +21,32 @@ object JsonParams {
     fun required(
         params: JsonObject?,
         key: String,
-    ): String = string(params?.get(key)) ?: throw ExtensionException("$key is required")
+    ): String = requiredString(params, key)
+
+    /** Throws ExtensionException unless the parameter is a present string. */
+    fun requiredString(
+        params: JsonObject?,
+        key: String,
+    ): String {
+        val element = params?.get(key) ?: throw ExtensionException("$key is required")
+        return string(element) ?: throw ExtensionException("$key must be a string")
+    }
+
+    /** Throws ExtensionException unless the parameter is a present integer. */
+    fun requiredInt(
+        params: JsonObject?,
+        key: String,
+    ): Int {
+        val element = params?.get(key) ?: fail(key, "is required")
+        val primitive = element as? JsonPrimitive ?: fail(key, "must be an integer")
+        if (primitive.isString) {
+            fail(key, "must be an integer")
+        }
+        return primitive.content.toIntOrNull() ?: fail(key, "must be an integer")
+    }
+
+    private fun fail(
+        key: String,
+        reason: String,
+    ): Nothing = throw ExtensionException("$key $reason")
 }

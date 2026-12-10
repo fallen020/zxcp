@@ -2,7 +2,7 @@
 source: crates/zxcp-cli/tests/cli_contract.rs
 expression: "String::from_utf8(output.stdout).expect(\"help is UTF-8\")"
 ---
-CLI downloader for comics
+CLI downloader for comics. Bridge requests time out after 120 seconds and Java version probes time out after 10 seconds.
 
 Usage: zxcp [OPTIONS] <COMMAND>
 
@@ -18,13 +18,32 @@ Commands:
   help         Print this message or the help of the given subcommand(s)
 
 Options:
-      --json            Print results as JSON
-      --data-dir <DIR>  Directory that holds configuration, state, and managed runtimes
-      --yes             Approve all prompts without asking
-  -q, --quiet           Print only essential messages
-  -v, --verbose...      Increase tracing verbosity; repeat up to three times
-      --no-color        Disable colored output
-      --no-progress     Suppress progress notices
-      --config <FILE>   Read settings from this JSON file
-  -h, --help            Print help
-  -V, --version         Print version
+      --json
+          Print results as JSON
+
+      --data-dir <DIR>
+          Directory that holds configuration, state, and managed runtimes
+
+      --yes
+          Approve all prompts without asking
+
+  -q, --quiet
+          Print only essential messages
+
+  -v, --verbose...
+          Increase tracing verbosity; repeat up to three times
+
+      --no-color
+          Disable colored output
+
+      --no-progress
+          Suppress progress notices
+
+      --config <FILE>
+          Read settings from this JSON file
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version

@@ -82,6 +82,11 @@ fn command_tree() -> Command {
     Command::new("zxcp")
         .version(env!("CARGO_PKG_VERSION"))
         .about("CLI downloader for comics")
+        .long_about(format!(
+            "CLI downloader for comics. Bridge requests time out after {} seconds and Java version probes time out after {} seconds.",
+            zxcp_bridge::BRIDGE_REQUEST_TIMEOUT.as_secs(),
+            zxcp_bridge::JAVA_PROBE_TIMEOUT.as_secs()
+        ))
         .subcommand_required(true)
         .args(global_args())
         .subcommands([

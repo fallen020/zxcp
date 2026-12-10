@@ -31,8 +31,15 @@ object JarVerifier {
             fail("JAR not found: $jarPath")
         }
         val state = SignerState()
-        JarFile(file, true).use { archive ->
-            archive.stream().forEach { entry -> inspect(archive, entry, state) }
+        val archive =
+            try {
+                JarFile(file, true)
+            } catch (error: IOException) {
+                val detail = error.message?.takeIf(String::isNotBlank) ?: "the file could not be read"
+                fail("cannot read JAR $jarPath: $detail")
+            }
+        archive.use { jar ->
+            jar.stream().forEach { entry -> inspect(jar, entry, state) }
         }
         if (state.signed == 0) {
             return emptyList()

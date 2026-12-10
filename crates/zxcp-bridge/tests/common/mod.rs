@@ -10,7 +10,7 @@ use std::{
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex},
-    sync::mpsc,
+    sync::{Notify, mpsc},
 };
 use zxcp_bridge::{BoxedTransport, MAX_FRAME_BYTES, SpawnTransport};
 
@@ -41,6 +41,31 @@ pub enum Behavior {
     CancellableRequest {
         /// Receives the id of the request that started.
         requests: mpsc::UnboundedSender<u64>,
+    },
+    /// Answer `initialize`, then write one raw frame verbatim for the next request.
+    /// `{id}` in the frame is replaced with the request id value.
+    RawAfterHandshake {
+        /// The raw frame to write after the handshake.
+        frame: String,
+    },
+    /// Read requests and never answer any of them.
+    Hang {
+        /// Receives every request frame for assertions.
+        requests: Option<mpsc::UnboundedSender<Value>>,
+    },
+    /// Answer the first non-initialize request only after `release` fires,
+    /// then answer later requests immediately. Every request is reported.
+    LateOnce {
+        /// Receives every request frame for assertions.
+        requests: Option<mpsc::UnboundedSender<Value>>,
+        /// Releases the held first response when notified.
+        release: Arc<Notify>,
+    },
+    /// Answer `initialize`, then stop reading until `release` fires, then
+    /// answer every later request with a fixed result.
+    StallAfterHandshake {
+        /// Resumes reading when notified.
+        release: Arc<Notify>,
     },
     /// Write one frame larger than the cap and close.
     OversizedFrame,
@@ -183,6 +208,111 @@ async fn serve(transport: BoxedTransport, behavior: Behavior) {
                     }
                     send(&mut write, &response).await;
                 }
+            }
+        }
+        Behavior::Hang { requests } => {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(sender) = &requests
+                    && let Ok(message) = serde_json::from_str::<Value>(&line)
+                {
+                    let _ = sender.send(message);
+                }
+            }
+        }
+        Behavior::RawAfterHandshake { frame } => {
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if message.get("method").and_then(Value::as_str) == Some("initialize") {
+                    let mut response = handshake_result(1, "0.1.0", &[6]);
+                    if let Some(id) = message.get("id") {
+                        response
+                            .as_object_mut()
+                            .expect("response object")
+                            .insert("id".to_owned(), id.clone());
+                    }
+                    send(&mut write, &response).await;
+                    continue;
+                }
+                let id = message
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default();
+                let mut raw = frame.replace("{id}", &id.to_string());
+                if !raw.ends_with('\n') {
+                    raw.push('\n');
+                }
+                let _ = write.write_all(raw.as_bytes()).await;
+                let _ = write.flush().await;
+                return;
+            }
+        }
+        Behavior::LateOnce { requests, release } => {
+            let write = Arc::new(tokio::sync::Mutex::new(write));
+            let mut held = false;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if let Some(sender) = &requests {
+                    let _ = sender.send(message.clone());
+                }
+                let Some(id) = message.get("id").cloned() else {
+                    continue;
+                };
+                if message.get("method").and_then(Value::as_str) == Some("initialize") {
+                    let mut response = handshake_result(1, "0.1.0", &[6]);
+                    if let Some(id_value) = response.get_mut("id") {
+                        *id_value = id.clone();
+                    } else {
+                        response
+                            .as_object_mut()
+                            .expect("response object")
+                            .insert("id".to_owned(), id.clone());
+                    }
+                    send(&mut *write.lock().await, &response).await;
+                    continue;
+                }
+                if !held {
+                    held = true;
+                    let write = Arc::clone(&write);
+                    let release = Arc::clone(&release);
+                    tokio::spawn(async move {
+                        release.notified().await;
+                        let frame = json!({"jsonrpc": "2.0", "id": id, "result": {"late": true}});
+                        send(&mut *write.lock().await, &frame).await;
+                    });
+                    continue;
+                }
+                let frame = json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}});
+                send(&mut *write.lock().await, &frame).await;
+            }
+        }
+        Behavior::StallAfterHandshake { release } => {
+            let mut initialized = false;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if !initialized {
+                    let mut response = handshake_result(1, "0.1.0", &[6]);
+                    if let Some(id) = message.get("id") {
+                        response
+                            .as_object_mut()
+                            .expect("response object")
+                            .insert("id".to_owned(), id.clone());
+                    }
+                    send(&mut write, &response).await;
+                    initialized = true;
+                    release.notified().await;
+                    continue;
+                }
+                let Some(id) = message.get("id").cloned() else {
+                    continue;
+                };
+                let frame = json!({"jsonrpc": "2.0", "id": id, "result": {"ok": true}});
+                send(&mut write, &frame).await;
             }
         }
         Behavior::CancellableRequest { requests } => {

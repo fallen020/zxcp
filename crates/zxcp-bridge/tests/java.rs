@@ -8,7 +8,9 @@ use std::{
 };
 
 use tempfile::TempDir;
-use zxcp_bridge::{JavaError, JavaSources, VersionProbe, java_major_version, resolve_java};
+use zxcp_bridge::{
+    JAVA_PROBE_TIMEOUT, JavaError, JavaSources, VersionProbe, java_major_version, resolve_java,
+};
 
 struct FakeProbe {
     versions: Vec<(PathBuf, String)>,
@@ -246,6 +248,148 @@ async fn unparsable_version_is_rejected() {
     ));
 }
 
+#[test]
+fn empty_environment_values_are_treated_as_unset() {
+    let data_dir = TempDir::new().expect("data directory");
+    let sources = JavaSources::new(
+        Some(std::ffi::OsString::from("")),
+        Some(std::ffi::OsString::from("")),
+        Some("/usr/bin".into()),
+        data_dir.path(),
+    );
+
+    let paths: Vec<_> = sources
+        .candidates
+        .iter()
+        .map(|candidate| candidate.path.clone())
+        .collect();
+    assert_eq!(paths, vec![PathBuf::from("/usr/bin").join(java_name())]);
+}
+
+#[test]
+fn a_relative_java_home_is_not_a_candidate() {
+    let data_dir = TempDir::new().expect("data directory");
+    let sources = JavaSources::new(
+        None,
+        Some("relative/jdk".into()),
+        Some("/usr/bin".into()),
+        data_dir.path(),
+    );
+
+    assert!(
+        sources
+            .candidates
+            .iter()
+            .all(|candidate| candidate.path.is_absolute()),
+        "candidates: {:?}",
+        sources.candidates
+    );
+    assert!(
+        sources
+            .candidates
+            .iter()
+            .any(|candidate| candidate.path == Path::new("/usr/bin").join(java_name()))
+    );
+}
+
+#[test]
+fn probe_and_request_timeout_defaults_are_the_documented_values() {
+    assert_eq!(JAVA_PROBE_TIMEOUT, std::time::Duration::from_secs(10));
+    assert_eq!(
+        zxcp_bridge::BRIDGE_REQUEST_TIMEOUT,
+        std::time::Duration::from_secs(120)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_probe_times_out_on_a_hung_candidate() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new().expect("script directory");
+    let script = directory.path().join("java");
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").expect("write fake java");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake java executable");
+    let probe = zxcp_bridge::CommandProbe::new(std::time::Duration::from_millis(200));
+
+    let started = std::time::Instant::now();
+    let error = probe
+        .version(&script)
+        .await
+        .expect_err("hung probe times out");
+
+    assert!(matches!(error, JavaError::Timeout { .. }), "error: {error}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "probe took {:?}",
+        started.elapsed()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_probe_keeps_the_error_detail_of_a_failed_candidate() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new().expect("script directory");
+    let script = directory.path().join("java");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho 'error: boom detail' >&2\nexit 1\n",
+    )
+    .expect("write fake java");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake java executable");
+
+    let error = zxcp_bridge::CommandProbe::default()
+        .version(&script)
+        .await
+        .expect_err("failed candidate reports its output");
+
+    assert!(
+        matches!(&error, JavaError::ProbeFailed { message, .. } if message.contains("boom detail")),
+        "error: {error}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_probe_drains_past_the_output_cap_without_stalling() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new().expect("script directory");
+    let script = directory.path().join("java");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nhead -c 2097152 /dev/zero >&2\necho 'openjdk version \"21.0.13\"' >&2\n",
+    )
+    .expect("write fake java");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake java executable");
+
+    let started = std::time::Instant::now();
+    let sources = zxcp_bridge::JavaSources::new(
+        Some(script.as_os_str().to_owned()),
+        None,
+        None,
+        directory.path(),
+    );
+    let error = resolve_java(&sources, &zxcp_bridge::CommandProbe::default())
+        .await
+        .expect_err("the version banner past the cap is not retained");
+
+    assert!(
+        matches!(error, JavaError::Unparsable { .. }),
+        "error: {error}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "probe took {:?} (drain stalled on the cap)",
+        started.elapsed()
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn command_probe_runs_java_with_version_flag() {
@@ -261,7 +405,7 @@ async fn command_probe_runs_java_with_version_flag() {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
         .expect("make fake java executable");
 
-    let output = zxcp_bridge::CommandProbe
+    let output = zxcp_bridge::CommandProbe::default()
         .version(&script)
         .await
         .expect("fake java runs");

@@ -5,11 +5,11 @@
 use std::io::IsTerminal;
 
 use clap::{ColorChoice, CommandFactory, FromArgMatches};
+use zxcp_bridge::CHILD_SHUTDOWN_TIMEOUT;
 use zxcp_cli::{Cli, run, tracing_level};
 use zxcp_core::EXIT_ERROR;
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
+fn main() -> std::process::ExitCode {
     let choice = color_choice(
         std::env::args_os().any(|argument| argument == "--no-color"),
         no_color_from_env(std::env::var("NO_COLOR").ok().as_deref()),
@@ -22,7 +22,22 @@ async fn main() -> std::process::ExitCode {
         .with_max_level(tracing_level(cli.quiet, cli.verbose))
         .with_writer(std::io::stderr)
         .init();
-    std::process::ExitCode::from(exit_code(run(cli).await))
+    // The runtime is shut down explicitly so bridge reaping tasks spawned
+    // by transport drops finish (child exit plus JAR removal) before exit.
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("zxcp: cannot start runtime: {error}");
+            return std::process::ExitCode::from(exit_code(EXIT_ERROR));
+        }
+    };
+    let code = runtime.block_on(run(cli));
+    runtime.block_on(zxcp_bridge::wait_for_reaps());
+    runtime.shutdown_timeout(CHILD_SHUTDOWN_TIMEOUT);
+    std::process::ExitCode::from(exit_code(code))
 }
 
 fn color_choice(no_color_flag: bool, no_color_env: bool, stdout_is_tty: bool) -> ColorChoice {

@@ -18,13 +18,13 @@ mod process;
 mod session;
 mod source;
 
-pub use client::{BridgeClient, Handshake, Notification};
+pub use client::{BRIDGE_REQUEST_TIMEOUT, BridgeClient, Handshake, Notification};
 pub use embed::embedded_jar;
 pub use error::BridgeError;
 pub use frame::MAX_FRAME_BYTES;
 pub use java::{
-    CandidateKind, CommandProbe, JavaCandidate, JavaError, JavaSources, MIN_JAVA_MAJOR,
-    VersionProbe, java_major_version, resolve_java,
+    CandidateKind, CommandProbe, JAVA_PROBE_TIMEOUT, JavaCandidate, JavaError, JavaSources,
+    MIN_JAVA_MAJOR, PROBE_OUTPUT_MAX_BYTES, VersionProbe, java_major_version, resolve_java,
 };
 pub use jre::{
     AssetFetcher, AssetQuery, HttpFetcher, JRE_DIR, JreError, MANIFEST_FILE, MAX_IMAGE_BYTES,
@@ -32,7 +32,8 @@ pub use jre::{
     managed_java_path, origin_of, read_manifest, remove_jre,
 };
 pub use process::{
-    BoxedTransport, BridgeTransport, SpawnTransport, TransportFuture, drain_stderr, spawn_bridge,
+    BoxedTransport, BridgeTransport, CHILD_SHUTDOWN_TIMEOUT, MAX_STDERR_LINE_BYTES, SpawnTransport,
+    TransportFuture, drain_stderr, spawn_bridge, wait_for_reaps,
 };
 pub use session::BridgeSession;
 pub use source::{

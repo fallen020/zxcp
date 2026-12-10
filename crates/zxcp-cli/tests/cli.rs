@@ -389,12 +389,21 @@ impl AssetFetcher for RejectingFetcher {
 #[test]
 fn install_failure_exits_nonzero_without_a_manifest() {
     let data_dir = TempDir::new().expect("data directory");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
     let code = run_jre_with(
         &JreCommand::Install,
         data_dir.path(),
         &RejectingFetcher,
         false,
         false,
+        &mut stdout,
+        &mut stderr,
+    );
+    assert!(
+        String::from_utf8_lossy(&stderr).contains("network disabled"),
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr)
     );
 
     assert_ne!(code, 0);
@@ -433,12 +442,16 @@ fn checksum_mismatch_exits_nonzero() {
     .expect("serialize response");
     let fetcher = BadChecksumFetcher { link, response };
 
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
     let code = run_jre_with(
         &JreCommand::Install,
         data_dir.path(),
         &fetcher,
         false,
         false,
+        &mut stdout,
+        &mut stderr,
     );
 
     assert_ne!(code, 0);

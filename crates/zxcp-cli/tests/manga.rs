@@ -208,6 +208,36 @@ async fn ext_info_passes_the_declared_library_version_to_the_handshake() {
 }
 
 #[tokio::test]
+async fn ext_info_on_a_corrupt_jar_exits_one_with_the_cause() {
+    let dir = test_dir("info-corrupt-jar");
+    let jar_path = seed_installed(dir.path(), PACKAGE, "extension.jar");
+    let cause = format!("cannot read extension JAR {jar_path}: zip END header not found");
+    let factory = responding_factory(
+        vec![(
+            "source.list",
+            Reply::Error {
+                code: -32000,
+                message: cause.clone(),
+            },
+        )],
+        None,
+    );
+
+    let (code, stdout, stderr) = run(info(PACKAGE, dir.path()), factory).await;
+
+    assert_eq!(code, 1, "stderr: {stderr}, stdout: {stdout}");
+    let error = parse(&stdout);
+    assert_eq!(error["code"], "error");
+    let message = error["message"].as_str().expect("error message");
+    assert!(message.contains(PACKAGE), "message: {message}");
+    assert!(
+        message.contains("zip END header not found"),
+        "message: {message}"
+    );
+    assert!(message.contains(&jar_path), "message: {message}");
+}
+
+#[tokio::test]
 async fn ext_info_reports_a_package_that_is_not_installed() {
     let dir = test_dir("missing-info");
     let (code, stdout, _) = run(info("dev.example.missing", dir.path()), standard_factory()).await;

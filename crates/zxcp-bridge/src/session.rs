@@ -5,7 +5,7 @@
 use tokio::sync::mpsc;
 
 use crate::{
-    client::{BridgeClient, Handshake, Notification},
+    client::{BRIDGE_REQUEST_TIMEOUT, BridgeClient, Handshake, Notification},
     error::BridgeError,
     process::SpawnTransport,
 };
@@ -58,15 +58,35 @@ impl BridgeSession {
         extension_lib: Option<&str>,
     ) -> Result<(BridgeClient, Handshake), BridgeError> {
         loop {
-            let transport = (self.factory)().await?;
+            let transport = match tokio::time::timeout(BRIDGE_REQUEST_TIMEOUT, (self.factory)())
+                .await
+            {
+                Ok(result) => result?,
+                Err(_) => {
+                    let error = BridgeError::Timeout {
+                        operation: "start bridge".to_owned(),
+                        timeout: BRIDGE_REQUEST_TIMEOUT,
+                    };
+                    if self.restarts == 0 {
+                        self.restarts += 1;
+                        tracing::warn!(error = %error, "bridge start timed out; restarting once");
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
             let mut client = BridgeClient::new(transport, self.sink.clone());
             match client.initialize_with(extension_lib).await {
                 Ok(handshake) => return Ok((client, handshake)),
                 Err(error) if error.is_restartable() && self.restarts == 0 => {
+                    client.close().await;
                     self.restarts += 1;
                     tracing::warn!(error = %error, "bridge failed during initialize; restarting once");
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    client.close().await;
+                    return Err(error);
+                }
             }
         }
     }

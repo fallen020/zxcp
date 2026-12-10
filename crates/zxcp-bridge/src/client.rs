@@ -9,6 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use serde::de::DeserializeOwned;
@@ -38,9 +39,89 @@ enum PageListWire {
     Pages(Vec<Page>),
 }
 
-type Pending = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, BridgeError>>>>>;
-type PendingGuard<'a> =
-    std::sync::MutexGuard<'a, HashMap<u64, oneshot::Sender<Result<Value, BridgeError>>>>;
+type PendingSender = oneshot::Sender<Result<Value, BridgeError>>;
+
+/// Waiting requests plus the terminal error once the reader has stopped.
+/// Both are checked and updated under one lock so a request can never be
+/// inserted after the reader has drained the waiters.
+struct PendingState {
+    waiting: HashMap<u64, PendingSender>,
+    terminal: Option<BridgeError>,
+}
+
+type Pending = Arc<std::sync::Mutex<PendingState>>;
+type PendingGuard<'a> = std::sync::MutexGuard<'a, PendingState>;
+
+type ClientWriter = Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>;
+
+/// How long any single bridge request may take, including writing its frame.
+pub const BRIDGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Best-effort budget for a cancellation write after a timeout or drop.
+const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Plain labels for timeout messages, keyed by wire method name.
+fn operation_label(method: &str) -> String {
+    match method {
+        "initialize" => "handshake",
+        "verifyJar" => "verify JAR",
+        "source.list" => "list sources",
+        "getPopularManga" => "popular manga",
+        "getLatestUpdates" => "latest updates",
+        "getSearchManga" => "search",
+        "getMangaUpdate" => "series details",
+        "getPageList" => "page list",
+        other => other,
+    }
+    .to_owned()
+}
+
+async fn write_bytes(writer: &ClientWriter, bytes: &[u8]) -> Result<(), BridgeError> {
+    let mut writer = writer.lock().await;
+    writer
+        .write_all(bytes)
+        .await
+        .map_err(|error| write_failure(&error))?;
+    writer.flush().await.map_err(|error| write_failure(&error))
+}
+
+/// Removes a pending entry when the owning request future is dropped, and
+/// asks the bridge to cancel the request while it may still be running.
+/// Disarmed on every handled completion path.
+struct RequestGuard {
+    pending: Pending,
+    writer: ClientWriter,
+    id: u64,
+    armed: bool,
+}
+
+impl RequestGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.pending.lock() {
+            state.waiting.remove(&self.id);
+        }
+        if self.armed
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let writer = Arc::clone(&self.writer);
+            let frame = json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": self.id } });
+            if let Ok(mut bytes) = serde_json::to_vec(&frame) {
+                bytes.push(b'\n');
+                handle.spawn(async move {
+                    let _ =
+                        tokio::time::timeout(CANCEL_WRITE_TIMEOUT, write_bytes(&writer, &bytes))
+                            .await;
+                });
+            }
+        }
+    }
+}
 
 /// The result of a successful `initialize` exchange.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,16 +147,33 @@ pub struct Notification {
 pub struct BridgeClient {
     next_id: AtomicU64,
     pending: Pending,
-    writer: Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
-    reader: JoinHandle<Result<(), BridgeError>>,
+    writer: Option<ClientWriter>,
+    reader: Option<JoinHandle<Result<(), BridgeError>>>,
+    request_timeout: Duration,
 }
 
 impl BridgeClient {
     /// Creates a client on top of a transport, forwarding notifications to `sink` when given.
+    ///
+    /// Every request is bounded by [`BRIDGE_REQUEST_TIMEOUT`].
     #[must_use]
     pub fn new(transport: BoxedTransport, sink: Option<mpsc::Sender<Notification>>) -> Self {
+        Self::with_request_timeout(transport, sink, BRIDGE_REQUEST_TIMEOUT)
+    }
+
+    /// Creates a client with a shorter request budget than the default, for
+    /// tests and embedders proving timeout behavior.
+    #[must_use]
+    pub fn with_request_timeout(
+        transport: BoxedTransport,
+        sink: Option<mpsc::Sender<Notification>>,
+        request_timeout: Duration,
+    ) -> Self {
         let (read, write) = tokio::io::split(transport);
-        let pending: Pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let pending: Pending = Arc::new(std::sync::Mutex::new(PendingState {
+            waiting: HashMap::new(),
+            terminal: None,
+        }));
         let reader_pending = Arc::clone(&pending);
         let reader = tokio::spawn(async move {
             let mut frames = FrameReader::new(read);
@@ -106,8 +204,11 @@ impl BridgeClient {
         Self {
             next_id: AtomicU64::new(1),
             pending,
-            writer: Mutex::new(Box::new(write) as Box<dyn AsyncWrite + Send + Unpin>),
-            reader,
+            writer: Some(Arc::new(Mutex::new(
+                Box::new(write) as Box<dyn AsyncWrite + Send + Unpin>
+            ))),
+            reader: Some(reader),
+            request_timeout,
         }
     }
 
@@ -421,18 +522,90 @@ impl BridgeClient {
         method: &str,
         params: Value,
     ) -> Result<Value, BridgeError> {
-        let (sender, receiver) = oneshot::channel();
-        lock_pending(&self.pending)?.insert(id, sender);
         let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        if let Err(error) = self.write_frame(&frame).await {
-            if let Ok(mut pending) = lock_pending(&self.pending) {
-                pending.remove(&id);
+        let mut bytes = serde_json::to_vec(&frame).map_err(|error| {
+            BridgeError::Protocol(format!("could not encode JSON-RPC frame: {error}"))
+        })?;
+        bytes.push(b'\n');
+        let writer = self.writer.clone().ok_or(BridgeError::Disconnected)?;
+        // One deadline covers writing the frame and waiting for its response.
+        let deadline = tokio::time::Instant::now() + self.request_timeout;
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut state = lock_pending(&self.pending)?;
+            if let Some(terminal) = &state.terminal {
+                return Err(terminal.clone());
             }
+            if state.waiting.contains_key(&id) {
+                return Err(BridgeError::Protocol(format!(
+                    "duplicate request id {id} is already in use"
+                )));
+            }
+            state.waiting.insert(id, sender);
+        }
+        let mut guard = RequestGuard {
+            pending: Arc::clone(&self.pending),
+            writer: Arc::clone(&writer),
+            id,
+            armed: true,
+        };
+        // A timed-out or failed write can leave a partial frame in the
+        // stream, so poison the session instead of writing the next frame
+        // onto the orphaned prefix.
+        let write_error =
+            match tokio::time::timeout_at(deadline, write_bytes(&writer, &bytes)).await {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error),
+                Err(_) => Some(BridgeError::Timeout {
+                    operation: operation_label(method),
+                    timeout: self.request_timeout,
+                }),
+            };
+        if let Some(error) = write_error {
+            guard.disarm();
+            fail_pending(&self.pending, &error);
             return Err(error);
         }
-        match receiver.await {
-            Ok(result) => result,
-            Err(_) => Err(BridgeError::Disconnected),
+        match tokio::time::timeout_at(deadline, receiver).await {
+            Ok(Ok(result)) => {
+                guard.disarm();
+                result
+            }
+            Ok(Err(_)) => {
+                guard.disarm();
+                Err(BridgeError::Disconnected)
+            }
+            Err(_) => {
+                let _ = tokio::time::timeout(
+                    CANCEL_WRITE_TIMEOUT,
+                    self.write_frame(
+                        &json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": id } }),
+                        "$/cancelRequest",
+                        CANCEL_WRITE_TIMEOUT,
+                    ),
+                )
+                .await;
+                guard.disarm();
+                self.remove_pending(id);
+                Err(BridgeError::Timeout {
+                    operation: operation_label(method),
+                    timeout: self.request_timeout,
+                })
+            }
+        }
+    }
+
+    fn remove_pending(&self, id: u64) {
+        if let Ok(mut state) = lock_pending(&self.pending) {
+            state.waiting.remove(&id);
+        }
+    }
+
+    fn terminal_error(&self) -> Result<(), BridgeError> {
+        let state = lock_pending(&self.pending)?;
+        match &state.terminal {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
         }
     }
 
@@ -442,8 +615,28 @@ impl BridgeClient {
     ///
     /// Returns a transport error if the frame cannot be written.
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), BridgeError> {
+        self.terminal_error()?;
         let frame = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-        self.write_frame(&frame).await
+        self.write_frame(&frame, method, self.request_timeout).await
+    }
+
+    /// Ends the session: fails every waiter, closes the transport write side
+    /// so the peer sees end of input, stops the reader task, drops both
+    /// transport halves, and awaits any child reaping that registers.
+    pub async fn close(&mut self) {
+        fail_pending(&self.pending, &BridgeError::Disconnected);
+        if let Some(writer) = self.writer.take() {
+            {
+                let mut writer = writer.lock().await;
+                let _ = writer.shutdown().await;
+            }
+            drop(writer);
+        }
+        if let Some(reader) = self.reader.take() {
+            reader.abort();
+            let _ = reader.await;
+        }
+        crate::process::wait_for_reaps().await;
     }
 
     /// Asks the bridge to cancel an in-flight request.
@@ -455,23 +648,38 @@ impl BridgeClient {
         self.notify("$/cancelRequest", json!({ "id": id })).await
     }
 
-    async fn write_frame(&self, frame: &Value) -> Result<(), BridgeError> {
+    async fn write_frame(
+        &self,
+        frame: &Value,
+        operation: &str,
+        budget: Duration,
+    ) -> Result<(), BridgeError> {
         let mut bytes = serde_json::to_vec(frame).map_err(|error| {
             BridgeError::Protocol(format!("could not encode JSON-RPC frame: {error}"))
         })?;
         bytes.push(b'\n');
-        let mut writer = self.writer.lock().await;
-        writer
-            .write_all(&bytes)
-            .await
-            .map_err(|error| write_failure(&error))?;
-        writer.flush().await.map_err(|error| write_failure(&error))
+        let writer = self.writer.clone().ok_or(BridgeError::Disconnected)?;
+        let outcome = match tokio::time::timeout(budget, write_bytes(&writer, &bytes)).await {
+            Ok(result) => result,
+            Err(_) => Err(BridgeError::Timeout {
+                operation: operation_label(operation),
+                timeout: budget,
+            }),
+        };
+        if let Err(error) = &outcome {
+            // A partial frame may already be in the stream; poison the
+            // session so no later frame is written onto its prefix.
+            fail_pending(&self.pending, error);
+        }
+        outcome
     }
 }
 
 impl Drop for BridgeClient {
     fn drop(&mut self) {
-        self.reader.abort();
+        if let Some(reader) = self.reader.take() {
+            reader.abort();
+        }
     }
 }
 
@@ -480,42 +688,47 @@ fn dispatch(
     pending: &Pending,
     sink: Option<&mpsc::Sender<Notification>>,
 ) -> Result<(), BridgeError> {
-    let has_id = message.get("id").is_some();
-    if has_id {
-        let Some(id) = message.get("id").and_then(Value::as_u64) else {
-            return Ok(());
+    let Some(object) = message.as_object() else {
+        return Err(BridgeError::Protocol(
+            "bridge frame is not a JSON object".to_owned(),
+        ));
+    };
+    if let Some(id_value) = object.get("id") {
+        if id_value.is_null() {
+            return Err(id_less_error(object));
+        }
+        let Some(id) = id_value.as_u64() else {
+            return Err(BridgeError::Protocol(format!(
+                "bridge response id is not an unsigned integer: {id_value}"
+            )));
         };
-        let sender = lock_pending(pending)?.remove(&id);
+        if object.contains_key("method") {
+            return Err(BridgeError::Protocol(format!(
+                "bridge sent a request with id {id} instead of a response"
+            )));
+        }
+        let sender = lock_pending(pending)?.waiting.remove(&id);
         let Some(sender) = sender else {
+            // A response to an unknown or already timed-out request.
+            tracing::debug!(id, "dropping bridge response with no waiting request");
             return Ok(());
         };
-        let result = if let Some(error) = message.get("error") {
-            let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
-            let text = error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown bridge error");
-            if code == -32800 {
-                Err(BridgeError::Cancelled { id })
-            } else {
-                Err(BridgeError::Rejected {
-                    code,
-                    message: text.to_owned(),
-                })
-            }
-        } else {
-            Ok(message.get("result").cloned().unwrap_or(Value::Null))
-        };
+        let result = response_result(object, id);
         let _ = sender.send(result);
         return Ok(());
     }
 
-    let Some(method) = message.get("method").and_then(Value::as_str) else {
-        return Ok(());
+    if object.contains_key("error") {
+        return Err(id_less_error(object));
+    }
+    let Some(method) = object.get("method").and_then(Value::as_str) else {
+        return Err(BridgeError::Protocol(
+            "bridge frame has no id, method, result, or error".to_owned(),
+        ));
     };
     let notification = Notification {
         method: method.to_owned(),
-        params: message.get("params").cloned().unwrap_or(Value::Null),
+        params: object.get("params").cloned().unwrap_or(Value::Null),
     };
     tracing::debug!(method = %notification.method, "bridge notification");
     if let Some(sink) = sink
@@ -524,6 +737,62 @@ fn dispatch(
         tracing::warn!(error = %error, "dropping bridge notification");
     }
     Ok(())
+}
+
+fn id_less_error(object: &serde_json::Map<String, Value>) -> BridgeError {
+    match object.get("error") {
+        Some(error) => {
+            let code = error.get("code").and_then(Value::as_i64);
+            let text = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown bridge error");
+            match code {
+                Some(code) => BridgeError::Protocol(format!(
+                    "bridge reported an error without a request id (code {code}): {text}"
+                )),
+                None => BridgeError::Protocol(format!(
+                    "bridge reported an error without a request id: {text}"
+                )),
+            }
+        }
+        None => BridgeError::Protocol("bridge frame has a null id and no error".to_owned()),
+    }
+}
+
+fn response_result(object: &serde_json::Map<String, Value>, id: u64) -> Result<Value, BridgeError> {
+    if let Some(error) = object.get("error") {
+        let Some(code) = error.get("code").and_then(Value::as_i64) else {
+            return Err(BridgeError::Protocol(
+                "bridge error object has no integer code".to_owned(),
+            ));
+        };
+        let Some(text) = error.get("message").and_then(Value::as_str) else {
+            return Err(BridgeError::Protocol(
+                "bridge error object has no message string".to_owned(),
+            ));
+        };
+        return if code == -32800 {
+            Err(BridgeError::Cancelled { id })
+        } else if matches!(code, -32700 | -32600 | -32601 | -32602 | -32603) {
+            // Standard protocol codes mean the peer itself broke the
+            // protocol; the generic -32000 request error stays a rejection.
+            Err(BridgeError::Protocol(format!(
+                "bridge reported error {code}: {text}"
+            )))
+        } else {
+            Err(BridgeError::Rejected {
+                code,
+                message: text.to_owned(),
+            })
+        };
+    }
+    match object.get("result") {
+        Some(result) => Ok(result.clone()),
+        None => Err(BridgeError::Protocol(format!(
+            "bridge response for request {id} has neither result nor error"
+        ))),
+    }
 }
 
 fn lock_pending(pending: &Pending) -> Result<PendingGuard<'_>, BridgeError> {
@@ -538,11 +807,16 @@ fn write_failure(error: &std::io::Error) -> BridgeError {
 }
 
 fn fail_pending(pending: &Pending, error: &BridgeError) {
-    let mut pending = match pending.lock() {
+    let mut state = match pending.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    for (_, sender) in pending.drain() {
-        let _ = sender.send(Err(error.clone()));
+    if state.terminal.is_none() {
+        state.terminal = Some(error.clone());
+    }
+    if let Some(terminal) = state.terminal.clone() {
+        for (_, sender) in state.waiting.drain() {
+            let _ = sender.send(Err(terminal.clone()));
+        }
     }
 }

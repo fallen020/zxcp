@@ -567,6 +567,142 @@ fn warning_factory() -> SpawnTransport {
 }
 
 #[tokio::test]
+async fn quiet_human_mode_still_reports_the_error() {
+    use tokio::io::duplex;
+    use zxcp_bridge::BoxedTransport;
+
+    let dir = TempDir::new().expect("data directory");
+    let crashing: SpawnTransport = Box::new(|| {
+        let (client_side, bridge_side) = duplex(1024);
+        drop(bridge_side);
+        Box::pin(async move { Ok(Box::new(client_side) as BoxedTransport) })
+    });
+    let cli = Cli {
+        json: false,
+        yes: false,
+        data_dir: Some(dir.path().to_path_buf()),
+        quiet: true,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
+        command: CliCommand::Handshake,
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_with_streams(cli, crashing, &mut stdout, &mut stderr, no_confirmation()).await;
+
+    assert_eq!(code, zxcp_core::EXIT_BRIDGE_UNAVAILABLE);
+    let errors = String::from_utf8(stderr).expect("stderr is UTF-8");
+    assert!(
+        errors.contains("bridge"),
+        "quiet mode hid the error; stderr: {errors}"
+    );
+}
+
+#[tokio::test]
+async fn repo_list_and_ext_list_write_to_the_injected_streams() {
+    use zxcp_cli::{Command as Cmd, ExtCommand, RepoCommand};
+
+    let dir = TempDir::new().expect("data directory");
+    let inline = include_bytes!("../../zxcp-ext/tests/fixtures/index-inline.pb.gz");
+    let index = zxcp_ext::index::decode_index(inline).expect("decode index fixture");
+    let summaries = zxcp_ext::extension_summaries(&index);
+    let records: Vec<zxcp_ext::ExtensionRecord> = summaries.iter().map(Into::into).collect();
+    let sources: Vec<zxcp_ext::SourceRecord> = summaries
+        .iter()
+        .flat_map(|summary| summary.sources.iter().cloned())
+        .collect();
+    let repository = zxcp_ext::Repository {
+        name: "Comic Repository".to_owned(),
+        index_url: "https://repo.example.test/index.pb".to_owned(),
+        badge: "verified".to_owned(),
+        website: "https://repo.example.test".to_owned(),
+        signing_key: FINGERPRINT.to_owned(),
+    };
+    let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open store");
+    store
+        .add_repository_with_extensions(&repository, &sources, &records)
+        .expect("store fixture");
+    drop(store);
+
+    fn unused_factory() -> SpawnTransport {
+        Box::new(|| Box::pin(async { Err(zxcp_bridge::BridgeError::JarNotEmbedded) }))
+    }
+    let repo_cli = Cli {
+        json: true,
+        yes: false,
+        data_dir: Some(dir.path().to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
+        command: Cmd::Repo {
+            action: RepoCommand::List,
+        },
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_with_streams(
+        repo_cli,
+        unused_factory(),
+        &mut stdout,
+        &mut stderr,
+        no_confirmation(),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    let data: Value = serde_json::from_slice(&stdout).expect("repo list JSON on injected stdout");
+    assert_eq!(data["repositories"][0]["name"], "Comic Repository");
+
+    let ext_cli = Cli {
+        json: true,
+        yes: false,
+        data_dir: Some(dir.path().to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
+        command: Cmd::Ext {
+            action: ExtCommand::List,
+        },
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_with_streams(
+        ext_cli,
+        unused_factory(),
+        &mut stdout,
+        &mut stderr,
+        no_confirmation(),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+    let data: Value = serde_json::from_slice(&stdout).expect("ext list JSON on injected stdout");
+    assert_eq!(data["command"], "ext list");
+    assert!(data["count"].as_u64().is_some_and(|count| count > 0));
+}
+
+#[test]
+fn top_level_help_documents_the_bridge_timeouts() {
+    let output = cli().arg("--help").output().expect("run --help");
+    let text = String::from_utf8(output.stdout).expect("help is UTF-8");
+
+    let probe = zxcp_bridge::JAVA_PROBE_TIMEOUT.as_secs();
+    let request = zxcp_bridge::BRIDGE_REQUEST_TIMEOUT.as_secs();
+    assert!(
+        text.contains(&format!("{request} seconds")),
+        "help omits the request bound: {text}"
+    );
+    assert!(
+        text.contains(&format!("{probe} seconds")),
+        "help omits the probe bound: {text}"
+    );
+}
+
+#[tokio::test]
 async fn json_stdout_is_one_object_while_warnings_stay_on_stderr() {
     let dir = TempDir::new().expect("data directory");
     seed_installed(&dir, "dev.example.alpha", "alpha.jar");

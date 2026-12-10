@@ -242,33 +242,41 @@ fn source_page_count(
     let jar = jar_path.to_path_buf();
     let source_id = source_id.to_owned();
     let chapter_url = chapter_url.to_owned();
-    runtime.block_on(async move {
-        let factory: zxcp_bridge::SpawnTransport = Box::new(move || {
-            let dir = factory_dir.clone();
-            Box::pin(async move {
-                let sources = zxcp_bridge::JavaSources::new(
-                    None,
-                    None,
-                    Some(std::ffi::OsString::from("")),
-                    &dir,
-                );
-                let java = zxcp_bridge::resolve_java(&sources, &zxcp_bridge::CommandProbe)
-                    .await
-                    .map_err(|error| zxcp_bridge::BridgeError::Java(error.to_string()))?;
-                zxcp_bridge::spawn_bridge(&java).await
-            })
-        });
-        let mut session = zxcp_bridge::BridgeSession::new(factory);
-        let (client, _handshake) = session
-            .connect()
-            .await
-            .expect("bridge connects for the source page list");
-        let list = client
-            .get_page_list_with_headers(&jar, &source_id, &chapter_url)
-            .await
-            .expect("source page list returns a result");
-        list.pages.len()
-    })
+    // The bridge client bounds every request; this outer deadline bounds the
+    // whole in-process check (connect plus page list) as well.
+    let deadline = zxcp_bridge::BRIDGE_REQUEST_TIMEOUT * 4;
+    runtime
+        .block_on(tokio::time::timeout(deadline, async move {
+            let factory: zxcp_bridge::SpawnTransport = Box::new(move || {
+                let dir = factory_dir.clone();
+                Box::pin(async move {
+                    let sources = zxcp_bridge::JavaSources::new(
+                        None,
+                        None,
+                        Some(std::ffi::OsString::from("")),
+                        &dir,
+                    );
+                    let java =
+                        zxcp_bridge::resolve_java(&sources, &zxcp_bridge::CommandProbe::default())
+                            .await
+                            .map_err(|error| zxcp_bridge::BridgeError::Java(error.to_string()))?;
+                    zxcp_bridge::spawn_bridge(&java).await
+                })
+            });
+            let mut session = zxcp_bridge::BridgeSession::new(factory);
+            let (mut client, _handshake) = session
+                .connect()
+                .await
+                .expect("bridge connects for the source page list");
+            let list = client
+                .get_page_list_with_headers(&jar, &source_id, &chapter_url)
+                .await
+                .expect("source page list returns a result");
+            let count = list.pages.len();
+            client.close().await;
+            count
+        }))
+        .expect("in-process bridge check finishes within its deadline")
 }
 
 /// Asserts an exact exit code, printing both streams on failure.

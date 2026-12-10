@@ -16,12 +16,19 @@ use crate::{
     confirmation::{
         Confirmation, confirm_prompt, identity_confirmed, is_trust_error, trust_details,
     },
-    output::{emit_output, report, report_to, report_with_details},
+    output::{emit_output_to, report_to, report_with_details},
 };
 
-pub(crate) fn run_repo(action: RepoCommand, json: bool, quiet: bool, data_dir: &Path) -> i32 {
+pub(crate) fn run_repo(
+    action: RepoCommand,
+    json: bool,
+    quiet: bool,
+    data_dir: &Path,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+) -> i32 {
     if let Err(error) = fs::create_dir_all(data_dir) {
-        return report(&error.to_string(), json, quiet, 1, "error");
+        return report_to(stdout, stderr, &error.to_string(), json, 1, "error");
     }
     let database = data_dir.join(DATABASE_FILE);
     match action {
@@ -45,9 +52,9 @@ pub(crate) fn run_repo(action: RepoCommand, json: bool, quiet: bool, data_dir: &
                         added.source_count
                     )
                 };
-                emit_output(&message, None, json, quiet)
+                emit_output_to(&message, None, json, quiet, stdout, stderr)
             }
-            Err(error) => report_index_error(&error, json, quiet),
+            Err(error) => report_index_error(&error, json, stdout, stderr),
         },
         RepoCommand::List => {
             match Store::open(&database).and_then(|store| store.list_repositories()) {
@@ -70,15 +77,16 @@ pub(crate) fn run_repo(action: RepoCommand, json: bool, quiet: bool, data_dir: &
                         }
                         lines.join("\n")
                     };
-                    emit_output(&message, None, json, quiet)
+                    emit_output_to(&message, None, json, quiet, stdout, stderr)
                 }
-                Err(error) => report(&error.to_string(), json, quiet, 1, "error"),
+                Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
             }
         }
-        _ => report(
+        _ => report_to(
+            stdout,
+            stderr,
             "repository operation is not available here",
             json,
-            quiet,
             1,
             "error",
         ),
@@ -211,8 +219,8 @@ pub(crate) async fn run_repo_update(
     json: bool,
     yes: bool,
     data_dir: &Path,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
     confirmation: &Arc<Confirmation>,
 ) -> i32 {
     if let Err(error) = tokio::fs::create_dir_all(data_dir).await {
@@ -331,10 +339,14 @@ pub(crate) async fn run_repo_update(
         }
         writeln!(stdout, "{data}")
     } else {
+        let mut result = Ok(());
         for line in &human {
-            let _ = writeln!(stdout, "{line}");
+            result = writeln!(stdout, "{line}");
+            if result.is_err() {
+                break;
+            }
         }
-        Ok(())
+        result
     };
     match written {
         Ok(()) => 0,
@@ -347,8 +359,8 @@ pub(crate) async fn run_repo_remove(
     json: bool,
     yes: bool,
     data_dir: &Path,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
     confirmation: &Arc<Confirmation>,
 ) -> i32 {
     if let Err(error) = tokio::fs::create_dir_all(data_dir).await {
@@ -465,16 +477,22 @@ fn repository_json(repository: &zxcp_ext::Repository) -> Value {
     })
 }
 
-fn report_index_error(error: &zxcp_ext::Error, json: bool, quiet: bool) -> i32 {
+fn report_index_error(
+    error: &zxcp_ext::Error,
+    json: bool,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+) -> i32 {
     if is_trust_error(error) {
-        report(
+        report_to(
+            stdout,
+            stderr,
             &error.to_string(),
             json,
-            quiet,
             EXIT_TRUST_CONFIRMATION_REQUIRED,
             "trust_confirmation_required",
         )
     } else {
-        report(&error.to_string(), json, quiet, 1, "error")
+        report_to(stdout, stderr, &error.to_string(), json, 1, "error")
     }
 }

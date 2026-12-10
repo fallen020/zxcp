@@ -31,6 +31,7 @@ tracing-subscriber.workspace = true
 [build-dependencies]
 clap.workspace = true
 clap_mangen.workspace = true
+zxcp-bridge.workspace = true
 
 [dev-dependencies]
 assert_cmd = "2.2.2"

@@ -19,7 +19,7 @@ use zxcp_ext::store::InstalledExtension;
 
 use crate::{
     cli::JreCommand,
-    output::{emit_output, report, report_to},
+    output::{emit_output_to, report_to},
 };
 
 /// Runs the handshake and writes its result to the supplied output streams.
@@ -28,8 +28,8 @@ use crate::{
 pub async fn run_handshake_with(
     factory: SpawnTransport,
     json: bool,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
 ) -> i32 {
     match handshake_with(factory).await {
         Ok(handshake) => {
@@ -77,6 +77,8 @@ pub fn run_jre_with(
     fetcher: &dyn AssetFetcher,
     json: bool,
     quiet: bool,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
 ) -> i32 {
     let outcome: Result<(Value, String), String> = match command {
         JreCommand::Install => install_jre(data_dir, fetcher)
@@ -146,9 +148,9 @@ pub fn run_jre_with(
             } else {
                 (human, None)
             };
-            emit_output(&message, display_human, json, quiet)
+            emit_output_to(&message, display_human, json, quiet, stdout, stderr)
         }
-        Err(message) => report(&message, json, quiet, 1, "error"),
+        Err(message) => report_to(stdout, stderr, &message, json, 1, "error"),
     }
 }
 
@@ -159,7 +161,8 @@ pub fn run_jre_with(
 /// Returns the startup or handshake error from [`BridgeSession::connect`].
 pub async fn handshake_with(factory: SpawnTransport) -> Result<Handshake, BridgeError> {
     let mut session = BridgeSession::new(factory);
-    let (_client, handshake) = session.connect().await?;
+    let (mut client, handshake) = session.connect().await?;
+    client.close().await;
     Ok(handshake)
 }
 
@@ -193,8 +196,10 @@ pub async fn verify_artifact_with(
     path: &Path,
 ) -> Result<Vec<String>, BridgeError> {
     let mut session = BridgeSession::new(factory);
-    let (client, _handshake) = session.connect().await?;
-    client.verify_jar(path).await
+    let (mut client, _handshake) = session.connect().await?;
+    let result = client.verify_jar(path).await;
+    client.close().await;
+    result
 }
 
 pub(crate) fn jvm_factory(data_dir: PathBuf) -> SpawnTransport {
@@ -202,7 +207,7 @@ pub(crate) fn jvm_factory(data_dir: PathBuf) -> SpawnTransport {
         let data_dir = data_dir.clone();
         Box::pin(async move {
             let sources = JavaSources::from_env(&data_dir);
-            let java = resolve_java(&sources, &CommandProbe)
+            let java = resolve_java(&sources, &CommandProbe::default())
                 .await
                 .map_err(|error| BridgeError::Java(error.to_string()))?;
             spawn_bridge(&java).await
@@ -210,7 +215,11 @@ pub(crate) fn jvm_factory(data_dir: PathBuf) -> SpawnTransport {
     })
 }
 
-pub(crate) fn write_notification(notice: &Notification, stderr: &mut dyn Write, no_progress: bool) {
+pub(crate) fn write_notification(
+    notice: &Notification,
+    stderr: &mut (dyn Write + Send),
+    no_progress: bool,
+) {
     if no_progress {
         return;
     }
@@ -221,7 +230,7 @@ pub(crate) fn write_notification(notice: &Notification, stderr: &mut dyn Write, 
 
 pub(crate) fn drain_notifications(
     receiver: &mut mpsc::Receiver<Notification>,
-    stderr: &mut dyn Write,
+    stderr: &mut (dyn Write + Send),
     no_progress: bool,
 ) {
     while let Ok(notice) = receiver.try_recv() {

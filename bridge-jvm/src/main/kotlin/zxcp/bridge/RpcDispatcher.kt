@@ -6,6 +6,7 @@ import eu.kanade.tachiyomi.source.CatalogueSource
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -63,14 +64,23 @@ class RpcDispatcher {
         }
 
     private fun initialize(params: JsonObject?): JsonObject {
-        val requested = (params?.get("protocolVersion") as? JsonPrimitive)?.content?.toIntOrNull()
-        if (requested != null && requested != PROTOCOL_VERSION) {
+        val requested =
+            (params?.get("protocolVersion") as? JsonPrimitive)
+                ?.takeIf { !it.isString }
+                ?.content
+                ?.toIntOrNull()
+        if (requested == null) {
+            throw ExtensionException(
+                "protocol version mismatch: protocolVersion must be the integer $PROTOCOL_VERSION",
+            )
+        }
+        if (requested != PROTOCOL_VERSION) {
             throw ExtensionException(
                 "protocol version mismatch: CLI uses $requested, bridge uses $PROTOCOL_VERSION",
             )
         }
-        JsonParams.string(params?.get("extensionJar"))?.let(ExtensionLoader::validateLibraryVersion)
-        JsonParams.string(params?.get("extensionLib"))?.let(ExtensionLoader::validateVersion)
+        optionalString(params, "extensionJar")?.let(ExtensionLoader::validateLibraryVersion)
+        optionalString(params, "extensionLib")?.let(ExtensionLoader::validateVersion)
         rejectUnsupportedLibraries(params)
         return buildJsonObject {
             put("protocolVersion", JsonPrimitive(PROTOCOL_VERSION))
@@ -82,9 +92,7 @@ class RpcDispatcher {
     }
 
     private fun verify(params: JsonObject?): JsonObject {
-        val path =
-            JsonParams.string(params?.get("jarPath"))
-                ?: throw ExtensionException("jarPath is required")
+        val path = JsonParams.requiredString(params, "jarPath")
         val digests = JarVerifier.signerDigests(path)
         return buildJsonObject {
             putJsonArray("signerDigests") { digests.forEach { add(JsonPrimitive(it)) } }
@@ -92,9 +100,7 @@ class RpcDispatcher {
     }
 
     private fun listSources(params: JsonObject?): JsonObject {
-        val path =
-            JsonParams.string(params?.get("jarPath"))
-                ?: throw ExtensionException("jarPath is required")
+        val path = JsonParams.requiredString(params, "jarPath")
         val sources =
             ExtensionLoader.load(path).sources.map { source ->
                 SourceInfo(
@@ -109,10 +115,18 @@ class RpcDispatcher {
         }
     }
 
+    private fun optionalString(
+        params: JsonObject?,
+        key: String,
+    ): String? =
+        when (val element = params?.get(key)) {
+            null, JsonNull -> null
+            else -> JsonParams.string(element) ?: throw ExtensionException("$key must be a string")
+        }
+
     private fun rejectUnsupportedLibraries(params: JsonObject?) {
         val requested =
-            JsonParams
-                .string(params?.get("extensionLibVersions"))
+            optionalString(params, "extensionLibVersions")
                 ?.split(',')
                 ?.map(String::trim)
                 .orEmpty()

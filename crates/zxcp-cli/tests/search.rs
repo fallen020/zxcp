@@ -503,6 +503,67 @@ async fn a_disconnected_bridge_exits_five_and_stops_the_fan_out() {
     assert_eq!(searches.load(Ordering::Relaxed), 1);
 }
 
+fn disconnecting_on_list_factory() -> SpawnTransport {
+    Box::new(move || {
+        let (client_side, bridge_side) = duplex(64 * 1024);
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(bridge_side);
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let id = message.get("id").cloned().unwrap_or(Value::Null);
+                let result = match message["method"].as_str().unwrap_or_default() {
+                    "initialize" => json!({
+                        "protocolVersion": 1,
+                        "bridgeVersion": "0.1.0",
+                        "extensionLibVersions": [6],
+                    }),
+                    "source.list" => break,
+                    _ => continue,
+                };
+                let frame = json!({"jsonrpc": "2.0", "id": id, "result": result});
+                let mut bytes = serde_json::to_vec(&frame).expect("serialize response");
+                bytes.push(b'\n');
+                let _ = write.write_all(&bytes).await;
+                let _ = write.flush().await;
+            }
+        });
+        Box::pin(async move { Ok(Box::new(client_side) as BoxedTransport) })
+    })
+}
+
+#[tokio::test]
+async fn a_bridge_disconnect_during_source_discovery_exits_five() {
+    let dir = test_dir("dead-bridge-discovery");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
+
+    let (code, stdout, stderr) = run(
+        search("series", None, &[], dir.path()),
+        disconnecting_on_list_factory(),
+    )
+    .await;
+
+    assert_eq!(
+        code, EXIT_BRIDGE_UNAVAILABLE,
+        "stderr: {stderr}, stdout: {stdout}"
+    );
+    let error = parse(&stdout);
+    assert_eq!(error["code"], "bridge_unavailable");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("cannot list sources for dev.example.alpha")),
+        "message: {}",
+        error["message"]
+    );
+    assert_eq!(
+        error["details"]["errors"][0]["sourceId"],
+        "dev.example.alpha"
+    );
+}
+
 #[tokio::test]
 async fn an_empty_result_set_is_a_success_with_a_clear_message() {
     let dir = test_dir("empty");

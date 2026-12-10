@@ -11,14 +11,85 @@ use std::{
     process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
     task::{Context, Poll},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader, ReadBuf},
     process::{Child, ChildStdin, ChildStdout, Command},
+    sync::oneshot,
     task::JoinHandle,
 };
+
+/// The most bridge stderr kept for one traced line; draining continues past
+/// the cap so a noisy child stays capped instead of blocking on a full pipe.
+pub const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
+
+/// How long process exit should wait for bridge reaping tasks to finish:
+/// the shutdown grace, a kill wait of the same length, and directory removal.
+pub const CHILD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+const CHILD_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const TRUNCATED_SUFFIX: &[u8] = b" [truncated]";
+
+/// Reaping tasks started by transport drops. Process exit cannot rely on
+/// detached tasks surviving runtime teardown, so owners await this registry
+/// explicitly (see [`wait_for_reaps`]) instead of only dropping transports.
+static REAP_TASKS: std::sync::LazyLock<std::sync::Mutex<Vec<JoinHandle<()>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+/// Child transports not yet dropped. A transport registers its reap task
+/// during drop and decrements this count only afterwards, so observing
+/// zero here means every registration that will ever happen is visible.
+static LIVE_TRANSPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn live_transport_started() {
+    LIVE_TRANSPORTS.fetch_add(1, Ordering::SeqCst);
+}
+
+fn live_transport_ended() {
+    LIVE_TRANSPORTS.fetch_sub(1, Ordering::SeqCst);
+}
+
+fn live_transports() -> usize {
+    LIVE_TRANSPORTS.load(Ordering::SeqCst)
+}
+
+fn register_reap(handle: JoinHandle<()>) {
+    if let Ok(mut tasks) = REAP_TASKS.lock() {
+        tasks.push(handle);
+    }
+}
+
+/// Awaits reaping until no live transport can still register and the
+/// registry is empty: each child exits (or is killed) and its temporary
+/// JAR directory is removed before this returns. Registrations arriving
+/// during the wait are drained too. The wait is bounded by twice
+/// [`CHILD_SHUTDOWN_TIMEOUT`] (registration window plus one reap), after
+/// which it proceeds regardless. Callers must not spawn new transports
+/// concurrently with this wait.
+pub async fn wait_for_reaps() {
+    let deadline = tokio::time::Instant::now() + CHILD_SHUTDOWN_TIMEOUT * 2;
+    loop {
+        if live_transports() == 0 {
+            let tasks: Vec<JoinHandle<()>> = match REAP_TASKS.lock() {
+                Ok(mut tasks) => std::mem::take(&mut tasks),
+                Err(poisoned) => std::mem::take(&mut poisoned.into_inner()),
+            };
+            if tasks.is_empty() {
+                break;
+            }
+            for task in tasks {
+                let _ = task.await;
+            }
+            continue;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+}
 
 use crate::error::BridgeError;
 
@@ -37,6 +108,43 @@ pub type TransportFuture =
 /// Spawns a fresh bridge transport. In tests this starts a fake bridge.
 pub type SpawnTransport = Box<dyn FnMut() -> TransportFuture + Send>;
 
+/// Accumulates one stderr line, keeping at most [`MAX_STDERR_LINE_BYTES`].
+struct StderrLine {
+    buffer: Vec<u8>,
+    truncated: bool,
+}
+
+impl StderrLine {
+    fn new() -> Self {
+        Self {
+            buffer: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.buffer.len()
+    }
+
+    fn push_slice(&mut self, bytes: &[u8]) {
+        let room = MAX_STDERR_LINE_BYTES.saturating_sub(self.buffer.len());
+        let take = room.min(bytes.len());
+        self.buffer.extend_from_slice(&bytes[..take]);
+        if take < bytes.len() {
+            self.truncated = true;
+        }
+    }
+
+    fn take_line(&mut self) -> Vec<u8> {
+        let mut line = std::mem::take(&mut self.buffer);
+        if self.truncated {
+            line.extend_from_slice(TRUNCATED_SUFFIX);
+            self.truncated = false;
+        }
+        line
+    }
+}
+
 /// Spawns a task that drains bytes into tracing so the child never blocks on a full stderr pipe.
 pub fn drain_stderr<R>(reader: R) -> JoinHandle<()>
 where
@@ -44,20 +152,38 @@ where
 {
     tokio::spawn(async move {
         let mut reader = BufReader::new(reader);
-        let mut buffer = Vec::new();
+        let mut line = StderrLine::new();
         loop {
-            buffer.clear();
-            match reader.read_until(b'\n', &mut buffer).await {
-                Ok(0) => break,
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buffer);
-                    tracing::debug!(target: "zxcp::bridge::stderr", line = %line.trim_end(), "bridge stderr");
+            let mut chunk = Vec::new();
+            match reader.fill_buf().await {
+                Ok(available) => {
+                    if available.is_empty() {
+                        break;
+                    }
+                    chunk.extend_from_slice(available);
                 }
                 Err(error) => {
                     tracing::warn!(target: "zxcp::bridge::stderr", %error, "bridge stderr stopped");
                     break;
                 }
             }
+            let consumed = chunk.len();
+            let mut start = 0;
+            while let Some(offset) = chunk[start..].iter().position(|&byte| byte == b'\n') {
+                let end = start + offset;
+                line.push_slice(&chunk[start..end]);
+                let finished = line.take_line();
+                tracing::debug!(target: "zxcp::bridge::stderr", line = %String::from_utf8_lossy(&finished).trim_end(), "bridge stderr");
+                start = end + 1;
+            }
+            if start < chunk.len() {
+                line.push_slice(&chunk[start..]);
+            }
+            reader.consume(consumed);
+        }
+        if line.len() > 0 {
+            let finished = line.take_line();
+            tracing::debug!(target: "zxcp::bridge::stderr", line = %String::from_utf8_lossy(&finished).trim_end(), "bridge stderr");
         }
     })
 }
@@ -69,16 +195,59 @@ where
 /// Returns [`BridgeError::JarNotEmbedded`] when this build has no JAR, or
 /// [`BridgeError::Unavailable`] when the Java process cannot be started.
 pub async fn spawn_bridge(java: &Path) -> Result<BoxedTransport, BridgeError> {
+    // The owned task keeps the JAR directory and child even if the caller
+    // times out and drops this future; dropping the completed transport in
+    // that case goes through normal reaping instead of leaking the directory.
+    let (sender, receiver) = oneshot::channel();
+    let owned_java = java.to_path_buf();
+    tokio::spawn(async move {
+        let result = spawn_bridge_inner(&owned_java).await;
+        let _ = sender.send(result);
+    });
+    match receiver.await {
+        Ok(result) => result,
+        Err(_) => Err(BridgeError::Unavailable(
+            "bridge start task ended before reporting".to_owned(),
+        )),
+    }
+}
+
+async fn spawn_bridge_inner(java: &Path) -> Result<BoxedTransport, BridgeError> {
     let jar = crate::embedded_jar().ok_or(BridgeError::JarNotEmbedded)?;
     let directory = tokio::task::spawn_blocking(move || prepare_bridge_jar(jar))
         .await
         .map_err(|error| BridgeError::Unavailable(format!("bridge JAR setup failed: {error}")))??;
-    let jar_dir = TempJarDir(directory);
-    let jar_path = jar_dir.0.join("bridge.jar");
+    let jar_path = directory.join("bridge.jar");
 
+    let spawned = spawn_child(java, &jar_path);
+    let (child, stdin, stdout, stderr_task) = match spawned {
+        Ok(parts) => parts,
+        Err(error) => {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = fs::remove_dir_all(&directory);
+            })
+            .await;
+            return Err(error);
+        }
+    };
+
+    Ok(Box::new(ChildTransport::new(
+        child,
+        stdin,
+        stdout,
+        stderr_task,
+        directory,
+        CHILD_SHUTDOWN_GRACE,
+    )))
+}
+
+fn spawn_child(
+    java: &Path,
+    jar_path: &Path,
+) -> Result<(Child, ChildStdin, ChildStdout, JoinHandle<()>), BridgeError> {
     let mut child = Command::new(java)
         .arg("-jar")
-        .arg(&jar_path)
+        .arg(jar_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -101,14 +270,24 @@ pub async fn spawn_bridge(java: &Path) -> Result<BoxedTransport, BridgeError> {
         .take()
         .ok_or_else(|| BridgeError::Unavailable("bridge stderr missing".to_owned()))?;
     let stderr_task = drain_stderr(stderr);
+    Ok((child, stdin, stdout, stderr_task))
+}
 
-    Ok(Box::new(ChildTransport {
-        child,
-        stdin,
-        stdout,
-        stderr_task,
-        jar_dir,
-    }))
+/// Waits for `child` to exit, kills it after `grace`, waits a further
+/// `grace` for the kill to take effect, and only then removes the JAR
+/// directory. Runs as its own task so shutdown does not wait on it directly.
+async fn reap_and_remove(mut child: Child, jar_dir: PathBuf, grace: Duration) {
+    match tokio::time::timeout(grace, child.wait()).await {
+        Ok(_) => {}
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(grace, child.wait()).await;
+        }
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = fs::remove_dir_all(&jar_dir);
+    })
+    .await;
 }
 
 static SPAWNS: AtomicU64 = AtomicU64::new(0);
@@ -126,13 +305,29 @@ fn prepare_bridge_jar(jar: &[u8]) -> Result<PathBuf, BridgeError> {
         SPAWNS.fetch_add(1, Ordering::Relaxed)
     );
     let directory = std::env::temp_dir().join(name);
-    fs::create_dir(&directory).map_err(|error| {
+    create_bridge_jar_dir(&directory, jar)?;
+    Ok(directory)
+}
+
+/// Creates `directory`, secures it, and writes the JAR into it. Any failure
+/// removes the directory again so retries cannot leak partial directories.
+fn create_bridge_jar_dir(directory: &Path, jar: &[u8]) -> Result<(), BridgeError> {
+    let existed_before = directory.symlink_metadata().is_ok();
+    let created = write_jar_dir(directory, jar);
+    if created.is_err() && !existed_before {
+        let _ = fs::remove_dir_all(directory);
+    }
+    created
+}
+
+fn write_jar_dir(directory: &Path, jar: &[u8]) -> Result<(), BridgeError> {
+    fs::create_dir(directory).map_err(|error| {
         BridgeError::Unavailable(format!("cannot create {}: {error}", directory.display()))
     })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).map_err(|error| {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).map_err(|error| {
             BridgeError::Unavailable(format!("cannot secure {}: {error}", directory.display()))
         })?;
     }
@@ -147,25 +342,38 @@ fn prepare_bridge_jar(jar: &[u8]) -> Result<PathBuf, BridgeError> {
     file.write_all(jar).map_err(|error| {
         BridgeError::Unavailable(format!("cannot write {}: {error}", jar_path.display()))
     })?;
-    Ok(directory)
-}
-
-/// A temporary JAR directory that is removed when the transport goes away.
-struct TempJarDir(PathBuf);
-
-impl Drop for TempJarDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+    Ok(())
 }
 
 /// The stdio of a live JVM child, presented as one bidirectional transport.
 struct ChildTransport {
-    child: Child,
-    stdin: ChildStdin,
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
     stdout: ChildStdout,
     stderr_task: JoinHandle<()>,
-    jar_dir: TempJarDir,
+    jar_dir: Option<PathBuf>,
+    grace: Duration,
+}
+
+impl ChildTransport {
+    fn new(
+        child: Child,
+        stdin: ChildStdin,
+        stdout: ChildStdout,
+        stderr_task: JoinHandle<()>,
+        jar_dir: PathBuf,
+        grace: Duration,
+    ) -> Self {
+        live_transport_started();
+        Self {
+            child: Some(child),
+            stdin: Some(stdin),
+            stdout,
+            stderr_task,
+            jar_dir: Some(jar_dir),
+            grace,
+        }
+    }
 }
 
 impl AsyncRead for ChildTransport {
@@ -184,29 +392,101 @@ impl AsyncWrite for ChildTransport {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stdin).poll_write(cx, buf)
+        match self.stdin.as_mut() {
+            Some(stdin) => Pin::new(stdin).poll_write(cx, buf),
+            None => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "bridge stdin is closed",
+            ))),
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stdin).poll_flush(cx)
+        match self.stdin.as_mut() {
+            Some(stdin) => Pin::new(stdin).poll_flush(cx),
+            None => Poll::Ready(Ok(())),
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stdin).poll_shutdown(cx)
+        match self.stdin.as_mut() {
+            Some(stdin) => Pin::new(stdin).poll_shutdown(cx),
+            None => Poll::Ready(Ok(())),
+        }
     }
 }
 
 impl Drop for ChildTransport {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
         self.stderr_task.abort();
-        tracing::debug!(dir = %self.jar_dir.0.display(), "discarding temporary bridge JAR");
+        let Some(child) = self.child.take() else {
+            live_transport_ended();
+            return;
+        };
+        // Closing stdin lets a healthy JVM leave on its own. Drop starts the
+        // reaping task and returns without waiting; the explicit close path
+        // and wait_for_reaps are what await that task. The live count drops
+        // only after registration below, so waiters cannot miss this reap.
+        drop(self.stdin.take());
+        let jar_dir = self.jar_dir.take();
+        if let Some(dir) = &jar_dir {
+            tracing::debug!(dir = %dir.display(), "discarding temporary bridge JAR");
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let grace = self.grace;
+                let task = handle.spawn(async move {
+                    match jar_dir {
+                        Some(dir) => reap_and_remove(child, dir, grace).await,
+                        None => {
+                            let mut child = child;
+                            let _ = child.start_kill();
+                            let _ = tokio::time::timeout(grace, child.wait()).await;
+                        }
+                    }
+                });
+                register_reap(task);
+            }
+            Err(_) => {
+                let mut child = child;
+                let _ = child.start_kill();
+                let fallback_dir = jar_dir.clone();
+                let grace = self.grace;
+                let spawned = std::thread::Builder::new()
+                    .name("zxcp-bridge-reap".to_owned())
+                    .spawn(move || {
+                        let deadline = std::time::Instant::now() + grace * 2;
+                        loop {
+                            match child.try_wait() {
+                                Ok(Some(_)) | Err(_) => break,
+                                Ok(None) => {
+                                    if std::time::Instant::now() >= deadline {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(10));
+                                }
+                            }
+                        }
+                        if let Some(dir) = jar_dir {
+                            let _ = fs::remove_dir_all(dir);
+                        }
+                    });
+                if spawned.is_err()
+                    && let Some(dir) = fallback_dir
+                {
+                    // The closure (and the child handle, via kill-on-drop)
+                    // was dropped with the failed spawn; remove now.
+                    let _ = fs::remove_dir_all(dir);
+                }
+            }
+        }
+        live_transport_ended();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, time::Duration};
 
     use super::*;
 
@@ -228,5 +508,187 @@ mod tests {
             assert_eq!(mode & 0o777, 0o700);
         }
         fs::remove_dir_all(directory).expect("clean up test directory");
+    }
+
+    #[test]
+    fn stderr_line_accumulator_caps_bytes_before_a_newline() {
+        let mut accumulator = StderrLine::new();
+        let chunk = vec![b'x'; MAX_STDERR_LINE_BYTES + 16];
+
+        accumulator.push_slice(&chunk);
+        accumulator.push_slice(b"more");
+
+        assert_eq!(accumulator.len(), MAX_STDERR_LINE_BYTES);
+        let line = accumulator.take_line();
+        assert!(
+            line.len() <= MAX_STDERR_LINE_BYTES + 16,
+            "line: {}",
+            line.len()
+        );
+        assert!(
+            line.ends_with(b"[truncated]"),
+            "line tail: {:?}",
+            String::from_utf8_lossy(&line[line.len().saturating_sub(32)..])
+        );
+        assert_eq!(accumulator.len(), 0);
+    }
+
+    #[test]
+    fn preparing_a_jar_preserves_a_preexisting_directory_on_failure() {
+        let parent = tempfile::TempDir::new().expect("parent directory");
+        let directory = parent.path().join("jar-dir");
+        std::fs::create_dir_all(directory.join("bridge.jar")).expect("blocked jar path");
+
+        let error = create_bridge_jar_dir(&directory, b"jar bytes")
+            .expect_err("writing into a blocked jar path fails");
+
+        assert!(
+            matches!(error, BridgeError::Unavailable(_)),
+            "error: {error}"
+        );
+        assert!(
+            directory.exists(),
+            "a directory this call did not create was removed"
+        );
+    }
+
+    #[cfg(unix)]
+    async fn looping_child_transport(
+        dir_path: &std::path::Path,
+        script: &std::path::Path,
+    ) -> ChildTransport {
+        let mut child = Command::new(script)
+            .arg(dir_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn looping child");
+        let stdin = child.stdin.take().expect("child stdin");
+        let stdout = child.stdout.take().expect("child stdout");
+        let stderr = child.stderr.take().expect("child stderr");
+        ChildTransport::new(
+            child,
+            stdin,
+            stdout,
+            drain_stderr(stderr),
+            dir_path.to_path_buf(),
+            Duration::from_millis(200),
+        )
+    }
+
+    #[cfg(unix)]
+    fn looping_child_script(dir_path: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir_path.join("child.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nwhile true; do mkdir -p \"$1\"; : > \"$1/alive\"; sleep 0.05; done\n",
+        )
+        .expect("write child script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+            .expect("make child script executable");
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_child_transport_reaps_and_removes_when_reaps_are_awaited() {
+        let directory = tempfile::TempDir::new().expect("jar directory");
+        let dir_path = directory.path().to_path_buf();
+        std::fs::write(dir_path.join("bridge.jar"), b"jar").expect("write jar file");
+        let script = looping_child_script(&dir_path);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let transport_dir = dir_path.clone();
+        runtime.block_on(async move {
+            let transport = looping_child_transport(&transport_dir, &script).await;
+            drop(transport);
+        });
+        runtime.block_on(wait_for_reaps());
+        runtime.shutdown_timeout(Duration::from_secs(10));
+
+        assert!(
+            !dir_path.exists(),
+            "jar directory survived drop plus runtime shutdown"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_bridge_client_without_close_still_reaps_when_reaps_are_awaited() {
+        // The command sequence: a split client drops implicitly at scope
+        // end (reader abort not yet processed), then the process entry
+        // awaits reaps and shuts the runtime down. Registration happens
+        // only when a worker drops the read half, after the implicit drop.
+        let directory = tempfile::TempDir::new().expect("jar directory");
+        let dir_path = directory.path().to_path_buf();
+        std::fs::write(dir_path.join("bridge.jar"), b"jar").expect("write jar file");
+        let script = looping_child_script(&dir_path);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let transport_dir = dir_path.clone();
+        runtime.block_on(async move {
+            let transport = looping_child_transport(&transport_dir, &script).await;
+            let client =
+                crate::client::BridgeClient::new(Box::new(transport) as BoxedTransport, None);
+            drop(client);
+        });
+        runtime.block_on(wait_for_reaps());
+        runtime.shutdown_timeout(Duration::from_secs(10));
+
+        assert!(
+            !dir_path.exists(),
+            "jar directory survived implicit client drop plus awaited reaps"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reaping_a_fast_child_removes_the_jar_directory_after_exit() {
+        let directory = tempfile::TempDir::new().expect("jar directory");
+        let dir_path = directory.path().to_path_buf();
+        std::fs::write(dir_path.join("bridge.jar"), b"jar").expect("write jar file");
+        let child = Command::new("true")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn fast child");
+
+        reap_and_remove(child, dir_path.clone(), Duration::from_secs(5)).await;
+
+        assert!(!dir_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reaping_a_hung_child_kills_it_and_then_removes_the_jar_directory() {
+        let directory = tempfile::TempDir::new().expect("jar directory");
+        let dir_path = directory.path().to_path_buf();
+        std::fs::write(dir_path.join("bridge.jar"), b"jar").expect("write jar file");
+        let child = Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn hung child");
+
+        let started = std::time::Instant::now();
+        reap_and_remove(child, dir_path.clone(), Duration::from_millis(100)).await;
+
+        assert!(!dir_path.exists());
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "reaping took {:?}",
+            started.elapsed()
+        );
     }
 }

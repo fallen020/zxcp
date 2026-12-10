@@ -636,11 +636,11 @@ fn install_jre_inner(
     fs::create_dir(&staging.path)
         .map_err(|error| JreError::Io(format!("{}: {error}", staging.path.display())))?;
     extract_archive(kind, &archive, &staging.path)?;
-    sweep_path_links(&staging.path)?;
     let RuntimeLayout {
         root: runtime_root,
         java,
     } = find_runtime(&staging.path).ok_or(JreError::MissingJava)?;
+    sweep_path_links(&runtime_root)?;
     tracing::debug!(java = %java.display(), "prepared managed runtime");
 
     let directory = directory_name(&asset.version);
@@ -1206,15 +1206,15 @@ fn create_unix_symlink(entry_path: &Path, link: &Path, stage: &Path) -> Result<(
     Ok(())
 }
 
-/// Rejects any link in the staging tree whose resolved target leaves it.
+/// Rejects any link in the runtime tree whose resolved target leaves it.
 ///
 /// Installation renames the runtime root into place only after this sweep
 /// passes, so a chain of links cannot point the installed runtime outside
-/// the staging directory.
-fn sweep_path_links(stage: &Path) -> Result<(), JreError> {
-    let canonical_stage = fs::canonicalize(stage)
-        .map_err(|error| JreError::Io(format!("{}: {error}", stage.display())))?;
-    let mut stack = vec![stage.to_path_buf()];
+/// the runtime root it will be renamed from.
+fn sweep_path_links(root: &Path) -> Result<(), JreError> {
+    let canonical_root = fs::canonicalize(root)
+        .map_err(|error| JreError::Io(format!("{}: {error}", root.display())))?;
+    let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let entries = fs::read_dir(&dir)
             .map_err(|error| JreError::Io(format!("{}: {error}", dir.display())))?;
@@ -1227,7 +1227,7 @@ fn sweep_path_links(stage: &Path) -> Result<(), JreError> {
             let path = entry.path();
             if file_type.is_symlink() {
                 let resolved = resolve_link(&path)?;
-                if !resolved.starts_with(&canonical_stage) {
+                if !resolved.starts_with(&canonical_root) {
                     return Err(JreError::UnsafeEntry(path.display().to_string()));
                 }
             } else if file_type.is_dir() {
@@ -1563,6 +1563,45 @@ mod tests {
             response,
             archive,
         }
+    }
+
+    fn stub_fetcher_with_link_to_staging_sibling() -> StubFetcher {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            append_file(&mut builder, &test_java_path(), TEST_JAVA_BYTES);
+            append_file(&mut builder, "outside.txt", b"outside the runtime");
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            builder
+                .append_link(&mut header, TEST_EVIL_LINK_PATH, "../outside.txt")
+                .expect("append symlink");
+            builder.finish().expect("finish archive");
+        }
+        let archive = encoder.finish().expect("finish gzip");
+        let link = "https://assets.example/runtime.tar.gz".to_owned();
+        let response = stub_response(&link, &archive);
+        StubFetcher {
+            link,
+            response,
+            archive,
+        }
+    }
+
+    #[test]
+    fn install_rejects_a_link_from_the_runtime_root_to_a_staging_sibling() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher_with_link_to_staging_sibling();
+
+        let error = install_jre(data_dir.path(), &fetcher)
+            .expect_err("link leaving the runtime root is rejected");
+
+        assert!(
+            matches!(error, JreError::UnsafeEntry(_)),
+            "error: {error:?}"
+        );
     }
 
     #[test]

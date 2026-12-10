@@ -10,6 +10,7 @@ import kotlinx.serialization.json.Json
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.FullTypeReference
 import java.io.File
+import java.io.IOException
 import java.net.URLClassLoader
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -118,15 +119,23 @@ object ExtensionLoader {
         return parseAttributes(readManifest(file))
     }
 
-    private fun readManifest(file: File): String =
-        JarFile(file).use { archive ->
+    private fun readManifest(file: File): String {
+        val archive =
+            try {
+                JarFile(file)
+            } catch (error: IOException) {
+                val detail = error.message?.takeIf(String::isNotBlank) ?: "the file could not be read"
+                fail("cannot read extension JAR ${file.path}: $detail")
+            }
+        return archive.use { jar ->
             val entry =
-                archive.getJarEntry("AndroidManifest.xml")
+                jar.getJarEntry("AndroidManifest.xml")
                     ?: fail("extension has no AndroidManifest.xml")
-            archive.getInputStream(entry).bufferedReader().useLines { lines ->
+            jar.getInputStream(entry).bufferedReader().useLines { lines ->
                 lines.joinToString("\n")
             }
         }
+    }
 
     private fun parseAttributes(manifest: String): Map<String, String> {
         val result = mutableMapOf<String, String>()

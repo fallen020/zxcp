@@ -23,26 +23,26 @@ class SourceDispatcher {
 
     /** Returns the first page of popular series from the selected source. */
     suspend fun popular(params: JsonObject?): JsonElement {
+        val page = JsonParams.requiredInt(params, "page")
         val source = sourceFor(params)
-        val page = JsonParams.int(params?.get("page")) ?: DEFAULT_PAGE
         return pageInfo(source.getPopularManga(page = page))
     }
 
     /** Returns the first page of latest updates, or fails when unsupported. */
     suspend fun latest(params: JsonObject?): JsonElement {
+        val page = JsonParams.requiredInt(params, "page")
         val source = sourceFor(params)
         if (!source.supportsLatest) {
             throw ExtensionException("source does not support latest updates")
         }
-        val page = JsonParams.int(params?.get("page")) ?: DEFAULT_PAGE
         return pageInfo(source.getLatestUpdates(page = page))
     }
 
     /** Searches the selected source with the given query and supplied filter values. */
     suspend fun search(params: JsonObject?): JsonElement {
+        val query = JsonParams.requiredString(params, "query")
+        val page = JsonParams.requiredInt(params, "page")
         val source = sourceFor(params)
-        val query = JsonParams.string(params?.get("query")).orEmpty()
-        val page = JsonParams.int(params?.get("page")) ?: DEFAULT_PAGE
         val filters = source.getFilterList()
         applyFilters(filters, params?.get("filters"))
         val result = source.getSearchManga(page = page, query = query, filters = filters)
@@ -98,9 +98,7 @@ class SourceDispatcher {
     }
 
     private fun sourceFor(params: JsonObject?): Source {
-        val id =
-            JsonParams.string(params?.get("sourceId"))
-                ?: throw ExtensionException("sourceId is required")
+        val id = JsonParams.requiredString(params, "sourceId")
         val path = JsonParams.required(params, "jarPath")
         return ExtensionLoader.load(path).find(id)
             ?: throw ExtensionException("unknown source: $id")
@@ -109,9 +107,5 @@ class SourceDispatcher {
     private fun pageInfo(result: MangasPage): JsonElement {
         val page = MangasPageInfo(result.mangas.map(ModelMapping::series), result.hasNextPage)
         return json.encodeToJsonElement(MangasPageInfo.serializer(), page)
-    }
-
-    private companion object {
-        const val DEFAULT_PAGE = 1
     }
 }

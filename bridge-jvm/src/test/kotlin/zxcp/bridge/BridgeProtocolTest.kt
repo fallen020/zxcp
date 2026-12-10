@@ -4,15 +4,18 @@ package zxcp.bridge
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.ByteArrayOutputStream
+import java.lang.reflect.InvocationTargetException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class BridgeProtocolTest {
@@ -58,6 +61,151 @@ class BridgeProtocolTest {
         assertTrue(
             text(response, "error", "message").contains("unsupported extension library version"),
         )
+    }
+
+    @Test
+    fun `initialize rejects a float protocol version`() {
+        val response =
+            exchange(request(1, "initialize", """{"protocolVersion":99.0}""")).single()
+
+        assertTrue(text(response, "error", "message").contains("protocol version mismatch"))
+    }
+
+    @Test
+    fun `initialize rejects a string protocol version`() {
+        val response =
+            exchange(request(1, "initialize", """{"protocolVersion":"1"}""")).single()
+
+        assertTrue(text(response, "error", "message").contains("protocol version mismatch"))
+    }
+
+    @Test
+    fun `initialize rejects a missing protocol version`() {
+        val response = exchange(request(1, "initialize", """{}""")).single()
+
+        assertTrue(text(response, "error", "message").contains("protocol version mismatch"))
+    }
+
+    @Test
+    fun `a parse error frame carries a null id`() {
+        val response = exchange("""{"jsonrpc":"2.0","id":7,"method":}""").single()
+
+        assertEquals(JsonNull, response["id"])
+        assertEquals(-32700L, number(response, "error", "code"))
+    }
+
+    @Test
+    fun `a request without a method is a parse error carrying its id`() {
+        val response = exchange("""{"jsonrpc":"2.0","id":7}""").single()
+
+        assertEquals(7L, number(response, "id"))
+        assertEquals(-32700L, number(response, "error", "code"))
+    }
+
+    @Test
+    fun `a float request id is a parse error`() {
+        val frame =
+            """{"jsonrpc":"2.0","id":1.5,"method":"initialize","params":{"protocolVersion":1}}"""
+        val response = exchange(frame).single()
+
+        assertEquals(JsonNull, response["id"])
+        assertEquals(-32700L, number(response, "error", "code"))
+    }
+
+    @Test
+    fun `a string request id is a parse error`() {
+        val frame =
+            """{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"protocolVersion":1}}"""
+        val response = exchange(frame).single()
+
+        assertEquals(JsonNull, response["id"])
+        assertEquals(-32700L, number(response, "error", "code"))
+    }
+
+    @Test
+    fun `a cancel arriving before the job starts gets a cancellation response`() {
+        val cancel = """{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":5}}"""
+        val response =
+            exchange(cancel, request(5, "initialize", """{"protocolVersion":1}"""))
+                .single()
+
+        assertEquals(5L, number(response, "id"))
+        assertEquals(-32800L, number(response, "error", "code"))
+    }
+
+    @Test
+    fun `a corrupt extension JAR is named with its failure`() {
+        val directory = tempDir("corrupt")
+        try {
+            val jar = directory.resolve("extension.jar")
+            jar.toFile().writeBytes(byteArrayOf(1, 2, 3, 4))
+            val params = """{"protocolVersion":1,"extensionJar":"$jar"}"""
+            val response = exchange(request(1, "initialize", params)).single()
+            val message = text(response, "error", "message")
+
+            assertTrue(message.contains("cannot read extension JAR"), message)
+            assertTrue(message.contains(jar.toString()), message)
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `wrapped failures keep their root cause`() {
+        val failure = InvocationTargetException(IllegalStateException("root cause"))
+
+        val message = bridgeFailureMessage(failure)
+
+        assertTrue(message.contains("root cause"), message)
+        assertTrue(message.contains("IllegalStateException"), message)
+        assertFalse(message.contains("java.lang"), message)
+    }
+
+    @Test
+    fun `a job that ignores cancellation does not succeed after a cancel`() {
+        assertEquals(LaunchOutcome.Cancelled, launchOutcome(null, contextActive = false))
+    }
+
+    @Test
+    fun `launch outcome keeps success and failure for active jobs`() {
+        assertEquals(LaunchOutcome.Succeeded, launchOutcome(null, contextActive = true))
+        val failed = launchOutcome(IllegalStateException("broken"), contextActive = true)
+        assertTrue(failed is LaunchOutcome.Failed && failed.message.contains("broken"), "$failed")
+        assertEquals(
+            LaunchOutcome.Cancelled,
+            launchOutcome(kotlinx.coroutines.CancellationException("stop"), contextActive = true),
+        )
+    }
+
+    @Test
+    fun `initialize rejects a wrong-typed extension jar`() {
+        val response =
+            exchange(request(1, "initialize", """{"protocolVersion":1,"extensionJar":7}"""))
+                .single()
+
+        assertTrue(
+            text(response, "error", "message").contains("extensionJar must be a string"),
+        )
+    }
+
+    @Test
+    fun `verify jar rejects a wrong-typed jar path by name`() {
+        val response = exchange(request(1, "verifyJar", """{"jarPath":7}""")).single()
+
+        assertTrue(text(response, "error", "message").contains("jarPath must be a string"))
+    }
+
+    @Test
+    fun `spurious cancels do not grow without bound or poison later requests`() {
+        val cancels =
+            (0 until 1100).map { index ->
+                """{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":${20_000 + index}}}"""
+            }
+        val frames = cancels + request(424242, "initialize", """{"protocolVersion":1}""")
+        val responses = exchange(*frames.toTypedArray())
+
+        assertEquals(1, responses.size)
+        assertTrue(responses.single()["result"] is JsonObject, "${responses.single()}")
     }
 
     @Test
@@ -117,9 +265,17 @@ class BridgeProtocolTest {
     private fun number(
         frame: JsonObject,
         key: String,
-    ): Long =
-        (frame[key] as? JsonPrimitive)?.content?.toLongOrNull()
+        nested: String? = null,
+    ): Long {
+        val value =
+            if (nested == null) {
+                frame[key]
+            } else {
+                (frame[key] as? JsonObject)?.get(nested)
+            }
+        return (value as? JsonPrimitive)?.content?.toLongOrNull()
             ?: error("frame has no $key: $frame")
+    }
 
     private fun numbers(
         frame: JsonObject,

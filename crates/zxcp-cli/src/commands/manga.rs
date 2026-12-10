@@ -21,8 +21,8 @@ pub(crate) async fn run_manga(
     json: bool,
     factory: SpawnTransport,
     data_dir: &Path,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
 ) -> i32 {
     let database = data_dir.join(DATABASE_FILE);
     let store = match Store::open(&database) {
@@ -50,7 +50,8 @@ pub(crate) async fn run_manga(
             "error",
         );
     }
-    let client = match connect_client(factory, declared.first().map(String::as_str), None).await {
+    let mut client = match connect_client(factory, declared.first().map(String::as_str), None).await
+    {
         Ok(client) => client,
         Err(error) => {
             return report_to(
@@ -67,6 +68,18 @@ pub(crate) async fn run_manga(
     for record in &installed {
         let sources = match sources_for_installed(&client, record).await {
             Ok(sources) => sources,
+            Err(error) if error.is_bridge_failure() => {
+                let message = format!("cannot list sources for {}: {error}", record.package);
+                client.close().await;
+                return report_to(
+                    stdout,
+                    stderr,
+                    &message,
+                    json,
+                    EXIT_BRIDGE_UNAVAILABLE,
+                    "bridge_unavailable",
+                );
+            }
             Err(error) => {
                 let _ = writeln!(
                     stderr,
@@ -92,6 +105,7 @@ pub(crate) async fn run_manga(
             .iter()
             .map(|(_, source)| format!("{} ({})", source.name, source.id))
             .collect();
+        client.close().await;
         return report_to(
             stdout,
             stderr,
@@ -109,6 +123,7 @@ pub(crate) async fn run_manga(
             Some(value) => format!("no source matches {value}"),
             None => "no source is available; install an extension first".to_owned(),
         };
+        client.close().await;
         return report_to(stdout, stderr, &message, json, 1, "error");
     };
     let update = match client
@@ -116,17 +131,31 @@ pub(crate) async fn run_manga(
         .await
     {
         Ok(update) => update,
-        Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
+        Err(error) => {
+            let message = format!(
+                "cannot load series details from {} ({}): {error}",
+                source.name, source.id
+            );
+            let (code, error_code) = if error.is_bridge_failure() {
+                (EXIT_BRIDGE_UNAVAILABLE, "bridge_unavailable")
+            } else {
+                (1, "error")
+            };
+            client.close().await;
+            return report_to(stdout, stderr, &message, json, code, error_code);
+        }
     };
-    emit_manga(&update, source.name.as_str(), json, stdout, stderr)
+    let code = emit_manga(&update, source.name.as_str(), json, stdout, stderr);
+    client.close().await;
+    code
 }
 
 fn emit_manga(
     update: &zxcp_bridge::SeriesUpdate,
     source_name: &str,
     json: bool,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
 ) -> i32 {
     let series = &update.manga;
     let chapters: Vec<_> = update

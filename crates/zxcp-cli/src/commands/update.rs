@@ -32,6 +32,7 @@ struct UpdateOutcome {
     version_name: Option<String>,
     signer_fingerprint: Option<String>,
     message: Option<String>,
+    bridge_failure: bool,
 }
 
 impl UpdateOutcome {
@@ -43,6 +44,7 @@ impl UpdateOutcome {
             version_name: Some(installed.version_name.clone()),
             signer_fingerprint: Some(installed.signer_fingerprint.clone()),
             message: None,
+            bridge_failure: false,
         }
     }
 
@@ -54,6 +56,14 @@ impl UpdateOutcome {
             version_name: None,
             signer_fingerprint: None,
             message: Some(message),
+            bridge_failure: false,
+        }
+    }
+
+    fn bridge_failure(package: &str, message: String) -> Self {
+        Self {
+            bridge_failure: true,
+            ..Self::failure(package, message)
         }
     }
 
@@ -187,8 +197,16 @@ async fn finish_update(prepared: PreparedUpdate, client: &BridgeClient) -> Updat
     let digests = match client.verify_jar(&pending.staging_path).await {
         Ok(digests) => digests,
         Err(error) => {
+            let message = format!(
+                "cannot verify JAR {} for package {package}: {error}",
+                pending.staging_path.display()
+            );
             discard_pending(pending).await;
-            return UpdateOutcome::failure(&package, error.to_string());
+            return if error.is_bridge_failure() {
+                UpdateOutcome::bridge_failure(&package, message)
+            } else {
+                UpdateOutcome::failure(&package, message)
+            };
         }
     };
     let fingerprint =
@@ -232,8 +250,8 @@ pub(crate) async fn run_ext_update(
     json: bool,
     factory: SpawnTransport,
     data_dir: &Path,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
 ) -> i32 {
     if let Err(error) = tokio::fs::create_dir_all(data_dir).await {
         return report_to(stdout, stderr, &error.to_string(), json, 1, "error");
@@ -263,7 +281,7 @@ pub(crate) async fn run_ext_update(
     }
     if !ready.is_empty() {
         let mut session = BridgeSession::new(factory);
-        let (client, _handshake) = match session.connect().await {
+        let (mut client, _handshake) = match session.connect().await {
             Ok(connected) => connected,
             Err(error) => {
                 for (_, prepared) in ready {
@@ -282,11 +300,18 @@ pub(crate) async fn run_ext_update(
         for (slot, prepared) in ready {
             outcomes[slot] = Some(finish_update(prepared, &client).await);
         }
+        client.close().await;
     }
     let outcomes: Vec<UpdateOutcome> = outcomes.into_iter().flatten().collect();
     let all_succeeded = outcomes.iter().all(|outcome| outcome.ok);
     let rows: Vec<Value> = outcomes.iter().map(UpdateOutcome::json).collect();
     let human: Vec<String> = outcomes.iter().map(UpdateOutcome::human).collect();
+    let bridge_failed = outcomes.iter().any(|outcome| outcome.bridge_failure);
+    let (failure_code, failure_name) = if bridge_failed {
+        (EXIT_BRIDGE_UNAVAILABLE, "bridge_unavailable")
+    } else {
+        (1, "error")
+    };
     if json && !all_succeeded {
         for line in &human {
             let _ = writeln!(stderr, "{line}");
@@ -297,8 +322,8 @@ pub(crate) async fn run_ext_update(
             stderr,
             &format!("{failed} extension update(s) failed"),
             json,
-            1,
-            "error",
+            failure_code,
+            failure_name,
             &json!({ "results": rows }),
         );
     }
@@ -312,14 +337,33 @@ pub(crate) async fn run_ext_update(
             let _ = writeln!(stderr, "{line}");
         }
         writeln!(stdout, "{data}")
-    } else {
+    } else if bridge_failed {
+        let mut result = Ok(());
         for line in &human {
-            let _ = writeln!(stdout, "{line}");
+            result = writeln!(stderr, "{line}");
+            if result.is_err() {
+                break;
+            }
         }
-        Ok(())
+        result
+    } else {
+        let mut result = Ok(());
+        for line in &human {
+            result = writeln!(stdout, "{line}");
+            if result.is_err() {
+                break;
+            }
+        }
+        result
     };
     match written {
-        Ok(()) => i32::from(!all_succeeded),
+        Ok(()) => {
+            if bridge_failed {
+                EXIT_BRIDGE_UNAVAILABLE
+            } else {
+                i32::from(!all_succeeded)
+            }
+        }
         Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
     }
 }

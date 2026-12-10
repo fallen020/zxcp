@@ -51,8 +51,8 @@ pub async fn run_with(cli: Cli, factory: SpawnTransport) -> i32 {
 pub async fn run_with_streams(
     cli: Cli,
     factory: SpawnTransport,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
     confirmation: Confirmation,
 ) -> i32 {
     cli::run_with_streams_impl(cli, factory, stdout, stderr, confirmation).await

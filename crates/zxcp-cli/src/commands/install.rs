@@ -5,7 +5,7 @@
 use std::{fs, io::Write, path::Path, sync::Arc};
 
 use serde_json::{Value, json};
-use zxcp_bridge::{BridgeError, SourceInfo, SpawnTransport};
+use zxcp_bridge::{SourceInfo, SpawnTransport};
 use zxcp_core::{EXIT_BRIDGE_UNAVAILABLE, EXIT_TRUST_CONFIRMATION_REQUIRED};
 use zxcp_ext::{BrowseExtension, Store, install as ext_install};
 
@@ -16,7 +16,7 @@ use crate::{
     confirmation::{
         Confirmation, confirm_prompt, identity_confirmed, is_trust_error, trust_details,
     },
-    output::{report, report_to, report_with_details},
+    output::{report_to, report_with_details},
 };
 
 pub(crate) async fn run_ext_info(
@@ -24,8 +24,8 @@ pub(crate) async fn run_ext_info(
     json: bool,
     factory: SpawnTransport,
     data_dir: &Path,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
 ) -> i32 {
     let database = data_dir.join(DATABASE_FILE);
     let store = match Store::open(&database) {
@@ -47,7 +47,7 @@ pub(crate) async fn run_ext_info(
         Err(error) => return report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
     };
     let declared = (!installed.extension_lib.is_empty()).then(|| installed.extension_lib.clone());
-    let client = match connect_client(factory, declared.as_deref(), None).await {
+    let mut client = match connect_client(factory, declared.as_deref(), None).await {
         Ok(client) => client,
         Err(error) => {
             return report_to(
@@ -63,25 +63,30 @@ pub(crate) async fn run_ext_info(
     let sources = match sources_for_installed(&client, &installed).await {
         Ok(sources) => sources,
         Err(error) => {
-            return report_to(
-                stdout,
-                stderr,
-                &error.to_string(),
-                json,
-                EXIT_BRIDGE_UNAVAILABLE,
-                "bridge_unavailable",
+            let message = format!(
+                "cannot list sources for {package} ({}): {error}",
+                installed.jar_path
             );
+            let (code, error_code) = if error.is_bridge_failure() {
+                (EXIT_BRIDGE_UNAVAILABLE, "bridge_unavailable")
+            } else {
+                (1, "error")
+            };
+            client.close().await;
+            return report_to(stdout, stderr, &message, json, code, error_code);
         }
     };
-    emit_sources(package, &sources, json, stdout, stderr)
+    let code = emit_sources(package, &sources, json, stdout, stderr);
+    client.close().await;
+    code
 }
 
 fn emit_sources(
     package: &str,
     sources: &[SourceInfo],
     json: bool,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
 ) -> i32 {
     let rows: Vec<_> = sources
         .iter()
@@ -125,9 +130,16 @@ fn emit_sources(
     }
 }
 
-pub(crate) fn run_ext(action: &ExtCommand, json: bool, quiet: bool, data_dir: &Path) -> i32 {
+pub(crate) fn run_ext(
+    action: &ExtCommand,
+    json: bool,
+    quiet: bool,
+    data_dir: &Path,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+) -> i32 {
     if let Err(error) = fs::create_dir_all(data_dir) {
-        return report(&error.to_string(), json, quiet, 1, "error");
+        return report_to(stdout, stderr, &error.to_string(), json, 1, "error");
     }
     let database = data_dir.join(DATABASE_FILE);
     let outcome = Store::open(&database).and_then(|store| match action {
@@ -149,9 +161,9 @@ pub(crate) fn run_ext(action: &ExtCommand, json: bool, quiet: bool, data_dir: &P
             };
             let data = browse_json(command, query, &rows);
             let human = browse_human(&rows);
-            emit_browse(&data, &human, json, quiet)
+            emit_browse(&data, &human, json, quiet, stdout, stderr)
         }
-        Err(error) => report(&error.to_string(), json, quiet, 1, "error"),
+        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
     }
 }
 
@@ -165,8 +177,8 @@ pub(crate) async fn run_install(
     options: InstallOptions,
     factory: SpawnTransport,
     data_dir: &Path,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
     confirmation: &Arc<Confirmation>,
 ) -> i32 {
     let json = options.json;
@@ -195,20 +207,17 @@ pub(crate) async fn run_install(
     let digests = match verification {
         Ok(digests) => digests,
         Err(error) => {
+            let message = format!(
+                "cannot verify JAR {} for package {package}: {error}",
+                pending.staging_path.display()
+            );
             discard_pending(pending).await;
-            return match error {
-                BridgeError::Rejected { message, .. } => {
-                    report_to(stdout, stderr, &message, json, 1, "error")
-                }
-                other => report_to(
-                    stdout,
-                    stderr,
-                    &other.to_string(),
-                    json,
-                    EXIT_BRIDGE_UNAVAILABLE,
-                    "bridge_unavailable",
-                ),
+            let (code, error_code) = if error.is_bridge_failure() {
+                (EXIT_BRIDGE_UNAVAILABLE, "bridge_unavailable")
+            } else {
+                (1, "error")
             };
+            return report_to(stdout, stderr, &message, json, code, error_code);
         }
     };
 
@@ -251,8 +260,8 @@ pub(crate) async fn run_ext_remove(
     json: bool,
     yes: bool,
     data_dir: &Path,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
     confirmation: &Arc<Confirmation>,
 ) -> i32 {
     if let Err(error) = tokio::fs::create_dir_all(data_dir).await {
@@ -341,8 +350,8 @@ pub(crate) async fn discard_pending(pending: ext_install::PendingInstall) {
 fn emit_install(
     outcome: &ext_install::InstallOutcome,
     json: bool,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
 ) -> i32 {
     let data = json!({
         "ok": true,
@@ -378,8 +387,8 @@ fn emit_install(
 fn report_install_error(
     error: &zxcp_ext::Error,
     json: bool,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
 ) -> i32 {
     if is_trust_error(error) {
         report_with_details(
@@ -465,9 +474,14 @@ fn browse_human(rows: &[BrowseExtension]) -> String {
     lines.join("\n")
 }
 
-fn emit_browse(data: &Value, human: &str, json: bool, quiet: bool) -> i32 {
-    let mut stdout = std::io::stdout().lock();
-    let mut stderr = std::io::stderr().lock();
+fn emit_browse(
+    data: &Value,
+    human: &str,
+    json: bool,
+    quiet: bool,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+) -> i32 {
     let written = if json {
         if !quiet {
             let _ = writeln!(stderr, "{human}");
@@ -480,13 +494,6 @@ fn emit_browse(data: &Value, human: &str, json: bool, quiet: bool) -> i32 {
     };
     match written {
         Ok(()) => 0,
-        Err(error) => report_to(
-            &mut stdout,
-            &mut stderr,
-            &error.to_string(),
-            json,
-            1,
-            "error",
-        ),
+        Err(error) => report_to(stdout, stderr, &error.to_string(), json, 1, "error"),
     }
 }

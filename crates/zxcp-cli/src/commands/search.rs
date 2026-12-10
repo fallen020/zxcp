@@ -5,7 +5,7 @@
 use std::{io::Write, path::Path};
 
 use serde_json::json;
-use zxcp_bridge::{BridgeError, SearchFilter, SourceInfo, SpawnTransport};
+use zxcp_bridge::{SearchFilter, SourceInfo, SpawnTransport};
 use zxcp_core::{EXIT_BRIDGE_UNAVAILABLE, library_version_supported};
 use zxcp_ext::Store;
 
@@ -85,8 +85,8 @@ pub(crate) async fn run_search(
     json: bool,
     factory: SpawnTransport,
     data_dir: &Path,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
 ) -> i32 {
     let SearchOptions {
         query,
@@ -130,7 +130,8 @@ pub(crate) async fn run_search(
             "error",
         );
     }
-    let client = match connect_client(factory, declared.first().map(String::as_str), None).await {
+    let mut client = match connect_client(factory, declared.first().map(String::as_str), None).await
+    {
         Ok(client) => client,
         Err(error) => {
             return report_to(
@@ -150,12 +151,25 @@ pub(crate) async fn run_search(
             Ok(sources) => sources,
             Err(error) => {
                 let message = format!("cannot list sources for {}: {error}", record.package);
-                let _ = writeln!(stderr, "warning: {message}");
-                let _ = stderr.flush();
                 errors.push(SearchError {
                     source_id: record.package.clone(),
-                    message,
+                    message: message.clone(),
                 });
+                if error.is_bridge_failure() {
+                    let details = json!({ "errors": &errors });
+                    client.close().await;
+                    return report_with_details(
+                        stdout,
+                        stderr,
+                        &message,
+                        json,
+                        EXIT_BRIDGE_UNAVAILABLE,
+                        "bridge_unavailable",
+                        &details,
+                    );
+                }
+                let _ = writeln!(stderr, "warning: {message}");
+                let _ = stderr.flush();
                 continue;
             }
         };
@@ -173,6 +187,7 @@ pub(crate) async fn run_search(
         if !errors.is_empty() {
             let message = format!("cannot search: {}", errors[0].message);
             let details = json!({ "errors": &errors });
+            client.close().await;
             return report_with_details(stdout, stderr, &message, json, 1, "error", &details);
         }
         let message = match selector {
@@ -183,6 +198,7 @@ pub(crate) async fn run_search(
             Some(_) => (EXIT_USAGE, "usage"),
             None => (1, "error"),
         };
+        client.close().await;
         return report_to(stdout, stderr, &message, json, code, error_code);
     }
     if selector.is_some() && matches.len() > 1 {
@@ -194,6 +210,7 @@ pub(crate) async fn run_search(
             "source is ambiguous; pass --source with one of: {}",
             candidates.join(", ")
         );
+        client.close().await;
         return report_to(stdout, stderr, &message, json, 1, "error");
     }
     let mut results: Vec<SearchResult> = Vec::new();
@@ -215,14 +232,20 @@ pub(crate) async fn run_search(
                     });
                 }
             }
-            Err(error) if matches!(error, BridgeError::Disconnected) || error.is_restartable() => {
+            Err(error) if error.is_bridge_failure() => {
                 let _ = writeln!(stderr, "warning: bridge failed while searching: {error}");
                 let _ = stderr.flush();
+                let message = format!("cannot search {} ({}): {error}", source.name, source.id);
+                errors.push(SearchError {
+                    source_id: source.id.clone(),
+                    message: message.clone(),
+                });
                 let details = json!({ "errors": &errors });
+                client.close().await;
                 return report_with_details(
                     stdout,
                     stderr,
-                    &error.to_string(),
+                    &message,
                     json,
                     EXIT_BRIDGE_UNAVAILABLE,
                     "bridge_unavailable",
@@ -241,6 +264,7 @@ pub(crate) async fn run_search(
     }
     if succeeded == 0 {
         let details = json!({ "errors": &errors });
+        client.close().await;
         return report_with_details(
             stdout,
             stderr,
@@ -251,14 +275,16 @@ pub(crate) async fn run_search(
             &details,
         );
     }
-    emit_search(
+    let code = emit_search(
         query,
         &results,
         &SearchDetails { errors },
         json,
         stdout,
         stderr,
-    )
+    );
+    client.close().await;
+    code
 }
 
 fn emit_search(
@@ -266,8 +292,8 @@ fn emit_search(
     results: &[SearchResult],
     details: &SearchDetails,
     json: bool,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
 ) -> i32 {
     let data = json!({
         "ok": true,

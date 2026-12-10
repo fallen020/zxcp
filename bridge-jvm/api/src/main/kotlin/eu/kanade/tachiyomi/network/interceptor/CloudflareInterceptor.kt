@@ -10,7 +10,15 @@ import java.io.IOException
 class CloudflareInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val response = chain.proceed(chain.request())
-        if (isChallenge(response)) {
+        val challenge =
+            try {
+                isChallenge(response)
+            } catch (error: IOException) {
+                response.close()
+                throw error
+            }
+        if (challenge) {
+            response.close()
             throw IOException("cloudflare challenge required")
         }
         return response

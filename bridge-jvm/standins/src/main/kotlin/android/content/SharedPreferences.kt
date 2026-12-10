@@ -107,42 +107,45 @@ interface SharedPreferences {
 class InMemorySharedPreferences : SharedPreferences {
     private val values = ConcurrentHashMap<String, Any>()
 
-    override fun getAll(): MutableMap<String, *> = values.toMutableMap()
+    override fun getAll(): MutableMap<String, *> = synchronized(values) { values.toMutableMap() }
 
+    // Every read takes the same monitor the editor flush applies under, so
+    // one applied edit is never observed half-applied through any getter.
     override fun getString(
         key: String,
         defValue: String?,
-    ): String? = values[key] as? String ?: defValue
+    ): String? = synchronized(values) { values[key] as? String ?: defValue }
 
     override fun getStringSet(
         key: String,
         defValues: MutableSet<String>?,
-    ): MutableSet<String>? {
-        val stored = values[key] as? Set<*> ?: return defValues
-        return stored.filterIsInstance<String>().toMutableSet()
-    }
+    ): MutableSet<String>? =
+        synchronized(values) {
+            val stored = values[key] as? Set<*> ?: return defValues
+            stored.filterIsInstance<String>().toMutableSet()
+        }
 
     override fun getInt(
         key: String,
         defValue: Int,
-    ): Int = values[key] as? Int ?: defValue
+    ): Int = synchronized(values) { values[key] as? Int ?: defValue }
 
     override fun getLong(
         key: String,
         defValue: Long,
-    ): Long = values[key] as? Long ?: defValue
+    ): Long = synchronized(values) { values[key] as? Long ?: defValue }
 
     override fun getFloat(
         key: String,
         defValue: Float,
-    ): Float = values[key] as? Float ?: defValue
+    ): Float = synchronized(values) { values[key] as? Float ?: defValue }
 
     override fun getBoolean(
         key: String,
         defValue: Boolean,
-    ): Boolean = values[key] as? Boolean ?: defValue
+    ): Boolean = synchronized(values) { values[key] as? Boolean ?: defValue }
 
-    override fun contains(key: String): Boolean = values.containsKey(key)
+    override fun contains(key: String): Boolean = synchronized(values) { values.containsKey(key) }
 
     override fun edit(): SharedPreferences.Editor = EditorImpl()
 
@@ -159,7 +162,7 @@ class InMemorySharedPreferences : SharedPreferences {
         override fun putStringSet(
             key: String,
             values: MutableSet<String>?,
-        ): SharedPreferences.Editor = stage(key, values)
+        ): SharedPreferences.Editor = stage(key, values?.let { HashSet(it) })
 
         override fun putInt(
             key: String,
@@ -188,9 +191,9 @@ class InMemorySharedPreferences : SharedPreferences {
         }
 
         override fun clear(): SharedPreferences.Editor {
+            // Clearing the store at flush time must not discard puts staged
+            // before the clear; they apply after the clear, as on Android.
             clearAll = true
-            removed.clear()
-            staged.clear()
             return this
         }
 
@@ -213,16 +216,21 @@ class InMemorySharedPreferences : SharedPreferences {
         }
 
         private fun flush() {
-            if (clearAll) {
-                values.clear()
-            }
-            values.keys.removeAll(removed)
-            for ((key, value) in staged) {
-                if (value == null) {
-                    values.remove(key)
-                } else {
-                    values[key] = value
+            synchronized(values) {
+                if (clearAll) {
+                    values.clear()
                 }
+                values.keys.removeAll(removed)
+                for ((key, value) in staged) {
+                    if (value == null) {
+                        values.remove(key)
+                    } else {
+                        values[key] = value
+                    }
+                }
+                staged.clear()
+                removed.clear()
+                clearAll = false
             }
         }
     }
