@@ -501,6 +501,20 @@ mod tests {
 
     use super::*;
 
+    /// Serializes the reap tests: they share the process-wide reap
+    /// registry, so a parallel test draining it could make this test's
+    /// wait_for_reaps return before its own reap task removed the jar
+    /// directory.
+    #[cfg(unix)]
+    static REAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    fn reap_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        REAP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn writes_bridge_jar_into_a_private_directory() {
         let directory = prepare_bridge_jar(b"jar bytes").expect("prepare jar directory");
@@ -567,6 +581,7 @@ mod tests {
     async fn looping_child_transport(
         dir_path: &std::path::Path,
         script: &std::path::Path,
+        pid_path: &std::path::Path,
     ) -> ChildTransport {
         let mut child = Command::new(script)
             .arg(dir_path)
@@ -576,6 +591,21 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .expect("spawn looping child");
+        // The parent records the pid synchronously at spawn, so the pid
+        // file exists even if the child is killed before its first
+        // statement runs on a loaded runner.
+        let pid = child.id().expect("looping child pid");
+        std::fs::write(pid_path, pid.to_string()).expect("write looping child pid");
+        // Wait until the loop is actually running (its marker file
+        // exists) so later removal races exercise a live child, not one
+        // that has not opened its script yet.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !dir_path.join("alive").exists() {
+            if tokio::time::Instant::now() >= deadline {
+                panic!("looping child did not start");
+            }
+            tokio::task::yield_now().await;
+        }
         let stdin = child.stdin.take().expect("child stdin");
         let stdout = child.stdout.take().expect("child stdout");
         let stderr = child.stderr.take().expect("child stderr");
@@ -604,13 +634,54 @@ mod tests {
         script
     }
 
+    /// Bounded wait until the looping child named by the pid file is gone.
+    /// The pid file lives outside the jar directory, so this observes reap
+    /// completion directly instead of racing the child's recreation of
+    /// the jar directory. Yields between polls; never sleeps.
+    #[cfg(unix)]
+    async fn wait_for_looping_child_exit(pid_path: &std::path::Path) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut kill_unavailable = false;
+        loop {
+            if let Ok(text) = std::fs::read_to_string(pid_path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                // A failed kill spawn proves nothing about the child;
+                // only a successful probe with a failing exit status
+                // shows the child is gone.
+                match tokio::process::Command::new("kill")
+                    .arg("-0")
+                    .arg(pid.to_string())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .await
+                {
+                    Ok(status) if !status.success() => return,
+                    Ok(_) => kill_unavailable = false,
+                    Err(_) => kill_unavailable = true,
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                if kill_unavailable {
+                    panic!("could not spawn kill to check looping child exit");
+                }
+                panic!("looping child did not exit within the bounded wait");
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn dropping_a_child_transport_reaps_and_removes_when_reaps_are_awaited() {
+        let _guard = reap_test_guard();
         let directory = tempfile::TempDir::new().expect("jar directory");
         let dir_path = directory.path().to_path_buf();
         std::fs::write(dir_path.join("bridge.jar"), b"jar").expect("write jar file");
         let script = looping_child_script(&dir_path);
+        let pid_parent = tempfile::TempDir::new().expect("pid directory");
+        let pid_path = pid_parent.path().join("child.pid");
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -618,11 +689,18 @@ mod tests {
             .build()
             .expect("runtime");
         let transport_dir = dir_path.clone();
+        let transport_pid = pid_path.clone();
         runtime.block_on(async move {
-            let transport = looping_child_transport(&transport_dir, &script).await;
+            let transport = looping_child_transport(&transport_dir, &script, &transport_pid).await;
             drop(transport);
         });
         runtime.block_on(wait_for_reaps());
+        // wait_for_reaps returns only after every reap task finished,
+        // which includes removing the jar directory, so the directory
+        // must already be gone here; a detached reap that merely has not
+        // finished yet does not satisfy this.
+        assert!(!dir_path.exists(), "jar directory survived awaited reaps");
+        runtime.block_on(wait_for_looping_child_exit(&pid_path));
         runtime.shutdown_timeout(Duration::from_secs(10));
 
         assert!(
@@ -638,10 +716,13 @@ mod tests {
         // end (reader abort not yet processed), then the process entry
         // awaits reaps and shuts the runtime down. Registration happens
         // only when a worker drops the read half, after the implicit drop.
+        let _guard = reap_test_guard();
         let directory = tempfile::TempDir::new().expect("jar directory");
         let dir_path = directory.path().to_path_buf();
         std::fs::write(dir_path.join("bridge.jar"), b"jar").expect("write jar file");
         let script = looping_child_script(&dir_path);
+        let pid_parent = tempfile::TempDir::new().expect("pid directory");
+        let pid_path = pid_parent.path().join("child.pid");
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -649,13 +730,20 @@ mod tests {
             .build()
             .expect("runtime");
         let transport_dir = dir_path.clone();
+        let transport_pid = pid_path.clone();
         runtime.block_on(async move {
-            let transport = looping_child_transport(&transport_dir, &script).await;
+            let transport = looping_child_transport(&transport_dir, &script, &transport_pid).await;
             let client =
                 crate::client::BridgeClient::new(Box::new(transport) as BoxedTransport, None);
             drop(client);
         });
         runtime.block_on(wait_for_reaps());
+        // wait_for_reaps returns only after every reap task finished,
+        // which includes removing the jar directory, so the directory
+        // must already be gone here; a detached reap that merely has not
+        // finished yet does not satisfy this.
+        assert!(!dir_path.exists(), "jar directory survived awaited reaps");
+        runtime.block_on(wait_for_looping_child_exit(&pid_path));
         runtime.shutdown_timeout(Duration::from_secs(10));
 
         assert!(

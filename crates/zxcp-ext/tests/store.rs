@@ -1020,7 +1020,9 @@ fn a_moved_data_directory_keeps_its_installed_rows() {
 #[test]
 fn a_moved_data_directory_rewrites_queued_job_paths() {
     let (dir, _db) = temp_db("moved-queue");
-    let base = dir.path().to_path_buf();
+    // Relocation stores canonical paths, so expectations must
+    // canonicalize the temp root when it sits behind a symlink.
+    let base = fs::canonicalize(dir.path()).unwrap_or_else(|_| dir.path().to_path_buf());
     let data_a = base.join("a");
     let data_b = base.join("b");
     let jar_a = data_a.join("extensions/alpha.jar");

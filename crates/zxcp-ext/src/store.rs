@@ -1373,8 +1373,24 @@ impl Store {
         downloaded_pages: i64,
         error: Option<&str>,
     ) -> Result<()> {
-        let finished_at = (state == "downloaded").then(unix_now_millis);
         let result = self.transact(|connection| {
+            // Keep finished_at strictly increasing: jobs finished within
+            // the same millisecond must still order by actual finish
+            // sequence, or the retention purge below can evict a
+            // more recently finished job over an older one. Rows finished
+            // before this ordering existed can still share a timestamp;
+            // their relative order stays the purge's id order until they
+            // purge out, since their true finish order was never stored.
+            let finished_at = if state == "downloaded" {
+                let latest: i64 = connection.query_row(
+                    "SELECT COALESCE(MAX(finished_at), 0) FROM queue",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Some(unix_now_millis().max(latest + 1))
+            } else {
+                None
+            };
             let updated = connection.execute(
                 "UPDATE queue SET state = ?2, claim_token = NULL, claimed_at = NULL,
                     finished_at = ?4
