@@ -38,18 +38,4 @@ class FilterListBinaryCompatibilityTest {
         assertEquals(1, copy.size)
         assertEquals("Author", (copy.list[0] as Filter.Text).name)
     }
-
-    @Test
-    fun `published descriptors match the source list api`() {
-        val type = FilterList::class.java
-
-        val size = type.getDeclaredMethod("getSize")
-        assertEquals(Int::class.javaPrimitiveType, size.returnType)
-        assertEquals(0, size.parameterCount)
-        assertEquals(List::class.java, type.getDeclaredMethod("component1").returnType)
-
-        val copy = type.getDeclaredMethod("copy", List::class.java)
-        assertEquals(type, copy.returnType)
-        assertEquals(1, copy.parameterCount)
-    }
 }

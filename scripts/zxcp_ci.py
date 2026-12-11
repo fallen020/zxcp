@@ -176,10 +176,8 @@ class Step:
         cwd: Working directory for the command.
         fix: Command that fixes the step in place, used with ``--fix``.
         hint: Short failure guidance shown with the result.
-        env: Extra environment entries merged over the inherited one.
         rerun: Exact command that reruns only this step.
         skip_reason: When set, the step is reported skipped, not run.
-        env_error: When set, the step reports an environment failure.
     """
 
     id: str
@@ -187,10 +185,8 @@ class Step:
     cwd: Path
     fix: tuple[str, ...] | None = None
     hint: str = ""
-    env: tuple[tuple[str, str], ...] | None = None
     rerun: str = ""
     skip_reason: str = ""
-    env_error: str = ""
 
     def __post_init__(self) -> None:
         """Validate the step id so log names cannot escape the log dir.
@@ -253,10 +249,6 @@ class Runner(Protocol):
         Returns:
             The step result.
         """
-        ...
-
-    def tick(self) -> None:
-        """Animate the live line, called periodically by the runner."""
         ...
 
 
@@ -489,22 +481,17 @@ class SubprocessRunner:
         command = list(step.fix) if fix and step.fix else list(step.cmd)
         if not command:
             return finish("env", None, f"empty command for step {step.id}")
-        env: dict[str, str] | None = None
-        if step.env:
-            env = dict(os.environ)
-            env.update(dict(step.env))
         try:
             if self._verbose:
                 echo = f"  $ {' '.join(command)}"
                 if self._dim_echo:
                     echo = f"\033[2m{echo}\033[0m"
                 print(echo, file=sys.stderr, flush=True)
-                process = subprocess.Popen(command, cwd=step.cwd, env=env, start_new_session=True)
+                process = subprocess.Popen(command, cwd=step.cwd, start_new_session=True)
             else:
                 process = subprocess.Popen(
                     command,
                     cwd=step.cwd,
-                    env=env,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -1038,12 +1025,11 @@ def _with_diagnostics(result: StepResult) -> StepResult:
     return replace(result, diagnostics=diagnostics, diagnostics_truncated=truncated)
 
 
-def failure_lines(result: StepResult, tail: int = 40) -> list[str]:
+def failure_lines(result: StepResult) -> list[str]:
     """Build the human-readable detail lines for a failed step.
 
     Args:
         result: Step result to describe.
-        tail: Maximum number of captured output lines to include.
 
     Returns:
         Hint, diagnostics, tail (absent diagnostics or any with an
@@ -1064,7 +1050,7 @@ def failure_lines(result: StepResult, tail: int = 40) -> list[str]:
             lines.append(f"  ... and {result.diagnostics_truncated} more (see log)")
     if show_tail:
         output_lines = result.output.strip().splitlines()
-        for line in output_lines[-tail:]:
+        for line in output_lines[-40:]:
             lines.append(f"  {line}")
     if result.log is not None:
         lines.append(f"  {'full log:':<{FAILURE_LABEL_WIDTH}} {result.log}")
@@ -1145,10 +1131,6 @@ def _nonrun_result(step: Step) -> StepResult | None:
             exit_code=None,
             seconds=0.0,
             skip_reason=step.skip_reason,
-        )
-    if step.env_error:
-        return StepResult(
-            step=step, status="env", exit_code=None, seconds=0.0, output=step.env_error
         )
     return None
 
@@ -1260,8 +1242,6 @@ def positive_finite_float(value: str) -> float:
         argparse.ArgumentTypeError: If the value is not a positive
             finite number (including ``nan`` and ``inf``).
     """
-    import argparse
-
     try:
         parsed = float(value)
     except ValueError as error:

@@ -644,10 +644,6 @@ impl Store {
     }
 
     /// Lists stored repositories ordered by name.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Database`] when the query fails.
     pub fn list_repositories(&self) -> Result<Vec<Repository>> {
         let mut statement = self.connection.prepare(
             "SELECT name, index_url, badge, website, signing_key FROM repos ORDER BY name",
@@ -658,10 +654,6 @@ impl Store {
     }
 
     /// Finds the repository stored for an index URL.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Database`] when the query fails.
     pub fn find_repository(&self, index_url: &str) -> Result<Option<Repository>> {
         self.connection
             .query_row(
@@ -675,10 +667,6 @@ impl Store {
     }
 
     /// Lists every repository stored under a name, ordered by index URL.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Database`] when the query fails.
     pub fn repositories_by_name(&self, name: &str) -> Result<Vec<Repository>> {
         let mut statement = self.connection.prepare(
             "SELECT name, index_url, badge, website, signing_key FROM repos
@@ -690,10 +678,6 @@ impl Store {
     }
 
     /// Lists the stored index extensions of one repository, ordered by package.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Database`] when the query fails.
     pub fn list_indexed_by_repository(&self, index_url: &str) -> Result<Vec<ExtensionRecord>> {
         let mut statement = self.connection.prepare(
             "SELECT e.package, e.name, e.version_code, e.version_name, e.extension_lib, e.jar_url
@@ -714,28 +698,7 @@ impl Store {
             .map_err(Error::from)
     }
 
-    /// Counts installed extensions that come from the repository with `name`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Database`] when the query fails.
-    pub fn installed_count_for_repository(&self, name: &str) -> Result<usize> {
-        let count: i64 = self.connection.query_row(
-            "SELECT COUNT(*) FROM installed_extensions i
-             JOIN index_extensions e ON e.package = i.package
-             JOIN repos r ON r.id = e.repo_id
-             WHERE r.name = ?1",
-            params![name],
-            |row| row.get(0),
-        )?;
-        Ok(usize::try_from(count).unwrap_or_default())
-    }
-
     /// Counts installed extensions that come from the repository with `index_url`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Database`] when the query fails.
     pub fn installed_count_for_index_url(&self, index_url: &str) -> Result<usize> {
         let count: i64 = self.connection.query_row(
             "SELECT COUNT(*) FROM installed_extensions i
@@ -864,10 +827,6 @@ impl Store {
     }
 
     /// Lists the sources stored for an index URL.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Database`] when the query fails.
     pub fn list_sources(&self, index_url: &str) -> Result<Vec<SourceRecord>> {
         let mut statement = self.connection.prepare(
             "SELECT s.package, s.source_id, s.name, s.language, s.base_url
@@ -889,10 +848,6 @@ impl Store {
     }
 
     /// Records whether a package is installed, for use in browse results.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Database`] when the statement fails.
     pub fn set_installed(&self, package: &str, installed: bool) -> Result<()> {
         if installed {
             self.connection.execute(
@@ -957,10 +912,6 @@ impl Store {
     }
 
     /// Finds the installed row for a package, including rows written by older versions.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Database`] when the query fails.
     pub fn find_installed(&self, package: &str) -> Result<Option<InstalledExtension>> {
         self.connection
             .query_row(
@@ -1046,10 +997,6 @@ impl Store {
     }
 
     /// Removes the installed row for a package.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Database`] when the statement fails.
     pub fn remove_installed(&self, package: &str) -> Result<()> {
         self.connection.execute(
             "DELETE FROM installed_extensions WHERE package = ?1",
@@ -1104,10 +1051,6 @@ impl Store {
     }
 
     /// Lists every installed row, including rows written by older versions.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Database`] when the query fails.
     pub fn list_installed(&self) -> Result<Vec<InstalledExtension>> {
         let mut statement = self.connection.prepare(
             "SELECT package, version_code, version_name, jar_path, signer_fingerprint, extension_lib
@@ -1445,10 +1388,6 @@ impl Store {
     }
 
     /// Reads one queued job with its persisted download details.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Database`] when the query fails.
     pub fn find_job(&self, job_id: i64) -> Result<Option<DownloadJob>> {
         let query = format!("{JOB_SELECT} WHERE q.id = ?1");
         self.connection
@@ -1458,10 +1397,6 @@ impl Store {
     }
 
     /// Lists every job that has not reached a terminal state, in queue order.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Database`] when the query fails.
     pub fn find_unfinished_jobs(&self) -> Result<Vec<DownloadJob>> {
         let query = format!("{JOB_SELECT} {UNFINISHED_JOBS} ORDER BY q.id");
         let mut statement = self.connection.prepare(&query)?;
@@ -1470,29 +1405,7 @@ impl Store {
             .map_err(Error::from)
     }
 
-    /// Finds the unfinished job for one Chapter URL and Source name.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Database`] when the query fails.
-    pub fn find_unfinished_job(
-        &self,
-        chapter_url: &str,
-        source: &str,
-    ) -> Result<Option<DownloadJob>> {
-        let query =
-            format!("{JOB_SELECT} {UNFINISHED_JOBS} AND q.chapter_url = ?1 AND q.source = ?2");
-        self.connection
-            .query_row(&query, params![chapter_url, source], job_from_row)
-            .optional()
-            .map_err(Error::from)
-    }
-
     /// Finds the unfinished job for one Chapter and Source identity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Database`] when the query fails.
     pub fn find_unfinished_job_for(
         &self,
         chapter_url: &str,
@@ -1514,10 +1427,6 @@ impl Store {
     }
 
     /// Returns the staging path of the most recent finished job for one Chapter and Source.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Database`] when the query fails.
     pub fn find_latest_job_staging(
         &self,
         chapter_url: &str,

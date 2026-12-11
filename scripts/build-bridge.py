@@ -15,7 +15,6 @@ import argparse
 import json
 import os
 import re
-import subprocess
 import sys
 import threading
 import time
@@ -126,34 +125,6 @@ def _classify_java_output(output: str, returncode: int, executable: str) -> int:
     return major
 
 
-def check_java_major() -> int:
-    """Check that Java 21 or newer is available.
-
-    Returns:
-        The Java major version that was found.
-
-    Raises:
-        BuildBridgeError: If Java is missing, exits nonzero, reports an
-            unparseable version, or is older than the required major version.
-    """
-    executable = java_executable()
-    try:
-        result = subprocess.run(
-            [executable, "-version"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError as error:
-        raise BuildBridgeError(
-            f"Java 21 or newer is required but `{executable}` was not found. "
-            "Install a JDK 21 or newer, set JAVA_HOME to it or put it on "
-            "PATH, then run this script again. "
-            f"({error})"
-        ) from error
-    return _classify_java_output(result.stderr or result.stdout, result.returncode, executable)
-
-
 def require_wrapper(project_dir: Path, windows: bool) -> Path:
     """Check that the Gradle wrapper script and JAR are present.
 
@@ -241,7 +212,9 @@ def run_build(
         log_dir: Per-step log directory, or ``None`` for no logs.
 
     Returns:
-        Zero on success, otherwise the Gradle wrapper's real exit code.
+        Zero on success, 130 when interrupted, otherwise the Gradle
+        wrapper's real exit code. Environment, timeout, and cancelled
+        failures raise ``BuildBridgeError`` instead of returning.
 
     Raises:
         BuildBridgeError: If a build prerequisite is missing or the JAR
@@ -334,8 +307,8 @@ def main(argv: list[str] | None = None) -> int:
 
     Returns:
         Zero on success, one when Gradle fails (its real code is
-        shown), two on a usage error, and three on an environment
-        failure such as a missing Java or wrapper.
+        shown), two on a usage error, three on an environment failure
+        such as a missing Java or wrapper, and 130 when interrupted.
     """
     parser = argparse.ArgumentParser(
         description="Build the bridge JAR from the Kotlin project.",
@@ -347,6 +320,7 @@ def main(argv: list[str] | None = None) -> int:
                 ("1", "Gradle failed (real exit code shown)"),
                 ("2", "usage error"),
                 ("3", "environment failure (missing Java 21+, wrapper, or wrapper JAR)"),
+                ("130", "interrupted"),
             ]
         ),
     )

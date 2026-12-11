@@ -12,7 +12,7 @@ import okhttp3.brotli.BrotliInterceptor
 
 /** Network service supplied by the host to online sources. */
 class NetworkHelper(
-    val context: Context,
+    context: Context,
 ) {
     /** HTTP client shared by sources that do not customize their own. */
     val client: OkHttpClient =

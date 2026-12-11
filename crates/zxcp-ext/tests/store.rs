@@ -271,17 +271,16 @@ fn unfinished_jobs_exclude_finished_jobs_and_can_be_found_by_chapter_url() {
         unfinished.iter().map(|job| job.id).collect::<Vec<_>>(),
         [first, second]
     );
-    let reused = store
-        .find_unfinished_job("https://series.test/a/2", "Beta Source")
-        .expect("look up unfinished job")
+    let reused = unfinished
+        .iter()
+        .find(|job| job.chapter_url == "https://series.test/a/2" && job.source == "Beta Source")
         .expect("job exists");
     assert_eq!(reused.id, second);
     assert_eq!(reused.state, "error");
     assert!(
-        store
-            .find_unfinished_job("https://series.test/a/3", "Alpha Source")
-            .expect("look up finished job")
-            .is_none()
+        !unfinished
+            .iter()
+            .any(|job| job.chapter_url == "https://series.test/a/3")
     );
 }
 
@@ -468,13 +467,13 @@ fn installed_count_only_counts_packages_from_the_named_repository() {
 
     assert_eq!(
         store
-            .installed_count_for_repository("Comic Repository")
+            .installed_count_for_index_url(INDEX_URL)
             .expect("count installed"),
         1
     );
     assert_eq!(
         store
-            .installed_count_for_repository("Unknown Repository")
+            .installed_count_for_index_url("http://127.0.0.1:8080/unknown/index.pb")
             .expect("count installed"),
         0
     );

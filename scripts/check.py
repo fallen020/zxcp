@@ -383,7 +383,6 @@ def _is_python_check_file(path: str) -> bool:
 
 
 def _merge_base(
-    root: Path,
     explicit_base: str | None,
     environ: Mapping[str, str],
     collect: Callable[[list[str]], list[str] | None],
@@ -512,7 +511,7 @@ def changed_python_scripts(
     changed: set[str] = set()
     collect, collect_paths, git_state = _git_collectors(root)
 
-    base_sha, notes = _merge_base(root, explicit_base, environ, collect)
+    base_sha, notes = _merge_base(explicit_base, environ, collect)
     undetected = False
     if base_sha is not None:
         committed = collect_paths(
@@ -601,7 +600,7 @@ def changed_paths(
     changed: set[str] = set()
     collect, collect_paths, git_state = _git_collectors(root)
 
-    base_sha, notes = _merge_base(root, explicit_base, environ, collect)
+    base_sha, notes = _merge_base(explicit_base, environ, collect)
     undetected = False
     diff_sets: list[list[str]] = []
     if base_sha is not None:
@@ -977,6 +976,7 @@ def _help_epilog() -> str:
             ("1", "one or more steps failed (real child codes shown)"),
             ("2", "invalid arguments or selection (including zero steps)"),
             ("3", "environment failure or timeout"),
+            ("130", "interrupted"),
         ]
     )
     examples = (
@@ -1025,8 +1025,9 @@ def main(
 
     Returns:
         Zero when every gate passes, one on a gate failure, two on a
-        usage error (from argparse), and three on an environment
-        failure. Child exit codes stay visible in step results.
+        usage error (from argparse), three on an environment failure,
+        and 130 when interrupted. Child exit codes stay visible in
+        step results.
     """
     environ = os.environ
     parser = argparse.ArgumentParser(

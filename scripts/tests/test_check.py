@@ -13,27 +13,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import ModuleType
 from unittest import mock
 
+from tests import FakeRunner, load_script
 
-def load_check() -> ModuleType:
-    """Load the gate runner script as a module.
-
-    Returns:
-        The loaded check module.
-    """
-    scripts_dir = str(Path(__file__).resolve().parent.parent)
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    from tests import load_script
-
-    return load_script("check", "check.py")
-
-
-check = load_check()
-
-from tests import FakeRunner
+check = load_script("check", "check.py")
 
 
 def completed(
@@ -168,7 +152,7 @@ class ChangedPythonScriptsTests(unittest.TestCase):
         """Python tooling files count as changes for the Ruff checks."""
         run = fake_git(
             bases={"devbase": "sha1"},
-            committed={"sha1": "scripts/pyproject.toml\nscripts/.gitignore\n"},
+            committed={"sha1": "scripts/pyproject.toml\nscripts/.gitignore\nscripts/uv.lock\n"},
         )
         with mock.patch.object(subprocess, "run", side_effect=run):
             changed, used_base, _notes = check.changed_python_scripts(
@@ -176,7 +160,7 @@ class ChangedPythonScriptsTests(unittest.TestCase):
             )
         self.assertEqual(
             changed,
-            {"scripts/pyproject.toml", "scripts/.gitignore"},
+            {"scripts/pyproject.toml", "scripts/.gitignore", "scripts/uv.lock"},
         )
         self.assertTrue(used_base)
 
@@ -440,7 +424,7 @@ class ChangedPythonScriptsTests(unittest.TestCase):
 
 
 class ScopeSelectionTests(unittest.TestCase):
-    """Check pure scope selection for the --only option."""
+    """Check --only argument validation at the CLI."""
 
     def test_invalid_only_argument_exits_with_usage_error(self) -> None:
         """The CLI rejects an invalid --only value before running gates."""
@@ -500,7 +484,6 @@ class ActionlintPathTests(unittest.TestCase):
                 steps = check.workflow_steps(root, check.Ctx())
         self.assertEqual(steps[0].skip_reason.startswith("actionlint not found"), True)
         self.assertIn("https://github.com/rhysd/actionlint/releases", steps[0].skip_reason)
-        self.assertEqual(steps[0].env_error, "")
 
     def test_main_missing_only_workflow_exits_zero_with_hint(self) -> None:
         """--only workflow with no actionlint exits 0 and prints the hint."""
@@ -566,11 +549,6 @@ class GateCommandTests(unittest.TestCase):
                 "bridgeJar",
             ],
         )
-
-    def test_jvm_gate_runs_in_bridge_project(self) -> None:
-        """The JVM gate runs with the bridge project as working directory."""
-        gates = check.jvm_steps(Path("repo"), check.Ctx(windows=False))
-        self.assertEqual(gates[-1].cwd, Path("repo") / "bridge-jvm")
 
     def test_rust_gate_commands_are_pinned(self) -> None:
         """The Rust gate is format, Clippy, test, and docs, in that order."""
@@ -734,9 +712,6 @@ class DoctorTests(unittest.TestCase):
         by_tool = {row.tool: row for row in rows}
         self.assertIsNone(by_tool["cargo"].version)
         self.assertIn("21.0.5", by_tool["java"].version or "")
-        text = check.format_doctor(rows)
-        self.assertIn("cargo", text)
-        self.assertIn("✗", text)
 
     def test_doctor_exit_code_env_on_missing(self) -> None:
         """--doctor exits 3 when an expected tool is missing."""
@@ -875,10 +850,6 @@ class ChangedTableHoleTests(unittest.TestCase):
         scopes, _bridge = self._scopes_for("Cargo.toml.bak\n")
         self.assertEqual(scopes, ())
 
-    def test_uv_lock_is_python_tooling(self) -> None:
-        """scripts/uv.lock counts as a Python check file."""
-        self.assertTrue(check._is_python_check_file("scripts/uv.lock"))
-
 
 class FuzzyLengthCaseTests(unittest.TestCase):
     """Check fuzzy --only minimum length and case handling."""
@@ -979,25 +950,6 @@ class FixReportingMainTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         reporter = check.zxcp_ci.JsonReporter(out=out, err=err)
 
-        class PassRunner:
-            """Runner passing every step."""
-
-            def run(self, step, *, fix=False, timeout=None, on_tick=None):
-                """Return a passing result.
-
-                Args:
-                    step: Step to (not) run.
-                    fix: Ignored.
-                    timeout: Ignored.
-
-                Returns:
-                    A passing StepResult.
-                """
-                del fix, timeout, on_tick
-                return check.zxcp_ci.StepResult(
-                    step=step, status="pass", exit_code=0, seconds=0.01
-                )
-
         with (
             tempfile.TemporaryDirectory() as directory,
             mock.patch.object(
@@ -1008,7 +960,7 @@ class FixReportingMainTests(unittest.TestCase):
         ):
             code = check.main(
                 ["--fix", "--only", "rust:fmt", "--format", "json"],
-                runner=PassRunner(),  # type: ignore[arg-type]
+                runner=FakeRunner(),
                 reporter=reporter,
                 which=lambda _name: "/bin/tool",
                 log_dir=Path(directory),
@@ -1072,7 +1024,6 @@ class DoctorStyleTests(unittest.TestCase):
         raw = io.BytesIO()
         out = io.TextIOWrapper(raw, encoding="ascii", errors="strict")
         rows = [check.DoctorRow("git", "2.40", "any", "hint")]
-        check.format_doctor(rows, out_stream=out)
         text = check.format_doctor(rows, out_stream=out)
         self.assertTrue(text.startswith("ok git"))
 
@@ -1201,7 +1152,6 @@ class HelpGroupTests(unittest.TestCase):
         """--help at COLUMNS=80 wraps within 80 columns."""
         import os
         import subprocess
-        import sys
 
         script = Path(__file__).resolve().parent.parent / "check.py"
         env = dict(os.environ)

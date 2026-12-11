@@ -112,6 +112,7 @@ pub(crate) async fn run_search(
         let installed = store.list_installed()?;
         let declared: Vec<String> = installed
             .iter()
+            .filter(|row| !row.extension_lib.is_empty())
             .map(|row| row.extension_lib.clone())
             .collect();
         Ok::<_, zxcp_ext::Error>((installed, declared))
@@ -136,18 +137,16 @@ pub(crate) async fn run_search(
         let message = "no source is available; install an extension first";
         return Failure::Error.report(stdout, stderr, message, json);
     }
-    if let Some(version) = declared
-        .iter()
-        .find(|version| !library_version_supported(version))
+    let client = match connect_client(
+        factory,
+        declared
+            .iter()
+            .find(|v| library_version_supported(v))
+            .map(String::as_str),
+        None,
+    )
+    .await
     {
-        return Failure::Error.report(
-            stdout,
-            stderr,
-            &format!("extension library version {version} is not supported"),
-            json,
-        );
-    }
-    let client = match connect_client(factory, declared.first().map(String::as_str), None).await {
         Ok(client) => Arc::new(client),
         Err(error) => {
             return Failure::BridgeUnavailable.report(stdout, stderr, &error.to_string(), json);

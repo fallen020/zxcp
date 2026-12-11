@@ -326,16 +326,12 @@ pub fn select_signer(pinned: &str, digests: &[String]) -> Result<String> {
 
 /// Publishes a verified artifact and records its metadata.
 ///
-/// An intent marker recording the new row, the previous row and the backup path is written
-/// before the artifact moves into place, and removed only after the row and trust pin commit.
-/// The store write lock is held from the marker write until the commit, so recovery in another
-/// process can only take over a marker whose publisher is gone. A failed move restores the
-/// previous artifact from its backup, and a failed row write or trust confirmation restores
-/// the previous row and artifact. A process stopped after the move leaves the marker behind;
-/// the next `prepare` reconciles it against the stored row. Staging bytes are discarded
-/// whenever publication fails. On success the previous version's artifact is removed and
-/// unfinished queued jobs are pointed at the new artifact. A later prepare removes artifacts
-/// that no installed row references.
+/// Publication is recoverable after process death: an intent marker and a
+/// backup of the previous artifact make the move, the row write, and the
+/// trust pin one reconcilable sequence, and failed publication discards
+/// staging bytes. On success unfinished queued jobs are pointed at the
+/// new artifact, and the previous version's artifact is removed on a
+/// best-effort basis (a later prepare sweeps any remainder).
 ///
 /// # Errors
 ///

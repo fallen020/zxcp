@@ -353,10 +353,6 @@ impl BridgeClient {
     }
 
     /// Lists the Sources provided by the Extension at `path`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a transport or protocol error when the host cannot load the Extension.
     pub async fn list_sources(&self, path: &Path) -> Result<Vec<SourceInfo>, BridgeError> {
         #[derive(serde::Deserialize)]
         struct SourcesResult {
@@ -369,10 +365,6 @@ impl BridgeClient {
     }
 
     /// Requests the first page of popular Series from one Source.
-    ///
-    /// # Errors
-    ///
-    /// Returns a transport or protocol error when the Source fails.
     pub async fn get_popular_manga(
         &self,
         path: &Path,
@@ -413,10 +405,6 @@ impl BridgeClient {
     }
 
     /// Searches one Source for Series matching `query` with the given filter values.
-    ///
-    /// # Errors
-    ///
-    /// Returns a transport or protocol error when the Source fails.
     pub async fn get_search_manga(
         &self,
         path: &Path,
@@ -439,10 +427,6 @@ impl BridgeClient {
     }
 
     /// Requests Series details and Chapters in one call.
-    ///
-    /// # Errors
-    ///
-    /// Returns a transport or protocol error when the Source fails.
     pub async fn get_manga_update(
         &self,
         path: &Path,
@@ -460,30 +444,9 @@ impl BridgeClient {
         .await
     }
 
-    /// Requests the Pages of one Chapter.
-    ///
-    /// # Errors
-    ///
-    /// Returns a transport or protocol error when the Source fails.
-    pub async fn get_page_list(
-        &self,
-        path: &Path,
-        source_id: &str,
-        url: &str,
-    ) -> Result<Vec<Page>, BridgeError> {
-        Ok(self
-            .get_page_list_with_headers(path, source_id, url)
-            .await?
-            .pages)
-    }
-
     /// Requests the Pages of one Chapter with the source request headers.
     ///
     /// Bridges that return a bare page array yield empty headers.
-    ///
-    /// # Errors
-    ///
-    /// Returns a transport or protocol error when the Source fails.
     pub async fn get_page_list_with_headers(
         &self,
         path: &Path,
@@ -510,10 +473,6 @@ impl BridgeClient {
     }
 
     /// Requests the filter definitions published by one Source.
-    ///
-    /// # Errors
-    ///
-    /// Returns a transport or protocol error when the Source fails.
     pub async fn get_filter_list(
         &self,
         path: &Path,
@@ -538,10 +497,6 @@ impl BridgeClient {
     /// Asks one Source to resolve the image URL of one Page.
     ///
     /// Returns an empty string when the extension supplies no override.
-    ///
-    /// # Errors
-    ///
-    /// Returns a transport or protocol error when the Source fails.
     pub async fn get_image_url(
         &self,
         path: &Path,
@@ -569,10 +524,6 @@ impl BridgeClient {
     }
 
     /// Requests the recorded preference screen of one Source.
-    ///
-    /// # Errors
-    ///
-    /// Returns a transport or protocol error when the Source fails.
     pub async fn get_preference_screen(
         &self,
         path: &Path,
@@ -753,7 +704,7 @@ impl BridgeClient {
     /// # Errors
     ///
     /// Returns a transport error if the frame cannot be written.
-    pub async fn notify(&self, method: &str, params: Value) -> Result<(), BridgeError> {
+    async fn notify(&self, method: &str, params: Value) -> Result<(), BridgeError> {
         self.terminal_error()?;
         let frame = json!({ "jsonrpc": "2.0", "method": method, "params": params });
         self.write_frame(&frame, method, self.request_timeout).await
@@ -779,10 +730,6 @@ impl BridgeClient {
     }
 
     /// Asks the bridge to cancel an in-flight request.
-    ///
-    /// # Errors
-    ///
-    /// Returns a transport error if the notification cannot be written.
     pub async fn cancel(&self, id: u64) -> Result<(), BridgeError> {
         self.notify("$/cancelRequest", json!({ "id": id })).await
     }
@@ -848,7 +795,6 @@ fn dispatch(
         }
         let sender = lock_pending(pending)?.waiting.remove(&id);
         let Some(sender) = sender else {
-            // A response to an unknown or already timed-out request.
             tracing::debug!(id, "dropping bridge response with no waiting request");
             return Ok(());
         };

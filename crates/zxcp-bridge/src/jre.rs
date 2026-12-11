@@ -126,13 +126,9 @@ pub struct AssetQuery {
     pub url: String,
 }
 
-/// Fetches bytes from a URL. This is the only network boundary in runtime management.
+/// Fetches bytes from a URL.
 pub trait AssetFetcher {
     /// Downloads `url` into memory.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the request or response body fails.
     fn fetch(&self, url: &str) -> Result<Vec<u8>, JreError>;
 }
 
@@ -150,12 +146,8 @@ impl AssetFetcher for HttpFetcher {
 impl HttpFetcher {
     /// Downloads `url` into memory with the given request headers.
     ///
-    /// Source headers are sent only over https (or plain http to a loopback
-    /// host); other plain http requests carrying headers are refused before
-    /// connecting. Redirects are followed manually: each hop re-checks the
-    /// scheme, and only an allowlist of non-credential headers (plus a
-    /// `Referer` reduced to its origin) survives the first origin change.
-    /// The body is capped at [`MAX_IMAGE_BYTES`] during the read.
+    /// Header and redirect policy is the module's origin policy; the body
+    /// is capped at [`MAX_IMAGE_BYTES`] during the read.
     ///
     /// # Errors
     ///
@@ -1051,12 +1043,11 @@ fn has_pending_parent_symlink(entry_path: &Path, pending_paths: &[PathBuf]) -> b
         .any(|ancestor| pending_paths.iter().any(|pending| pending == ancestor))
 }
 
-/// Reports whether a fallback creation can proceed without guessing.
-///
 /// Ancestor symlinks and symlinks on the target path are created first,
 /// so the Windows type choice sees the intermediate symlink already in
-/// place. A dangling final target has no evidence of its kind and
-/// remains eligible here.
+/// place. A dangling final target has no evidence of its kind: on
+/// Windows it gets a file symlink, which is wrong when the intended
+/// target is a directory.
 fn fallback_eligible(entry_path: &Path, link: &Path, pending_paths: &[PathBuf]) -> bool {
     let normalized_entry = normalized_entry_path(entry_path);
     if has_pending_parent_symlink(&normalized_entry, pending_paths) {

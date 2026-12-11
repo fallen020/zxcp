@@ -17,8 +17,8 @@ def load_script(module_name: str, filename: str) -> ModuleType:
     """Load a hyphenated script in ``scripts/`` as a module.
 
     The scripts directory is inserted into ``sys.path`` first so the
-    script's sibling imports (``zxcp_ci``, ``actionlint_tool``) work
-    under every supported invocation.
+    script's sibling imports (``zxcp_ci``) work under every supported
+    invocation.
 
     Args:
         module_name: Name to register the module under.
@@ -54,25 +54,19 @@ class FakeRunner:
         self,
         exits: dict[str, int] | None = None,
         *,
-        default: int = 0,
         outputs: dict[str, str] | None = None,
         delays: dict[str, float] | None = None,
-        statuses: dict[str, str] | None = None,
     ) -> None:
         """Create a fake runner.
 
         Args:
             exits: Map from step id to child exit code.
-            default: Exit code for unmapped steps.
             outputs: Map from step id to captured output text.
             delays: Map from step id to seconds to sleep.
-            statuses: Map from step id to a status override.
         """
         self.exits = exits or {}
-        self.default = default
         self.outputs = outputs or {}
         self.delays = delays or {}
-        self.statuses = statuses or {}
         self.steps: list[zxcp_ci.Step] = []
         self.fix_seen: list[bool] = []
         self.timeouts: list[float | None] = []
@@ -101,8 +95,8 @@ class FakeRunner:
         delay = self.delays.get(step.id, 0.0)
         if delay:
             time.sleep(delay)
-        code = self.exits.get(step.id, self.default)
-        status = self.statuses.get(step.id) or ("pass" if code == 0 else "fail")
+        code = self.exits.get(step.id, 0)
+        status = "pass" if code == 0 else "fail"
         return zxcp_ci.StepResult(
             step=step,
             status=status,

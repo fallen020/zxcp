@@ -17,12 +17,6 @@ object JsonParams {
     /** Returns an integer parameter, or `null` when absent or not numeric. */
     fun int(value: JsonElement?): Int? = (value as? JsonPrimitive)?.content?.toIntOrNull()
 
-    /** Returns a required string parameter or fails with a clear message. */
-    fun required(
-        params: JsonObject?,
-        key: String,
-    ): String = requiredString(params, key)
-
     /** Throws ExtensionException unless the parameter is a present string. */
     fun requiredString(
         params: JsonObject?,

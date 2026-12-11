@@ -42,7 +42,7 @@ pub enum CandidateKind {
 impl CandidateKind {
     /// A short human-readable name for this source.
     #[must_use]
-    pub fn label(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
             Self::Override => "explicit override",
             Self::Home => "JAVA_HOME",
@@ -134,10 +134,6 @@ impl JavaSources {
 /// Runs a candidate to learn its version. This is the only subprocess boundary in resolution.
 pub trait VersionProbe {
     /// Runs `java -version` and returns its combined output.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the executable cannot run or reports a failure.
     fn version(&self, java: &Path) -> impl Future<Output = Result<String, JavaError>> + Send;
 }
 

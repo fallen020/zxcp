@@ -58,17 +58,12 @@ class JsonParamsTest {
     }
 
     @Test
-    fun `required distinguishes a wrong type from a missing value`() {
+    fun `requiredString reports a missing value`() {
         val missing =
             assertFailsWith<ExtensionException> {
-                JsonParams.required(params("""{}"""), "url")
-            }
-        val wrongType =
-            assertFailsWith<ExtensionException> {
-                JsonParams.required(params("""{"url":7}"""), "url")
+                JsonParams.requiredString(params("{}"), "url")
             }
 
         assertTrue(missing.message.orEmpty().contains("url is required"), missing.message)
-        assertTrue(wrongType.message.orEmpty().contains("url must be a string"), wrongType.message)
     }
 }

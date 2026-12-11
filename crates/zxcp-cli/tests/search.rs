@@ -80,6 +80,22 @@ fn test_dir(name: &str) -> tempfile::TempDir {
     common::test_dir(&format!("search-{name}"))
 }
 
+fn seed_installed_with_lib(data_dir: &Path, package: &str, jar: &str, extension_lib: &str) {
+    let path = data_dir.join(jar).to_string_lossy().into_owned();
+    fs::write(&path, b"fixture artifact bytes").expect("write extension artifact");
+    let store = Store::open(data_dir.join("zxcp.sqlite3")).expect("open database");
+    store
+        .insert_installed(&InstalledExtension {
+            package: package.to_owned(),
+            version_code: 106_001,
+            version_name: "1.6.1".to_owned(),
+            jar_path: path,
+            signer_fingerprint: FINGERPRINT.to_owned(),
+            extension_lib: extension_lib.to_owned(),
+        })
+        .expect("store installed extension");
+}
+
 fn seed_installed(data_dir: &Path, package: &str, jar: &str) {
     let path = data_dir.join(jar).to_string_lossy().into_owned();
     fs::write(&path, b"fixture artifact bytes").expect("write extension artifact");
@@ -274,6 +290,64 @@ async fn a_source_selector_limits_the_search_to_one_source() {
     let data = parse(&stdout);
     assert_eq!(data["count"], 1);
     assert_eq!(data["results"][0]["sourceId"], "456");
+}
+
+#[tokio::test]
+async fn a_legacy_row_with_no_library_version_does_not_block_search() {
+    let dir = test_dir("legacy-row");
+    seed_installed_with_lib(dir.path(), "dev.example.alpha", "alpha.jar", "1.6");
+    seed_installed_with_lib(dir.path(), "dev.example.beta", "beta.jar", "");
+    let factory = search_factory(
+        vec![("alpha.jar", ALPHA_SOURCES), ("beta.jar", BETA_SOURCES)],
+        vec![("123", page(ALPHA_PAGE)), ("456", page(EMPTY_PAGE))],
+        None,
+    );
+
+    let (code, stdout, _) = run(search("alpha", None, &[], dir.path()), factory).await;
+
+    assert_eq!(code, 0, "stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["count"], 1);
+    assert_eq!(data["results"][0]["package"], "dev.example.alpha");
+}
+
+#[tokio::test]
+async fn an_unsupported_first_row_does_not_block_search() {
+    let dir = test_dir("unsupported-first");
+    seed_installed_with_lib(dir.path(), "dev.example.alpha", "alpha.jar", "2.0");
+    seed_installed_with_lib(dir.path(), "dev.example.beta", "beta.jar", "1.6");
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let factory = search_factory(
+        vec![("alpha.jar", ALPHA_SOURCES), ("beta.jar", BETA_SOURCES)],
+        vec![("123", page(ALPHA_PAGE)), ("456", page(EMPTY_PAGE))],
+        Some(requests),
+    );
+
+    let (code, stdout, _) = run(search("alpha", None, &[], dir.path()), factory).await;
+
+    assert_eq!(code, 0, "stdout: {stdout}");
+    let initialize = received.recv().await.expect("initialize was sent");
+    assert_eq!(initialize["method"], "initialize");
+    assert_eq!(initialize["params"]["extensionLib"], "1.6");
+}
+
+#[tokio::test]
+async fn no_supported_declared_version_sends_no_handshake_version() {
+    let dir = test_dir("none-supported");
+    seed_installed_with_lib(dir.path(), "dev.example.alpha", "alpha.jar", "2.0");
+    seed_installed_with_lib(dir.path(), "dev.example.beta", "beta.jar", "");
+    let (requests, mut received) = mpsc::unbounded_channel();
+    let factory = search_factory(
+        vec![("alpha.jar", ALPHA_SOURCES), ("beta.jar", BETA_SOURCES)],
+        vec![("123", page(ALPHA_PAGE)), ("456", page(EMPTY_PAGE))],
+        Some(requests),
+    );
+
+    let (code, stdout, _) = run(search("alpha", None, &[], dir.path()), factory).await;
+
+    assert_eq!(code, 0, "stdout: {stdout}");
+    let initialize = received.recv().await.expect("initialize was sent");
+    assert_eq!(initialize["params"]["extensionLib"], Value::Null);
 }
 
 #[tokio::test]

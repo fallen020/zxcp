@@ -7,6 +7,11 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.online.HttpSource
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -22,6 +27,11 @@ import eu.kanade.tachiyomi.source.model.Page as SourcePage
 /** Calls source methods and maps their models to the wire representation. */
 class SourceDispatcher {
     private val json = Json
+
+    private companion object {
+        /** How many page image resolutions may run at once inside one page list. */
+        const val PAGE_RESOLUTION_PARALLELISM = 8
+    }
 
     /** Returns the first page of popular series from the selected source. */
     suspend fun popular(params: JsonObject?): JsonElement {
@@ -56,7 +66,7 @@ class SourceDispatcher {
     @Suppress("DEPRECATION") // the host calls the deprecated published chapter hook below
     suspend fun update(params: JsonObject?): JsonElement {
         val (source, namespace) = loadSource(params)
-        val manga = SManga.create().apply { url = JsonParams.required(params, "url") }
+        val manga = SManga.create().apply { url = JsonParams.requiredString(params, "url") }
         val result =
             inPreferenceNamespace(namespace) {
                 source.getMangaUpdate(
@@ -80,12 +90,24 @@ class SourceDispatcher {
     /** Returns the pages of one chapter, with resolved image URLs and source request headers. */
     suspend fun pageList(params: JsonObject?): JsonElement {
         val (source, namespace) = loadSource(params)
-        val chapter = SChapter.create().apply { url = JsonParams.required(params, "url") }
+        val chapter = SChapter.create().apply { url = JsonParams.requiredString(params, "url") }
         val pages =
             inPreferenceNamespace(namespace) {
-                source.getPageList(chapter = chapter).map { page ->
-                    resolveImageUrl(source, page)
-                    PageInfo(page.index, page.url, page.imageUrl, pageHeaders(source, page))
+                val listed = source.getPageList(chapter = chapter)
+                // Up to PAGE_RESOLUTION_PARALLELISM resolutions run at once on this one
+                // source instance, so an extension's image-URL resolution must tolerate
+                // concurrent calls from this host. Page order is preserved by awaitAll.
+                val semaphore = Semaphore(PAGE_RESOLUTION_PARALLELISM)
+                coroutineScope {
+                    listed
+                        .map { page ->
+                            async {
+                                semaphore.withPermit {
+                                    resolveImageUrl(source, page)
+                                    PageInfo(page.index, page.url, page.imageUrl, pageHeaders(source, page))
+                                }
+                            }
+                        }.awaitAll()
                 }
             }
         val headers = (source as? HttpSource)?.headers
@@ -208,7 +230,7 @@ private fun pageInfoOf(
 /** Loads the source selected by request parameters, with its preference namespace. */
 internal fun loadSource(params: JsonObject?): Pair<Source, String> {
     val id = JsonParams.requiredString(params, "sourceId")
-    val path = JsonParams.required(params, "jarPath")
+    val path = JsonParams.requiredString(params, "jarPath")
     val loaded = ExtensionLoader.load(path)
     val source = loaded.find(id) ?: throw ExtensionException("unknown source: $id")
     return source to loaded.packageName.ifBlank { java.io.File(path).nameWithoutExtension }

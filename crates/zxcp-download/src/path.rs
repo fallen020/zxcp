@@ -148,16 +148,149 @@ fn candidate_path(path: &Path, number: u32) -> PathBuf {
     path.parent().unwrap_or_else(|| Path::new("")).join(name)
 }
 
+/// Counter for unique staging names used by the copy fallback.
+static COPY_STAGE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn remove_quiet(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// Publishes `source` at `desired` (or its next `-2`, `-3`, ... variant) by copying.
+///
+/// The copy is staged under a unique temporary name in the destination
+/// directory and synced there first, so a final name never appears with
+/// partial contents. The staged copy then claims the final name by hard
+/// link; when the filesystem has no hard links, an empty create-new
+/// placeholder reserves the name and the rename over it swaps the
+/// complete staged copy in atomically. That last resort leaves a brief
+/// empty-placeholder window and, if the process dies inside it, an empty
+/// claimed file instead of a partial one; the no-replace guarantee still
+/// holds because the placeholder is create-new. Staging files are removed
+/// on every error path on a best-effort basis; a removal failure can
+/// leave a `.publish-tmp-` file behind, never a partial final name.
+///
+/// # Errors
+///
+/// Returns a message when no name can be claimed or the copy fails.
+fn publish_via_copy(source: &Path, desired: &Path) -> Result<PathBuf, String> {
+    for number in 1..=10_000u32 {
+        let candidate = candidate_path(desired, number);
+        match claim_by_copy(source, &candidate) {
+            Ok(ClaimOutcome::Claimed) => return Ok(candidate),
+            Ok(ClaimOutcome::Taken) => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot publish {}: copy fallback failed ({error})",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "cannot publish {}: the base name and 9999 suffixed names (-2 to -10000) are all taken",
+        desired.display()
+    ))
+}
+
+enum ClaimOutcome {
+    Claimed,
+    Taken,
+}
+
+/// Stages a complete copy of `source` under a unique sibling name, then claims `candidate` for it.
+fn claim_by_copy(source: &Path, candidate: &Path) -> Result<ClaimOutcome, std::io::Error> {
+    let parent = candidate.parent().unwrap_or_else(|| Path::new(""));
+    let stage = stage_copy(source, parent)?;
+    match std::fs::hard_link(&stage, candidate) {
+        Ok(()) => {
+            remove_quiet(&stage);
+            sync_claimed(candidate)?;
+            Ok(ClaimOutcome::Claimed)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            remove_quiet(&stage);
+            Ok(ClaimOutcome::Taken)
+        }
+        Err(_) => {
+            // No hard links on this filesystem: reserve the final name with
+            // an empty create-new placeholder, then rename the complete
+            // staged copy over our own placeholder.
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(candidate)
+            {
+                Ok(placeholder) => {
+                    drop(placeholder);
+                    match std::fs::rename(&stage, candidate) {
+                        Ok(()) => {
+                            sync_claimed(candidate)?;
+                            Ok(ClaimOutcome::Claimed)
+                        }
+                        Err(error) => {
+                            remove_quiet(&stage);
+                            remove_quiet(candidate);
+                            Err(error)
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    remove_quiet(&stage);
+                    Ok(ClaimOutcome::Taken)
+                }
+                Err(error) => {
+                    remove_quiet(&stage);
+                    Err(error)
+                }
+            }
+        }
+    }
+}
+
+/// Copies `source` to a fresh unique staging file in `parent` and syncs it.
+fn stage_copy(source: &Path, parent: &Path) -> std::io::Result<PathBuf> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let sequence = COPY_STAGE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stage = parent.join(format!(
+        ".publish-tmp-{}-{nanos}-{sequence}",
+        std::process::id()
+    ));
+    let mut reader = std::fs::File::open(source)?;
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&stage)?;
+    let copied = std::io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all());
+    drop(writer);
+    match copied {
+        Ok(_) => Ok(stage),
+        Err(error) => {
+            remove_quiet(&stage);
+            Err(error)
+        }
+    }
+}
+
+/// Syncs the directory of a just-claimed file, removing the claim on failure.
+fn sync_claimed(candidate: &Path) -> Result<(), std::io::Error> {
+    sync_parent_dir(candidate).map_err(|error| {
+        remove_quiet(candidate);
+        std::io::Error::new(error.kind(), error.to_string())
+    })
+}
+
 /// Claims `desired` (or its next `-2`, `-3`, ... variant) for `source` by hard link.
 ///
 /// Creating the link is the atomic reservation: when another process or
 /// thread claims a name first, linking returns `AlreadyExists` and the next
 /// name is tried, so an existing file is never replaced and no exists-check
-/// window remains. `source` and `desired` must be on the same filesystem
-/// (hard links cannot cross devices); staging lives under the series
-/// directory, so the normal publish path satisfies this. The source file is
-/// synced before claiming and the destination directory after a successful
-/// claim, so a claimed file survives a crash.
+/// window remains. On filesystems without hard links (or across devices)
+/// the copy fallback in [`publish_via_copy`] provides the same
+/// no-replace and complete-or-absent guarantees. The source file is
+/// synced before claiming and the destination directory after a
+/// successful claim, so a claimed file survives a crash.
 ///
 /// # Errors
 ///
@@ -175,6 +308,7 @@ pub(crate) fn publish_no_replace(source: &Path, desired: &Path) -> Result<PathBu
         match std::fs::hard_link(source, &candidate) {
             Ok(()) => {
                 sync_parent_dir(&candidate).map_err(|error| {
+                    remove_quiet(&candidate);
                     format!(
                         "cannot publish {}: cannot sync its directory: {error}",
                         candidate.display()
@@ -183,11 +317,13 @@ pub(crate) fn publish_no_replace(source: &Path, desired: &Path) -> Result<PathBu
                 return Ok(candidate);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(format!(
-                    "cannot publish {}: {error} (the output filesystem may not support hard links)",
-                    candidate.display()
-                ));
+            Err(link_error) => {
+                return publish_via_copy(source, desired).map_err(|fallback_error| {
+                    format!(
+                        "cannot publish {}: hard link failed ({link_error}); {fallback_error}",
+                        candidate.display()
+                    )
+                });
             }
         }
     }
@@ -199,6 +335,8 @@ pub(crate) fn publish_no_replace(source: &Path, desired: &Path) -> Result<PathBu
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::{chapter_file_name, sanitize_segment};
 
     #[test]
@@ -304,6 +442,112 @@ mod tests {
         let name = chapter_file_name(12.5, 70_000).expect("name");
         assert!(name.len() <= 255, "name too long: {name}");
         assert!(name.ends_with(".cbz"), "{name}");
+    }
+
+    #[test]
+    fn publish_via_copy_never_replaces_an_existing_destination() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let source = root.path().join("assembled.cbz");
+        std::fs::write(&source, b"archive bytes").expect("write assembled archive");
+        let desired = root.path().join("Chapter 012.cbz");
+        std::fs::write(&desired, b"keep me").expect("write existing destination");
+
+        let claimed = super::publish_via_copy(&source, &desired).expect("claim the next name");
+
+        assert_ne!(claimed, desired);
+        assert_eq!(
+            std::fs::read(&desired).expect("read existing destination"),
+            b"keep me"
+        );
+        assert_eq!(
+            std::fs::read(&claimed).expect("read claimed archive"),
+            b"archive bytes"
+        );
+    }
+
+    #[test]
+    fn publish_via_copy_concurrent_claimants_get_distinct_complete_files() {
+        use std::{
+            path::PathBuf,
+            sync::{Arc, Barrier, Mutex as StdMutex},
+        };
+
+        let root = tempfile::tempdir().expect("temporary directory");
+        let desired = root.path().join("Chapter 012.cbz");
+        let barrier = Arc::new(Barrier::new(16));
+        let claimed: Arc<StdMutex<Vec<PathBuf>>> = Arc::new(StdMutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for index in 0..16u32 {
+            let source = root.path().join(format!("assembled-{index}.cbz"));
+            std::fs::write(&source, format!("archive bytes {index}"))
+                .expect("write assembled archive");
+            let barrier = Arc::clone(&barrier);
+            let claimed = Arc::clone(&claimed);
+            let desired = desired.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let path =
+                    super::publish_via_copy(&source, &desired).expect("claim a name by copy");
+                claimed.lock().expect("lock").push(path);
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("publisher thread");
+        }
+        let claimed = claimed.lock().expect("lock");
+        let unique: std::collections::HashSet<_> = claimed.iter().collect();
+        assert_eq!(unique.len(), 16, "claims collided: {claimed:?}");
+        assert!(
+            unique.contains(&&desired),
+            "base name unclaimed: {claimed:?}"
+        );
+        // No claimed file may be partial: every final name holds one whole source.
+        let mut contents: Vec<Vec<u8>> = claimed
+            .iter()
+            .map(|path| std::fs::read(path).expect("read claimed archive"))
+            .collect();
+        contents.sort();
+        let mut expected: Vec<Vec<u8>> = (0..16u32)
+            .map(|index| format!("archive bytes {index}").into_bytes())
+            .collect();
+        expected.sort();
+        assert_eq!(contents, expected);
+        // No staging leftovers beside the claims.
+        let leftovers: Vec<_> = std::fs::read_dir(root.path())
+            .expect("read test dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".publish-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging leftovers: {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_no_replace_crosses_devices_through_the_copy_fallback() {
+        use std::os::unix::fs::MetadataExt;
+
+        let source_root = tempfile::tempdir().expect("temporary directory");
+        let source_dev = std::fs::metadata(source_root.path())
+            .expect("source metadata")
+            .dev();
+        let shm = PathBuf::from("/dev/shm");
+        if !shm.is_dir() || std::fs::metadata(&shm).expect("shm metadata").dev() == source_dev {
+            return;
+        }
+        let dest_root =
+            tempfile::tempdir_in(&shm).expect("destination directory on the other device");
+        let source = source_root.path().join("assembled.cbz");
+        std::fs::write(&source, b"cross device bytes").expect("write assembled archive");
+        let desired = dest_root.path().join("Chapter 012.cbz");
+
+        let claimed = super::publish_no_replace(&source, &desired).expect("publish across devices");
+
+        assert_eq!(claimed, desired);
+        assert_eq!(
+            std::fs::read(&claimed).expect("read claimed archive"),
+            b"cross device bytes"
+        );
     }
 
     #[test]

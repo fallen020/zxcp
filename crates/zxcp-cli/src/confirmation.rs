@@ -93,7 +93,6 @@ pub(crate) fn trust_details(error: &zxcp_ext::Error) -> Value {
             ..
         }
     ) {
-        // No fingerprint was published, so there is no candidate identity.
         details.insert(
             "candidateFingerprint".to_owned(),
             json!(zxcp_ext::index::NO_SIGNING_KEY),

@@ -8,55 +8,18 @@ import contextlib
 import io
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import ModuleType
 from unittest import mock
 
+from tests import load_script
 
-def load_build_bridge() -> ModuleType:
-    """Load the hyphenated build script as a module.
-
-    Returns:
-        The loaded build-bridge module.
-    """
-    scripts_dir = str(Path(__file__).resolve().parent.parent)
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    from tests import load_script
-
-    return load_script("build_bridge", "build-bridge.py")
-
-
-build_bridge = load_build_bridge()
+build_bridge = load_script("build_bridge", "build-bridge.py")
 BuildBridgeError = build_bridge.BuildBridgeError
 
 import zxcp_ci
-
-
-def completed(
-    command: list[str], returncode: int = 0, stderr: str = ""
-) -> subprocess.CompletedProcess[str]:
-    """Build a completed-process result for a mocked subprocess call.
-
-    Args:
-        command: Command the result belongs to.
-        returncode: Process exit code.
-        stderr: Stderr text.
-
-    Returns:
-        A completed process with empty stdout.
-    """
-    return subprocess.CompletedProcess(
-        args=command,
-        returncode=returncode,
-        stdout="",
-        stderr=stderr,
-    )
-
 
 GOOD_JAVA = 'openjdk version "21.0.5" 2025-10-21'
 
@@ -263,21 +226,11 @@ class BuildBridgeTests(unittest.TestCase):
 
     def test_nonzero_java_exit_is_reported_even_with_version_output(self) -> None:
         """A failing Java reports its exit code even with version-like output."""
-
-        def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-            del kwargs
-            return completed(
-                command,
-                returncode=3,
-                stderr='openjdk version "21.0.5" 2025-10-21',
-            )
-
-        with (
-            mock.patch.object(build_bridge.subprocess, "run", side_effect=fake_run),
-            self.assertRaises(BuildBridgeError) as raised,
-        ):
-            build_bridge.check_java_major()
-
+        runner = FakeRunner(java_exit=3)
+        with tempfile.TemporaryDirectory() as directory:
+            project = make_project(directory)
+            with self.assertRaises(BuildBridgeError) as raised:
+                build_bridge.run_build(project, windows=False, runner=runner)
         self.assertIn("exit code 3", str(raised.exception))
         self.assertIn("21.0.5", str(raised.exception))
 
@@ -395,7 +348,6 @@ class SigintWrapperTests(unittest.TestCase):
     def test_sigint_during_java_probe_kills_child(self) -> None:
         """SIGINT during the Java probe kills it and exits 130, no orphan."""
         import subprocess
-        import sys
         import time
 
         scripts_dir = Path(__file__).resolve().parent.parent

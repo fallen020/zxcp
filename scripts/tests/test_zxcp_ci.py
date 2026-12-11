@@ -75,10 +75,10 @@ class RunStepsTests(unittest.TestCase):
 
     def test_env_status_maps_to_exit_3(self) -> None:
         """Environment failures clamp the process code to three."""
-        step = make_step("a:env", env_error="missing tool")
-        reporter = zxcp_ci.PlainReporter(out=io.StringIO(), err=io.StringIO())
-        _results, code = zxcp_ci.run_steps([step], FakeRunner(), reporter)
-        self.assertEqual(code, 3)
+        result = zxcp_ci.StepResult(
+            step=make_step("a:env"), status="env", exit_code=None, seconds=0.0
+        )
+        self.assertEqual(zxcp_ci.process_exit_code([result]), 3)
 
     def test_fix_flag_reaches_runner(self) -> None:
         """The fix flag is passed through to the runner."""

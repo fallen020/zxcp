@@ -129,35 +129,6 @@ pub fn resolve_index_url(input: &str) -> Result<String> {
     Ok(format!("{resolved}{suffix}"))
 }
 
-/// Fetches and decodes an index, including a second fetch when field 102 is used.
-///
-/// Nothing is stored here. The caller decides whether to persist the returned data.
-///
-/// When `pinned_fingerprint` is present it is compared immediately after decoding, before any
-/// second fetch, so a fingerprint change is reported even if the extension list is unreachable.
-///
-/// # Errors
-///
-/// Returns [`Error::Fetch`] or [`Error::HttpStatus`] for transport failures,
-/// [`Error::InvalidIndex`] for a malformed index, [`Error::InvalidExtensionList`] when the
-/// separately published list cannot be decoded, [`Error::BothExtensionSources`] when the index
-/// sets both extension source fields, and [`Error::FingerprintChanged`] on a changed fingerprint.
-pub fn load_repository(
-    index_url: &str,
-    pinned_fingerprint: Option<&str>,
-) -> Result<LoadedRepository> {
-    let index = load_index(index_url)?;
-    if let Some(pinned) = pinned_fingerprint
-        && index.signing_key != pinned
-    {
-        return Err(Error::FingerprintChanged {
-            pinned: pinned.to_owned(),
-            actual: index.signing_key.clone(),
-        });
-    }
-    finish_loading_repository(index_url, index)
-}
-
 /// Fetches and decodes only the index document for a repository.
 ///
 /// Splitting the load lets callers check a pinned fingerprint before the
@@ -165,7 +136,8 @@ pub fn load_repository(
 ///
 /// # Errors
 ///
-/// Returns the same errors as [`load_repository`] for the first fetch.
+/// Returns [`Error::Fetch`] or [`Error::HttpStatus`] for transport failures and
+/// [`Error::InvalidIndex`] for a malformed index.
 pub fn load_index(index_url: &str) -> Result<Index> {
     decode_index(&fetch_bytes(index_url)?)
 }
@@ -291,6 +263,18 @@ mod tests {
         assert_eq!(
             resolve_index_url("https://example.test/repo/index.pb?ref=main").expect("resolve"),
             "https://example.test/repo/index.pb?ref=main"
+        );
+    }
+
+    #[test]
+    fn a_bare_pb_file_name_is_used_unchanged() {
+        assert_eq!(
+            resolve_index_url("https://example.test/.pb").expect("resolve"),
+            "https://example.test/.pb"
+        );
+        assert_eq!(
+            resolve_index_url("https://example.test/.pb?ref=main").expect("resolve"),
+            "https://example.test/.pb?ref=main"
         );
     }
 

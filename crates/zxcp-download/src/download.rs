@@ -73,7 +73,7 @@ impl Retry {
 
     /// Returns the configured delays.
     #[must_use]
-    pub fn delays(&self) -> &[Duration] {
+    fn delays(&self) -> &[Duration] {
         &self.delays
     }
 }
@@ -146,17 +146,9 @@ pub struct ChapterFailure {
 /// Persists the state of one Download Job.
 pub trait JobHandle {
     /// Records that the download started in `staging`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a storage error when the state cannot be written.
     fn start(&self, staging: &Path) -> impl Future<Output = Result<(), String>> + Send;
 
     /// Records a completed download with its page counts.
-    ///
-    /// # Errors
-    ///
-    /// Returns a storage error when the state cannot be written.
     fn finish(
         &self,
         staging: &Path,
@@ -165,10 +157,6 @@ pub trait JobHandle {
     ) -> impl Future<Output = Result<(), String>> + Send;
 
     /// Records a failed download with the page counts reached so far.
-    ///
-    /// # Errors
-    ///
-    /// Returns a storage error when the state cannot be written.
     fn fail(
         &self,
         staging: Option<&Path>,

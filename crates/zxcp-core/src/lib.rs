@@ -59,10 +59,6 @@ pub const EXIT_BRIDGE_UNAVAILABLE: i32 = 5;
 /// it falls back to a read-only handle, which flushes fine on Unix. On
 /// Windows that last form still fails to flush, as it did before, so a
 /// read-only target cannot be synced there.
-///
-/// # Errors
-///
-/// Returns the OS error when the file cannot be opened or flushed.
 pub fn sync_file(path: &std::path::Path) -> std::io::Result<()> {
     match std::fs::OpenOptions::new()
         .read(true)
@@ -87,10 +83,6 @@ pub fn sync_file(path: &std::path::Path) -> std::io::Result<()> {
 /// of that file survives a crash.
 ///
 /// Windows has no directory flush, so this is a no-op there.
-///
-/// # Errors
-///
-/// Returns the OS error when the directory cannot be opened or flushed.
 pub fn sync_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {

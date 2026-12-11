@@ -26,7 +26,7 @@ import java.security.MessageDigest
 abstract class HttpSource : CatalogueSource {
     /** Network service shared by online sources. */
     protected open val network: NetworkHelper
-        get() = sharedNetwork()
+        get() = SHARED_NETWORK
 
     /** Base URL of the website, without a trailing slash. */
     abstract val baseUrl: String
@@ -213,7 +213,7 @@ abstract class HttpSource : CatalogueSource {
     }
 
     /** Generates a source id from a name, language, and version. */
-    protected open fun generateId(
+    private fun generateId(
         name: String,
         lang: String,
         versionId: Int,
@@ -248,7 +248,5 @@ abstract class HttpSource : CatalogueSource {
         const val BYTE_MASK = 0xffL
 
         val SHARED_NETWORK: NetworkHelper by lazy { NetworkHelper(Context()) }
-
-        fun sharedNetwork(): NetworkHelper = SHARED_NETWORK
     }
 }

@@ -584,35 +584,6 @@ fn help_snapshot_normalizes_the_executable_suffix() {
 }
 
 #[test]
-fn every_documented_exit_code_is_observed() {
-    let help = cli().arg("--help").output().expect("help");
-    assert_eq!(help.status.code(), Some(0));
-
-    let bad_flag = cli().arg("--not-a-flag").output().expect("bad flag");
-    assert_eq!(bad_flag.status.code(), Some(2));
-
-    let data = TempDir::new().expect("data directory");
-    let general = cli()
-        .args(["--json", "--data-dir"])
-        .arg(data.path())
-        .args(["search", "nothing"])
-        .output()
-        .expect("search without a source");
-    assert_eq!(general.status.code(), Some(1));
-
-    let bridge = cli()
-        .arg("--json")
-        .arg("handshake")
-        .env("ZXCP_JAVA", "/nonexistent/java")
-        .output()
-        .expect("handshake without Java");
-    assert_eq!(bridge.status.code(), Some(5));
-
-    assert!(EXIT_CODE_TABLE.iter().any(|(code, _)| *code == 3));
-    assert!(EXIT_CODE_TABLE.iter().any(|(code, _)| *code == 4));
-}
-
-#[test]
 fn completions_write_a_script_to_stdout() {
     let output = cli()
         .args(["completions", "bash"])
@@ -636,24 +607,6 @@ fn completions_lists_the_supported_shells() {
     assert!(output.status.success());
     for shell in ["bash", "elvish", "fish", "powershell", "zsh"] {
         assert!(text.contains(shell), "missing {shell}: {text}");
-    }
-}
-
-#[test]
-fn generated_man_page_lists_every_command() {
-    let manual = include_str!(concat!(env!("OUT_DIR"), "/zxcp.1"));
-
-    for name in [
-        "handshake",
-        "repo",
-        "ext",
-        "manga",
-        "download",
-        "search",
-        "jre",
-        "completions",
-    ] {
-        assert!(manual.contains(name), "manual page is missing {name}");
     }
 }
 

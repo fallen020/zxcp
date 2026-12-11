@@ -1022,27 +1022,24 @@ pub(crate) async fn run_download(
         Ok(Err(message)) => return Failure::Error.report(stdout, stderr, &message, json),
         Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
     };
-    if let Some(version) = declared
-        .iter()
-        .find(|version| !library_version_supported(version))
-    {
-        return Failure::Error.report(
-            stdout,
-            stderr,
-            &format!("extension library version {version} is not supported"),
-            json,
-        );
-    }
 
     let (sink, mut receiver) = mpsc::channel(NOTIFICATION_QUEUE);
-    let client =
-        match connect_client(factory, declared.first().map(String::as_str), Some(sink)).await {
-            Ok(client) => Arc::new(client),
-            Err(error) => {
-                drain_notifications(&mut receiver, stderr, no_progress);
-                return Failure::BridgeUnavailable.report(stdout, stderr, &error.to_string(), json);
-            }
-        };
+    let client = match connect_client(
+        factory,
+        declared
+            .iter()
+            .find(|v| library_version_supported(v))
+            .map(String::as_str),
+        Some(sink),
+    )
+    .await
+    {
+        Ok(client) => Arc::new(client),
+        Err(error) => {
+            drain_notifications(&mut receiver, stderr, no_progress);
+            return Failure::BridgeUnavailable.report(stdout, stderr, &error.to_string(), json);
+        }
+    };
     let mut closed = false;
     let catalog_result = {
         let catalog_task = source_catalog(Arc::clone(&client), &installed);

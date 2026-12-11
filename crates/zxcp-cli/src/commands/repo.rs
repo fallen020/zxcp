@@ -17,6 +17,13 @@ use crate::{
     output::{Failure, emit_output_to, escape_terminal, failure_for_ext_error, report_ext_error},
 };
 
+fn fingerprint_changed(pinned: &str, actual: &str) -> zxcp_ext::Error {
+    zxcp_ext::Error::FingerprintChanged {
+        pinned: pinned.to_owned(),
+        actual: actual.to_owned(),
+    }
+}
+
 pub(crate) fn run_repo(
     action: RepoCommand,
     json: bool,
@@ -336,10 +343,7 @@ pub(crate) async fn run_repo_update(
                 old,
                 old_sources,
             })) => {
-                let error = zxcp_ext::Error::FingerprintChanged {
-                    pinned: repository.signing_key.clone(),
-                    actual: index.signing_key.clone(),
-                };
+                let error = fingerprint_changed(&repository.signing_key, &index.signing_key);
                 let details = trust_details(&error);
                 let accepted = identity_confirmed(&error, yes, stderr, confirmation).await;
                 if accepted {
@@ -716,12 +720,9 @@ pub(crate) async fn run_repo_add(
         }
     };
     let changed = pinned.as_ref().is_some_and(|pin| pin != &index.signing_key);
-    let added = if changed {
+    let confirm_pin = if changed {
         let pin = pinned.unwrap_or_default();
-        let error = zxcp_ext::Error::FingerprintChanged {
-            pinned: pin.clone(),
-            actual: index.signing_key.clone(),
-        };
+        let error = fingerprint_changed(&pin, &index.signing_key);
         if !identity_confirmed(&error, yes, stderr, confirmation).await {
             return Failure::TrustConfirmationRequired.report_with_details(
                 stdout,
@@ -731,58 +732,40 @@ pub(crate) async fn run_repo_add(
                 &trust_details(&error),
             );
         }
-        let store_database = database.clone();
-        let store_url = index_url.clone();
-        let store_pin = pin.clone();
-        match tokio::task::spawn_blocking(move || {
-            let loaded = finish_loading_repository(&store_url, index)?;
-            let sources = loaded.sources();
-            let extension_count = loaded.extensions.len();
-            let extensions: Vec<ExtensionRecord> =
-                loaded.extensions.iter().map(Into::into).collect();
-            let mut store = Store::open(&store_database)?;
+        Some(pin)
+    } else {
+        None
+    };
+    let store_database = database.clone();
+    let store_url = index_url.clone();
+    let added = match tokio::task::spawn_blocking(move || {
+        let loaded = finish_loading_repository(&store_url, index)?;
+        let sources = loaded.sources();
+        let extension_count = loaded.extensions.len();
+        let extensions: Vec<ExtensionRecord> = loaded.extensions.iter().map(Into::into).collect();
+        let mut store = Store::open(&store_database)?;
+        if let Some(pin) = &confirm_pin {
             store.confirm_key_and_store(
                 &loaded.repository,
                 &sources,
                 &extensions,
                 &loaded.repository.signing_key,
-                &store_pin,
+                pin,
             )?;
-            Ok::<_, zxcp_ext::Error>(AddedRepository {
-                repository: loaded.repository,
-                extension_count,
-                source_count: sources.len(),
-            })
-        })
-        .await
-        {
-            Ok(Ok(added)) => added,
-            Ok(Err(error)) => return report_ext_error(&error, None, json, stdout, stderr),
-            Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
-        }
-    } else {
-        let store_database = database.clone();
-        let store_url = index_url.clone();
-        match tokio::task::spawn_blocking(move || {
-            let loaded = finish_loading_repository(&store_url, index)?;
-            let sources = loaded.sources();
-            let extension_count = loaded.extensions.len();
-            let extensions: Vec<ExtensionRecord> =
-                loaded.extensions.iter().map(Into::into).collect();
-            let mut store = Store::open(&store_database)?;
+        } else {
             store.add_repository_with_extensions(&loaded.repository, &sources, &extensions)?;
-            Ok::<_, zxcp_ext::Error>(AddedRepository {
-                repository: loaded.repository,
-                extension_count,
-                source_count: sources.len(),
-            })
-        })
-        .await
-        {
-            Ok(Ok(added)) => added,
-            Ok(Err(error)) => return report_ext_error(&error, None, json, stdout, stderr),
-            Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
         }
+        Ok::<_, zxcp_ext::Error>(AddedRepository {
+            repository: loaded.repository,
+            extension_count,
+            source_count: sources.len(),
+        })
+    })
+    .await
+    {
+        Ok(Ok(added)) => added,
+        Ok(Err(error)) => return report_ext_error(&error, None, json, stdout, stderr),
+        Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
     };
     let human = format!(
         "added {} ({}) with {} extensions and {} sources; fingerprint {}",

@@ -432,10 +432,10 @@ async fn page_list_with_headers_returns_pages_and_flattened_headers() {
     );
 
     let pages = client
-        .get_page_list(Path::new("/tmp/extension.jar"), "123", "/chapter/1")
+        .get_page_list_with_headers(Path::new("/tmp/extension.jar"), "123", "/chapter/1")
         .await
         .expect("pages are returned without headers");
-    assert_eq!(pages.len(), 1);
+    assert_eq!(pages.pages.len(), 1);
 }
 
 #[tokio::test]
