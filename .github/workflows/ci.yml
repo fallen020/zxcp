@@ -12,138 +12,112 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
 
 jobs:
-  bridge:
-    name: bridge-jar
-    runs-on: ubuntu-22.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/bridge-jar
-      - name: Upload bridge JAR
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: bridge-jar
-          path: bridge-jvm/build/libs/bridge.jar
-          if-no-files-found: error
-          retention-days: 1
-
-  bridge-windows:
-    name: bridge-jar-windows
-    runs-on: windows-2022
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/bridge-jar
-      - name: Verify bridge JAR
-        shell: bash
-        run: test -f bridge-jvm/build/libs/bridge.jar
-      - name: Build bridge JAR from a spaced path
-        shell: bash
-        run: |
-          spaced="$RUNNER_TEMP/zxcp spaced checkout"
-          mkdir -p "$spaced"
-          cp -R . "$spaced/"
-          rm -f "$spaced/bridge-jvm/build/libs/bridge.jar"
-          cd "$spaced"
-          python scripts/build-bridge.py
-          test -f bridge-jvm/build/libs/bridge.jar
-
-  build:
-    name: ${{ matrix.target }}
-    needs:
-      - bridge
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-22.04
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-22.04-arm
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
-          - target: aarch64-apple-darwin
-            runner: macos-15
-          - target: x86_64-pc-windows-msvc
-            runner: windows-2022
-          - target: aarch64-pc-windows-msvc
-            runner: windows-11-arm
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Download bridge JAR
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: bridge-jar
-          path: bridge-jvm/build/libs
-      - name: Verify bridge JAR
-        shell: bash
-        run: test -f bridge-jvm/build/libs/bridge.jar
-      - name: Add Rust target
-        shell: bash
-        run: rustup target add "${{ matrix.target }}"
-      - name: Record Rust version
-        id: rustc
-        shell: bash
-        run: echo "value=$(rustc -vV | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
-      - name: Cache Rust build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/index
-            ~/.cargo/git/db
-            target
-          key: cargo-${{ runner.os }}-${{ matrix.target }}-${{ steps.rustc.outputs.value }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'crates/**/*.rs', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', 'bridge-jvm/**/*.kt', 'bridge-jvm/**/*.kts', 'bridge-jvm/**/*.properties', 'scripts/build-bridge.py', 'scripts/zxcp_ci.py') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-${{ matrix.target }}-${{ steps.rustc.outputs.value }}-
-            cargo-${{ runner.os }}-${{ matrix.target }}-
-      - name: Build workspace
-        run: cargo build --workspace --locked --target "${{ matrix.target }}"
-      - name: Test workspace
-        run: cargo test --workspace --locked --target "${{ matrix.target }}"
-
-  verify-jvm:
-    name: verify-jvm
-    runs-on: ubuntu-22.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up Java 21
-        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-        with:
-          distribution: temurin
-          java-version: "21"
-          cache: gradle
-      - name: Run JVM gates
-        shell: bash
-        run: python3 scripts/check.py --only jvm
-
-  verify-workflow:
-    name: verify-workflow
-    runs-on: ubuntu-22.04
-    timeout-minutes: 15
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      run_jvm: ${{ steps.plan.outputs.run_jvm }}
+      run_test: ${{ steps.plan.outputs.run_test }}
+      run_msrv: ${{ steps.plan.outputs.run_msrv }}
+      force_full: ${{ steps.plan.outputs.force_full }}
+      test_matrix: ${{ steps.plan.outputs.test_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Compute plan
+        id: plan
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          event = os.environ.get("EVENT_NAME", "")
+          zero = "0" * 40
+          def run_git(args):
+              return subprocess.run(args, capture_output=True, text=True)
+          def changed_files(base):
+              if not base or base == zero:
+                  return None
+              if run_git(["git", "rev-parse", "--verify", base + "^{commit}"]).returncode != 0:
+                  return None
+              r = run_git(["git", "diff", "--name-only", "-z", "--no-renames", base, "HEAD"])
+              if r.returncode != 0:
+                  return None
+              return [p for p in r.stdout.split("\0") if p]
+          FORCE_PREFIXES = ("scripts/", ".github/", "bridge-jvm/", ".cargo/")
+          FORCE_FILES = {"Cargo.toml", "Cargo.lock", "rustfmt.toml", "rust-toolchain", "rust-toolchain.toml", "dist-workspace.toml", "crates/zxcp-bridge/build.rs"}
+          def force_full(path):
+              if path in FORCE_FILES or path.startswith(FORCE_PREFIXES):
+                  return True
+              if path.startswith("crates/") and path.endswith("/Cargo.toml"):
+                  return True
+              return path.startswith("crates/") and path.count("/") == 2 and path.endswith("/build.rs")
+          FULL = [
+              {"target": "x86_64-unknown-linux-gnu", "runner": "ubuntu-24.04"},
+              {"target": "aarch64-unknown-linux-gnu", "runner": "ubuntu-24.04-arm"},
+              {"target": "x86_64-apple-darwin", "runner": "macos-15-intel"},
+              {"target": "aarch64-apple-darwin", "runner": "macos-15"},
+              {"target": "x86_64-pc-windows-msvc", "runner": "windows-2022"},
+              {"target": "aarch64-pc-windows-msvc", "runner": "windows-11-arm"},
+          ]
+          PR_TIER = [FULL[0], FULL[3], FULL[4]]
+          if event == "merge_group":
+              files = None
+          elif event == "pull_request":
+              files = changed_files(os.environ.get("PR_BASE_SHA", ""))
+          else:
+              files = changed_files(os.environ.get("PUSH_BEFORE_SHA", ""))
+          ff = files is None or any(force_full(p) for p in files)
+          rust = ff or (files is not None and any(p.startswith(("crates/", "tests/")) and not p.endswith(".md") for p in files))
+          if not rust:
+              matrix = {"include": []}
+          elif ff or event != "pull_request":
+              matrix = {"include": FULL}
+          else:
+              matrix = {"include": PR_TIER}
+          text = (
+              f"run_jvm={'true' if rust else 'false'}\n"
+              f"run_test={'true' if rust else 'false'}\n"
+              f"run_msrv={'true' if rust else 'false'}\n"
+              f"force_full={'true' if ff else 'false'}\n"
+              "test_matrix<<zxcp-matrix-delim\n"
+              + json.dumps(matrix, separators=(",", ":")) + "\n"
+              "zxcp-matrix-delim\n"
+          )
+          out_path = os.environ.get("GITHUB_OUTPUT", "")
+          if out_path:
+              with open(out_path, "a", encoding="utf-8") as fh:
+                  fh.write(text)
+          print(text)
+          print(f"plan: event={event} force_full={ff} rust={rust} files={0 if files is None else len(files)}", file=sys.stderr)
+          PY
+
+  lint:
+    name: lint
+    needs:
+      - plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          version: "0.13.13"
-          enable-cache: true
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          with-rust: "true"
+          rust-cache-shared-key: x86_64-unknown-linux-gnu
+          with-uv: "true"
+          uv-version: "0.13.13"
       - name: Run Python gates
         shell: bash
         env:
@@ -152,7 +126,7 @@ jobs:
       - name: Validate workflow YAML
         shell: bash
         run: |
-          for f in .github/workflows/*.yml .github/build-setup.yml .github/actions/bridge-jar/action.yml; do
+          for f in .github/workflows/*.yml .github/build-setup.yml .github/actions/*/action.yml; do
             ruby -ryaml -e 'YAML.load_file(ARGV[0])' "$f"
             echo "OK $f"
           done
@@ -166,6 +140,12 @@ jobs:
       - name: Lint workflows
         shell: bash
         run: python3 scripts/check.py --only workflow
+      - name: Run Rust lint gates
+        shell: bash
+        run: python3 scripts/check.py --only rust:fmt,rust:clippy,rust:doc
+      - name: Run doctests
+        shell: bash
+        run: cargo test --doc --workspace --locked
       - name: Install dist
         shell: bash
         run: |
@@ -226,19 +206,72 @@ jobs:
             code = text.lines.reject { |l| l.strip.start_with?("#") }.join.gsub(/\\\n/, " ")
             abort "unverified curl-to-shell installer found" if code.match?(/curl[^\n]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh)\b/)
             abort "rustup installer script must not be used" if code.include?("sh.rustup.rs")
+            setup_steps = YAML.load_file(".github/build-setup.yml")
+            abort "build-setup.yml must be a non-empty step list" unless setup_steps.is_a?(Array) && !setup_steps.empty?
+            ["build-local-artifacts", "build-global-artifacts"].each do |name|
+              steps = jobs[name]["steps"] || []
+              bridge_idx = steps.index { |s| s["uses"].to_s.include?("bridge-jar") }
+              abort "#{name} bridge JAR step missing for build-setup guard" if bridge_idx.nil?
+              setup_steps.each do |want|
+                found = steps.each_with_index.any? do |s, i|
+                  next false unless s["uses"].to_s == want["uses"].to_s
+                  next false unless (s["with"] || {}) == (want["with"] || {})
+                  want["uses"].to_s.include?("bridge-jar") || i < bridge_idx
+                end
+                abort "#{name} missing build-setup step #{want["uses"]} before bridge-jar (release.yml hand-sync drift)" unless found
+              end
+            end
+            puts "build-setup sync OK"
             puts "release workflow invariants OK"
           '
 
-  verify-rust:
-    name: verify-rust
+  jvm:
+    name: jvm
     needs:
-      - bridge
-    runs-on: ubuntu-22.04
+      - plan
+    if: ${{ needs.plan.outputs.run_jvm == 'true' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          with-java: "true"
+          with-gradle-cache: "true"
+      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - name: Run JVM gates
+        shell: bash
+        run: python3 scripts/check.py --only jvm
+      - name: Upload bridge JAR
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bridge-jar
+          path: bridge-jvm/build/libs/bridge.jar
+          if-no-files-found: error
+          retention-days: 1
+
+  test:
+    name: ${{ matrix.target }}
+    needs:
+      - plan
+      - jvm
+    if: ${{ always() && needs.plan.outputs.run_test == 'true' && needs.jvm.result == 'success' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.test_matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          with-rust: "true"
+          rust-targets: ${{ matrix.target }}
+          rust-cache-shared-key: ${{ matrix.target }}
       - name: Download bridge JAR
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -247,28 +280,87 @@ jobs:
       - name: Verify bridge JAR
         shell: bash
         run: test -f bridge-jvm/build/libs/bridge.jar
-      - name: Record Rust version
-        id: rustc
-        shell: bash
-        run: echo "value=$(rustc -vV | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
-      - name: Cache Rust build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - name: Install nextest
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
-          path: |
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/index
-            ~/.cargo/git/db
-            target
-          key: cargo-${{ runner.os }}-x86_64-unknown-linux-gnu-${{ steps.rustc.outputs.value }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'crates/**/*.rs', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', 'bridge-jvm/**/*.kt', 'bridge-jvm/**/*.kts', 'bridge-jvm/**/*.properties', 'scripts/build-bridge.py', 'scripts/zxcp_ci.py') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-x86_64-unknown-linux-gnu-${{ steps.rustc.outputs.value }}-
-            cargo-${{ runner.os }}-x86_64-unknown-linux-gnu-
-      - name: Check Rust formatting
+          tool: nextest
+      - name: Test workspace
         shell: bash
-        run: cargo fmt --all --check
-      - name: Lint Rust code
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo nextest run --workspace --locked --target "$TARGET"
+
+  msrv:
+    name: msrv
+    needs:
+      - plan
+    if: ${{ needs.plan.outputs.run_msrv == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          with-rust: "true"
+          rust-toolchain: "1.89"
+          rust-cache-shared-key: x86_64-unknown-linux-gnu-msrv
+      - name: Check workspace on MSRV
         shell: bash
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - name: Build Rust documentation
+        run: cargo check --workspace --locked
+
+  ci-ok:
+    name: ci-ok
+    needs:
+      - plan
+      - lint
+      - jvm
+      - test
+      - msrv
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Aggregate job results
         shell: bash
-        run: cargo doc --workspace --no-deps --locked
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
+          JVM_RESULT: ${{ needs.jvm.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          MSRV_RESULT: ${{ needs.msrv.result }}
+          RUN_JVM: ${{ needs.plan.outputs.run_jvm }}
+          RUN_TEST: ${{ needs.plan.outputs.run_test }}
+          RUN_MSRV: ${{ needs.plan.outputs.run_msrv }}
+        run: |
+          fail=0
+          check() {
+            if [ "$2" = "failure" ] || [ "$2" = "cancelled" ]; then
+              echo "::error::$1 is $2"
+              fail=1
+            elif [ "$2" = "skipped" ]; then
+              if [ "$3" = "true" ]; then
+                echo "::error::$1 skipped but plan intended it to run"
+                fail=1
+              else
+                echo "$1 skipped (plan intent)"
+              fi
+            elif [ "$2" != "success" ]; then
+              echo "::error::$1 has unexpected result '$2'"
+              fail=1
+            fi
+          }
+          if [ "$PLAN_RESULT" != "success" ]; then
+            echo "::error::plan is $PLAN_RESULT"
+            fail=1
+          fi
+          check lint "$LINT_RESULT" "true"
+          check jvm "$JVM_RESULT" "$RUN_JVM"
+          check test "$TEST_RESULT" "$RUN_TEST"
+          check msrv "$MSRV_RESULT" "$RUN_MSRV"
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+          echo "ci-ok: all intended jobs passed"

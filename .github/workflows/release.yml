@@ -187,6 +187,11 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      - name: Setup toolchain
+        uses: "./.github/actions/setup-toolchain"
+        with:
+          with-java: "true"
+          with-gradle-cache: "true"
       - name: "Build bridge JAR"
         uses: "./.github/actions/bridge-jar"
       - name: Install dist
@@ -262,6 +267,11 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      - name: Setup toolchain
+        uses: "./.github/actions/setup-toolchain"
+        with:
+          with-java: "true"
+          with-gradle-cache: "true"
       - uses: "./.github/actions/bridge-jar"
       - name: Install cached dist
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333

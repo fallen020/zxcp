@@ -1,3 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+- name: Setup toolchain
+  uses: ./.github/actions/setup-toolchain
+  with:
+    with-java: "true"
+    with-gradle-cache: "true"
 - name: Build bridge JAR
   uses: ./.github/actions/bridge-jar

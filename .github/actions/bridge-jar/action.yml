@@ -1,16 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 name: Build bridge JAR
-description: Set up Java and build the bridge JAR
+description: Build the bridge JAR (assumes a JDK is already installed, for example via setup-toolchain)
 
 runs:
   using: composite
   steps:
-    - name: Set up Java
-      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-      with:
-        distribution: temurin
-        java-version: "21"
-        cache: gradle
     - name: Build bridge JAR
       shell: bash
       run: |
