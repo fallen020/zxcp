@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Setup toolchain
+description: Install Rust (optional target/cache), Java 21 (optional Gradle cache) and uv
+
+inputs:
+  with-rust:
+    description: Install/select the Rust toolchain with rustup
+    required: false
+    default: "false"
+  rust-toolchain:
+    description: Rust toolchain to select (for example "stable" or "1.89")
+    required: false
+    default: "stable"
+  rust-targets:
+    description: Space-separated rustup targets to add
+    required: false
+    default: ""
+  with-rust-cache:
+    description: Cache the Rust build with Swatinem/rust-cache
+    required: false
+    default: "true"
+  rust-cache-shared-key:
+    description: Swatinem shared cache key, stable over jobs (pass the target triple to share per target)
+    required: false
+    default: ""
+  with-java:
+    description: Install a JDK with setup-java (Temurin by default)
+    required: false
+    default: "false"
+  java-version:
+    description: JDK major version for setup-java; the JVM gate requires exactly 21
+    required: false
+    default: "21"
+  with-gradle-cache:
+    description: Save/restore Gradle state with setup-gradle (requires with-java)
+    required: false
+    default: "false"
+  with-uv:
+    description: Install uv with setup-uv
+    required: false
+    default: "false"
+  uv-version:
+    description: uv version to install
+    required: false
+    default: "0.13.13"
+
+runs:
+  using: composite
+  steps:
+    - name: Select Rust toolchain
+      if: ${{ inputs.with-rust == 'true' }}
+      shell: bash
+      env:
+        RUST_TOOLCHAIN: ${{ inputs.rust-toolchain }}
+        RUST_TARGETS: ${{ inputs.rust-targets }}
+      run: |
+        rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+        rustup default "$RUST_TOOLCHAIN"
+        if [ -n "$RUST_TARGETS" ]; then
+          # Word splitting is intentional: targets is a space-separated list from the workflow.
+          # shellcheck disable=SC2086
+          rustup target add $RUST_TARGETS
+        fi
+    - name: Cache Rust build
+      if: ${{ inputs.with-rust == 'true' && inputs.with-rust-cache == 'true' }}
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        shared-key: ${{ inputs.rust-cache-shared-key }}
+        key: ${{ hashFiles('bridge-jvm/**/*.kt', 'bridge-jvm/**/*.kts', 'bridge-jvm/**/*.properties', 'scripts/build-bridge.py', 'scripts/zxcp_ci.py') }}
+        add-job-id-key: "false"
+        cache-on-failure: "true"
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+    - name: Set up Java
+      if: ${{ inputs.with-java == 'true' }}
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+      with:
+        distribution: temurin
+        java-version: ${{ inputs.java-version }}
+    - name: Set up Gradle
+      if: ${{ inputs.with-java == 'true' && inputs.with-gradle-cache == 'true' }}
+      uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      with:
+        cache-provider: basic
+        cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+    - name: Set up uv
+      if: ${{ inputs.with-uv == 'true' }}
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        version: ${{ inputs.uv-version }}
+        enable-cache: "true"
+        save-cache: ${{ github.ref == 'refs/heads/main' }}

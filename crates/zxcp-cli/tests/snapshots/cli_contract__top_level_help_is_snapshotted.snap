@@ -1,0 +1,50 @@
+---
+source: crates/zxcp-cli/tests/cli_contract.rs
+assertion_line: 553
+expression: normalize_help_for_snapshot(text)
+---
+CLI downloader for comics. Bridge requests time out after 120 seconds and Java version probes time out after 10 seconds. Exit codes: 0 success, 1 general error, 2 usage error, 3 partial download (mixed outcome), 4 confirmation required, 5 bridge unavailable or incompatible. Relative --config and --data-dir paths resolve against the current working directory.
+
+Usage: zxcp [OPTIONS] <COMMAND>
+
+Commands:
+  handshake    Check that the source runtime is available
+  repo         Manage configured repositories
+  ext          Browse the extensions published by stored repositories
+  manga        Read the details and chapters of one series
+  download     Download queued Chapters into CBZ archives
+  search       Search installed Sources for Series matching a query
+  jre          Manage a runtime installed by the CLI
+  completions  Generate a shell completion script
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+      --json
+          Print results as JSON
+
+      --data-dir <DIR>
+          Directory that holds configuration, state, and managed runtimes
+
+      --yes
+          Approve all prompts without asking
+
+  -q, --quiet
+          Print only essential messages
+
+  -v, --verbose...
+          Increase tracing verbosity; repeat up to three times
+
+      --no-color
+          Disable colored output
+
+      --no-progress
+          Suppress progress notices
+
+      --config <FILE>
+          Read settings from this JSON file; an explicit --data-dir overrides its data_dir and the file is still validated
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version

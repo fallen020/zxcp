@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[project]
+name = "zxcp-scripts"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 99
+
+[dependency-groups]
+dev = [
+    "ruff==0.17.6",
+]

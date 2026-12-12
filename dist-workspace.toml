@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[workspace]
+members = ["cargo:."]
+
+# Distribute only the CLI package. Dist reads this allowlist from the
+# [workspace] table in this file; a packages key under [dist] is ignored.
+packages = ["zxcp-cli"]
+
+# Config for 'dist'
+[dist]
+# The preferred dist version to use in CI (Cargo.toml SemVer syntax)
+cargo-dist-version = "0.34.0"
+# CI backends to support
+ci = "github"
+# Only v-prefixed release tags trigger the release workflow
+tag-namespace = "v"
+# The installers to generate for each app
+installers = []
+# Target platforms to build apps for (Rust target-triple syntax)
+targets = ["aarch64-apple-darwin", "aarch64-pc-windows-msvc", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+# Generate a SHA-256 checksum file for every archive
+checksum = "sha256"
+# pr-run-mode stays unset. The default plan-only mode keeps PR release
+# validation. The owner did not approve disabling PR release validation.
+# Steps inserted into each release build job before packaging
+github-build-setup = "../build-setup.yml"
+allow-dirty = ["ci"]
+
+[dist.github-action-commits]
+"actions/checkout" = "d23441a48e516b6c34aea4fa41551a30e30af803"
+"actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+"actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333"
+
+[dist.github-custom-runners]
+aarch64-pc-windows-msvc = "windows-11-arm"
+
+# Attach the bridge JAR as a separate release artifact
+[[dist.extra-artifacts]]
+artifacts = ["bridge-jvm/build/libs/bridge.jar"]
+build = ["python3", "scripts/build-bridge.py"]

@@ -1,0 +1,13 @@
+---
+source: crates/zxcp-cli/tests/cli_contract.rs
+assertion_line: 545
+expression: FAILURE_CODES
+---
+[
+    "error",
+    "usage",
+    "partial_download",
+    "trust_confirmation_required",
+    "bridge_unavailable",
+    "confirmation_required",
+]

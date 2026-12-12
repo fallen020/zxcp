@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Java candidate resolution observed through the public resolver.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+use tempfile::TempDir;
+use zxcp_bridge::{
+    JAVA_PROBE_TIMEOUT, JavaError, JavaSources, VersionProbe, java_major_version, resolve_java,
+};
+
+struct FakeProbe {
+    versions: Vec<(PathBuf, String)>,
+    seen: Mutex<Vec<PathBuf>>,
+}
+
+impl FakeProbe {
+    fn new(versions: &[(&Path, &str)]) -> Self {
+        Self {
+            versions: versions
+                .iter()
+                .map(|(path, version)| (path.to_path_buf(), (*version).to_owned()))
+                .collect(),
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn seen(&self) -> Vec<PathBuf> {
+        self.seen.lock().expect("probe history").clone()
+    }
+}
+
+impl VersionProbe for FakeProbe {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the probe trait declares an async method and the fake must match its signature"
+    )]
+    async fn version(&self, java: &Path) -> Result<String, JavaError> {
+        self.seen
+            .lock()
+            .expect("probe history")
+            .push(java.to_path_buf());
+        self.versions
+            .iter()
+            .find(|(path, _)| path == java)
+            .map(|(_, version)| version.clone())
+            .ok_or_else(|| JavaError::ProbeFailed {
+                path: java.to_path_buf(),
+                message: "no fake response".to_owned(),
+            })
+    }
+}
+
+fn sources(
+    override_java: Option<&Path>,
+    home: Option<&Path>,
+    path_dirs: &[&Path],
+    data_dir: &Path,
+) -> JavaSources {
+    JavaSources::new(
+        override_java.map(|path| path.as_os_str().to_owned()),
+        home.map(|path| path.as_os_str().to_owned()),
+        Some(std::env::join_paths(path_dirs.iter().map(|path| path.as_os_str())).expect("PATH")),
+        data_dir,
+    )
+}
+
+fn java_name() -> &'static str {
+    if cfg!(windows) { "java.exe" } else { "java" }
+}
+
+// Fake roots live under the test data directory, inheriting its
+// absoluteness: a TempDir path is absolute on every platform, unlike a
+// Unix-style rooted path on Windows.
+fn fake_override_java(data_dir: &Path) -> PathBuf {
+    data_dir.join("override").join("bin").join(java_name())
+}
+
+fn fake_java_home(data_dir: &Path) -> PathBuf {
+    data_dir.join("jdk-21")
+}
+
+fn fake_path_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("usr").join("bin")
+}
+
+fn write_manifest(data_dir: &Path, directory: &str) {
+    let jre_dir = data_dir.join("jre");
+    std::fs::create_dir_all(&jre_dir).expect("create jre directory");
+    let manifest = serde_json::json!({
+        "version": "jdk-21.0.13+11",
+        "directory": directory,
+        "os": "linux",
+        "arch": "x64",
+    });
+    std::fs::write(
+        jre_dir.join("manifest.json"),
+        serde_json::to_vec(&manifest).expect("serialize manifest"),
+    )
+    .expect("write manifest");
+}
+
+#[test]
+fn java_major_version_reads_a_modern_version() {
+    assert_eq!(
+        java_major_version("openjdk version \"21.0.13\" 2026-11-18"),
+        Some(21)
+    );
+}
+
+#[test]
+fn java_major_version_reads_a_legacy_version() {
+    assert_eq!(java_major_version("java version \"1.8.0_301\""), Some(8));
+}
+
+#[test]
+fn java_major_version_rejects_unparsable_output() {
+    assert_eq!(java_major_version("java is not installed"), None);
+}
+
+#[tokio::test]
+async fn explicit_java_override_wins() {
+    let data_dir = TempDir::new().expect("data directory");
+    let override_java = fake_override_java(data_dir.path());
+    let home = fake_java_home(data_dir.path());
+    let usr_bin = fake_path_dir(data_dir.path());
+    let sources = sources(
+        Some(&override_java),
+        Some(&home),
+        &[usr_bin.as_path()],
+        data_dir.path(),
+    );
+    let probe = FakeProbe::new(&[
+        (&override_java, "openjdk version \"22.0.1\""),
+        (
+            &home.join("bin").join(java_name()),
+            "openjdk version \"21.0.13\"",
+        ),
+        (&usr_bin.join(java_name()), "openjdk version \"21.0.13\""),
+    ]);
+
+    assert_eq!(
+        resolve_java(&sources, &probe).await.expect("resolve java"),
+        override_java
+    );
+}
+
+#[tokio::test]
+async fn java_home_wins_when_no_override_is_set() {
+    let data_dir = TempDir::new().expect("data directory");
+    let home = fake_java_home(data_dir.path());
+    let usr_bin = fake_path_dir(data_dir.path());
+    let home_java = home.join("bin").join(java_name());
+    let path_java = usr_bin.join(java_name());
+    let sources = sources(None, Some(&home), &[usr_bin.as_path()], data_dir.path());
+    let probe = FakeProbe::new(&[
+        (&home_java, "openjdk version \"21.0.13\""),
+        (&path_java, "openjdk version \"21.0.13\""),
+    ]);
+
+    assert_eq!(
+        resolve_java(&sources, &probe).await.expect("resolve java"),
+        home_java
+    );
+}
+
+#[tokio::test]
+async fn managed_java_wins_over_path() {
+    let data_dir = TempDir::new().expect("data directory");
+    write_manifest(data_dir.path(), "jdk-21.0.13_11");
+    let managed = data_dir
+        .path()
+        .join("jre/jdk-21.0.13_11/bin")
+        .join(java_name());
+    let usr_bin = fake_path_dir(data_dir.path());
+    let path_java = usr_bin.join(java_name());
+    let sources = sources(None, None, &[usr_bin.as_path()], data_dir.path());
+    let probe = FakeProbe::new(&[
+        (&managed, "openjdk version \"21.0.13\""),
+        (&path_java, "openjdk version \"21.0.13\""),
+    ]);
+
+    assert_eq!(
+        resolve_java(&sources, &probe).await.expect("resolve java"),
+        managed
+    );
+}
+
+#[tokio::test]
+async fn path_java_is_the_last_resort() {
+    let data_dir = TempDir::new().expect("data directory");
+    let usr_bin = fake_path_dir(data_dir.path());
+    let path_java = usr_bin.join(java_name());
+    let sources = sources(None, None, &[usr_bin.as_path()], data_dir.path());
+    let probe = FakeProbe::new(&[(&path_java, "openjdk version \"21.0.13\"")]);
+
+    assert_eq!(
+        resolve_java(&sources, &probe).await.expect("resolve java"),
+        path_java
+    );
+}
+
+#[tokio::test]
+async fn explicit_java_below_21_is_rejected_without_fallback() {
+    let data_dir = TempDir::new().expect("data directory");
+    let old_java = fake_override_java(data_dir.path());
+    let home = fake_java_home(data_dir.path());
+    let usr_bin = fake_path_dir(data_dir.path());
+    let home_java = home.join("bin").join(java_name());
+    let path_java = usr_bin.join(java_name());
+    let sources = sources(
+        Some(&old_java),
+        Some(&home),
+        &[usr_bin.as_path()],
+        data_dir.path(),
+    );
+    let probe = FakeProbe::new(&[
+        (&old_java, "openjdk version \"17.0.9\""),
+        (&home_java, "openjdk version \"21.0.13\""),
+        (&path_java, "openjdk version \"25.0.1\""),
+    ]);
+
+    assert!(matches!(
+        resolve_java(&sources, &probe)
+            .await
+            .expect_err("old override is refused"),
+        JavaError::Unsupported { version: 17, .. }
+    ));
+}
+
+#[tokio::test]
+async fn every_candidate_is_probed_before_reporting_no_suitable_java() {
+    let data_dir = TempDir::new().expect("data directory");
+    write_manifest(data_dir.path(), "jdk-17");
+    let managed = data_dir.path().join("jre/jdk-17/bin").join(java_name());
+    let usr_bin = fake_path_dir(data_dir.path());
+    let path_java = usr_bin.join(java_name());
+    let sources = sources(None, None, &[usr_bin.as_path()], data_dir.path());
+    let probe = FakeProbe::new(&[
+        (&managed, "openjdk version \"17.0.9\""),
+        (&path_java, "java version \"1.8.0_301\""),
+    ]);
+
+    let error = resolve_java(&sources, &probe)
+        .await
+        .expect_err("all candidates are old");
+    assert_eq!(probe.seen(), vec![managed.clone(), path_java.clone()]);
+    assert!(error.to_string().contains("17"));
+    assert!(error.to_string().contains('8'));
+}
+
+#[tokio::test]
+async fn unparsable_version_is_rejected() {
+    let data_dir = TempDir::new().expect("data directory");
+    let override_java = fake_override_java(data_dir.path());
+    let sources = sources(Some(&override_java), None, &[], data_dir.path());
+    let probe = FakeProbe::new(&[(&override_java, "not a version")]);
+
+    assert!(matches!(
+        resolve_java(&sources, &probe)
+            .await
+            .expect_err("unparsable output is refused"),
+        JavaError::Unparsable { .. }
+    ));
+}
+
+#[test]
+fn empty_environment_values_are_treated_as_unset() {
+    let data_dir = TempDir::new().expect("data directory");
+    let usr_bin = fake_path_dir(data_dir.path());
+    let sources = JavaSources::new(
+        Some(std::ffi::OsString::from("")),
+        Some(std::ffi::OsString::from("")),
+        Some(usr_bin.as_os_str().to_owned()),
+        data_dir.path(),
+    );
+
+    let paths: Vec<_> = sources
+        .candidates
+        .iter()
+        .map(|candidate| candidate.path.clone())
+        .collect();
+    assert_eq!(paths, vec![usr_bin.join(java_name())]);
+}
+
+#[test]
+fn a_relative_java_home_is_not_a_candidate() {
+    let data_dir = TempDir::new().expect("data directory");
+    let usr_bin = fake_path_dir(data_dir.path());
+    let sources = JavaSources::new(
+        None,
+        Some("relative/jdk".into()),
+        Some(usr_bin.as_os_str().to_owned()),
+        data_dir.path(),
+    );
+
+    assert!(
+        sources
+            .candidates
+            .iter()
+            .all(|candidate| candidate.path.is_absolute()),
+        "candidates: {:?}",
+        sources.candidates
+    );
+    assert!(
+        sources
+            .candidates
+            .iter()
+            .any(|candidate| candidate.path == usr_bin.join(java_name()))
+    );
+}
+
+#[test]
+fn probe_and_request_timeout_defaults_are_the_documented_values() {
+    assert_eq!(JAVA_PROBE_TIMEOUT, std::time::Duration::from_secs(10));
+    assert_eq!(
+        zxcp_bridge::BRIDGE_REQUEST_TIMEOUT,
+        std::time::Duration::from_secs(120)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_probe_times_out_on_a_hung_candidate() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new().expect("script directory");
+    let script = directory.path().join("java");
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").expect("write fake java");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake java executable");
+    let probe = zxcp_bridge::CommandProbe::new(std::time::Duration::from_millis(200));
+
+    let started = std::time::Instant::now();
+    let error = probe
+        .version(&script)
+        .await
+        .expect_err("hung probe times out");
+
+    assert!(matches!(error, JavaError::Timeout { .. }), "error: {error}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "probe took {:?}",
+        started.elapsed()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_probe_keeps_the_error_detail_of_a_failed_candidate() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new().expect("script directory");
+    let script = directory.path().join("java");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho 'error: boom detail' >&2\nexit 1\n",
+    )
+    .expect("write fake java");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake java executable");
+
+    let error = zxcp_bridge::CommandProbe::default()
+        .version(&script)
+        .await
+        .expect_err("failed candidate reports its output");
+
+    assert!(
+        matches!(&error, JavaError::ProbeFailed { message, .. } if message.contains("boom detail")),
+        "error: {error}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_probe_drains_past_the_output_cap_without_stalling() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new().expect("script directory");
+    let script = directory.path().join("java");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nhead -c 2097152 /dev/zero >&2\necho 'openjdk version \"21.0.13\"' >&2\n",
+    )
+    .expect("write fake java");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake java executable");
+
+    let started = std::time::Instant::now();
+    let sources = zxcp_bridge::JavaSources::new(
+        Some(script.as_os_str().to_owned()),
+        None,
+        None,
+        directory.path(),
+    );
+    let error = resolve_java(&sources, &zxcp_bridge::CommandProbe::default())
+        .await
+        .expect_err("the version banner past the cap is not retained");
+
+    assert!(
+        matches!(error, JavaError::Unparsable { .. }),
+        "error: {error}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "probe took {:?} (drain stalled on the cap)",
+        started.elapsed()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_probe_runs_java_with_version_flag() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new().expect("script directory");
+    let script = directory.path().join("java");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\n[ \"$1\" = \"-version\" ] || exit 2\necho 'openjdk version \"21.0.13\"' >&2\n",
+    )
+    .expect("write fake java");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake java executable");
+
+    let output = zxcp_bridge::CommandProbe::default()
+        .version(&script)
+        .await
+        .expect("fake java runs");
+
+    assert_eq!(java_major_version(&output), Some(21));
+}

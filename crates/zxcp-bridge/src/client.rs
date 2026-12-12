@@ -1,0 +1,907 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The strict JSON-RPC 2.0 subset spoken with the JVM bridge.
+
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncWrite, AsyncWriteExt},
+    sync::{Mutex, mpsc, oneshot},
+    task::JoinHandle,
+};
+use zxcp_core::{PROTOCOL_VERSION, SUPPORTED_EXTENSION_LIB_VERSIONS};
+
+use serde::Deserialize;
+
+use crate::{
+    error::BridgeError,
+    frame::FrameReader,
+    process::BoxedTransport,
+    source::{
+        FilterDefinition, MangasPage, Page, PageList, PreferenceScreenInfo, SearchFilter,
+        SeriesUpdate, SourceInfo,
+    },
+};
+
+/// Page list wire form. Older bridges return a bare array. Newer bridges
+/// return an object carrying pages and headers.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PageListWire {
+    WithHeaders(PageList),
+    Pages(Vec<Page>),
+}
+
+type PendingSender = oneshot::Sender<Result<Value, BridgeError>>;
+
+/// Waiting requests plus the terminal error once the reader has stopped.
+/// Both are checked and updated under one lock so a request can never be
+/// inserted after the reader has drained the waiters.
+struct PendingState {
+    waiting: HashMap<u64, PendingSender>,
+    terminal: Option<BridgeError>,
+}
+
+type Pending = Arc<std::sync::Mutex<PendingState>>;
+type PendingGuard<'a> = std::sync::MutexGuard<'a, PendingState>;
+
+type ClientWriter = Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>;
+
+/// How long any single bridge request may take, including writing its frame.
+pub const BRIDGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Best-effort budget for a cancellation write after a timeout or drop.
+const CANCEL_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Plain labels for timeout messages, keyed by wire method name.
+fn operation_label(method: &str) -> String {
+    match method {
+        "initialize" => "handshake",
+        "verifyJar" => "verify JAR",
+        "source.list" => "list sources",
+        "getPopularManga" => "popular manga",
+        "getLatestUpdates" => "latest updates",
+        "getSearchManga" => "search",
+        "getMangaUpdate" => "series details",
+        "getPageList" => "page list",
+        "getFilterList" => "filter definitions",
+        "getImageUrl" => "image URL",
+        "getPreferenceScreen" => "preference screen",
+        "getPreferences" => "preference values",
+        "setPreference" => "store preference",
+        other => other,
+    }
+    .to_owned()
+}
+
+async fn write_bytes(writer: &ClientWriter, bytes: &[u8]) -> Result<(), BridgeError> {
+    let mut writer = writer.lock().await;
+    writer
+        .write_all(bytes)
+        .await
+        .map_err(|error| write_failure(&error))?;
+    writer.flush().await.map_err(|error| write_failure(&error))
+}
+
+/// Removes a pending entry when the owning request future is dropped, and
+/// asks the bridge to cancel the request while it may still be running.
+/// Disarmed on every handled completion path.
+struct RequestGuard {
+    pending: Pending,
+    writer: ClientWriter,
+    id: u64,
+    armed: bool,
+}
+
+impl RequestGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.pending.lock() {
+            state.waiting.remove(&self.id);
+        }
+        if self.armed
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let writer = Arc::clone(&self.writer);
+            let frame = json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": self.id } });
+            if let Ok(mut bytes) = serde_json::to_vec(&frame) {
+                bytes.push(b'\n');
+                handle.spawn(async move {
+                    let _ =
+                        tokio::time::timeout(CANCEL_WRITE_TIMEOUT, write_bytes(&writer, &bytes))
+                            .await;
+                });
+            }
+        }
+    }
+}
+
+/// The result of a successful `initialize` exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handshake {
+    /// The ZXCP Protocol Version both sides agreed on.
+    pub protocol_version: u32,
+    /// The version reported by the bridge.
+    pub bridge_version: String,
+    /// Extension Library Versions the bridge says it supports.
+    pub extension_lib_versions: Vec<u32>,
+}
+
+/// A JSON-RPC notification, which has no id and expects no response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notification {
+    /// The notification method, such as `progress` or `log`.
+    pub method: String,
+    /// The notification parameters.
+    pub params: Value,
+}
+
+/// A client talking JSON-RPC frames over a byte transport.
+pub struct BridgeClient {
+    next_id: AtomicU64,
+    pending: Pending,
+    writer: Option<ClientWriter>,
+    reader: Option<JoinHandle<Result<(), BridgeError>>>,
+    request_timeout: Duration,
+}
+
+impl BridgeClient {
+    /// Creates a client on top of a transport, forwarding notifications to `sink` when given.
+    ///
+    /// Every request is bounded by [`BRIDGE_REQUEST_TIMEOUT`].
+    #[must_use]
+    pub fn new(transport: BoxedTransport, sink: Option<mpsc::Sender<Notification>>) -> Self {
+        Self::with_request_timeout(transport, sink, BRIDGE_REQUEST_TIMEOUT)
+    }
+
+    /// Creates a client with a shorter request budget than the default, for
+    /// tests and embedders proving timeout behavior.
+    #[must_use]
+    pub fn with_request_timeout(
+        transport: BoxedTransport,
+        sink: Option<mpsc::Sender<Notification>>,
+        request_timeout: Duration,
+    ) -> Self {
+        let (read, write) = tokio::io::split(transport);
+        let pending: Pending = Arc::new(std::sync::Mutex::new(PendingState {
+            waiting: HashMap::new(),
+            terminal: None,
+        }));
+        let reader_pending = Arc::clone(&pending);
+        let reader = tokio::spawn(async move {
+            let mut frames = FrameReader::new(read);
+            loop {
+                let frame = match frames.next_frame().await {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        fail_pending(&reader_pending, &error);
+                        return Err(error);
+                    }
+                };
+                let message: Value = match serde_json::from_slice(&frame) {
+                    Ok(message) => message,
+                    Err(error) => {
+                        let error =
+                            BridgeError::Protocol(format!("invalid JSON-RPC frame: {error}"));
+                        fail_pending(&reader_pending, &error);
+                        return Err(error);
+                    }
+                };
+                if let Err(error) = dispatch(&message, &reader_pending, sink.as_ref()) {
+                    fail_pending(&reader_pending, &error);
+                    return Err(error);
+                }
+            }
+        });
+
+        Self {
+            next_id: AtomicU64::new(1),
+            pending,
+            writer: Some(Arc::new(Mutex::new(
+                Box::new(write) as Box<dyn AsyncWrite + Send + Unpin>
+            ))),
+            reader: Some(reader),
+            request_timeout,
+        }
+    }
+
+    /// Reserves and returns the next request id.
+    pub fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Negotiates the protocol version and supported Extension Library Versions.
+    ///
+    /// # Errors
+    ///
+    /// Returns a handshake error on a version mismatch or a transport error on a failed request.
+    pub async fn initialize(&mut self) -> Result<Handshake, BridgeError> {
+        self.initialize_with(None).await
+    }
+
+    /// Negotiates the protocol version and checks `extension_lib` when one is declared.
+    ///
+    /// # Errors
+    ///
+    /// Returns a handshake error when the bridge rejects the declared library version.
+    pub async fn initialize_with(
+        &mut self,
+        extension_lib: Option<&str>,
+    ) -> Result<Handshake, BridgeError> {
+        let id = self.next_id();
+        let params = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "clientVersion": env!("CARGO_PKG_VERSION"),
+            "extensionLib": extension_lib,
+        });
+        let response = self
+            .request_with_id(id, "initialize", params)
+            .await
+            .map_err(|error| match error {
+                BridgeError::Rejected { code, message } => BridgeError::Handshake(format!(
+                    "bridge rejected initialize with error {code}: {message}"
+                )),
+                other => other,
+            })?;
+        let result = response.as_object().ok_or_else(|| {
+            BridgeError::Handshake("initialize response has no result object".to_owned())
+        })?;
+
+        let reported = result
+            .get("protocolVersion")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| {
+                BridgeError::Handshake("initialize response has no protocolVersion".to_owned())
+            })?;
+        let bridge_version = result
+            .get("bridgeVersion")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                BridgeError::Handshake("initialize response has no bridgeVersion".to_owned())
+            })?
+            .to_owned();
+        let extension_lib_versions = result
+            .get("extensionLibVersions")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                BridgeError::Handshake("initialize response has no extensionLibVersions".to_owned())
+            })?
+            .iter()
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|number| u32::try_from(number).ok())
+                    .ok_or_else(|| {
+                        BridgeError::Handshake("invalid extensionLibVersions entry".to_owned())
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        if reported != PROTOCOL_VERSION {
+            return Err(BridgeError::Handshake(format!(
+                "protocol version mismatch: CLI uses {PROTOCOL_VERSION}, bridge reports {reported}"
+            )));
+        }
+        if !extension_lib_versions
+            .iter()
+            .any(|version| SUPPORTED_EXTENSION_LIB_VERSIONS.contains(version))
+        {
+            return Err(BridgeError::Handshake(format!(
+                "unsupported extension library versions: bridge supports {extension_lib_versions:?}, \
+                 CLI supports {SUPPORTED_EXTENSION_LIB_VERSIONS:?}"
+            )));
+        }
+
+        Ok(Handshake {
+            protocol_version: reported,
+            bridge_version,
+            extension_lib_versions,
+        })
+    }
+
+    /// Asks the bridge to verify every signer of the JAR at `path`.
+    ///
+    /// The response carries one SHA-256 signer fingerprint per verified signer. An unsigned JAR
+    /// has an empty list.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error or a protocol error when the response has no digest array.
+    pub async fn verify_jar(&self, path: &Path) -> Result<Vec<String>, BridgeError> {
+        let response = self
+            .request_with_id(
+                self.next_id(),
+                "verifyJar",
+                json!({ "jarPath": path.to_string_lossy() }),
+            )
+            .await?;
+        let result = response.as_object().ok_or_else(|| {
+            BridgeError::Protocol("verifyJar response has no result object".to_owned())
+        })?;
+        let digests = result
+            .get("signerDigests")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                BridgeError::Protocol("verifyJar response has no signerDigests array".to_owned())
+            })?;
+        digests
+            .iter()
+            .map(|digest| {
+                digest.as_str().map(str::to_owned).ok_or_else(|| {
+                    BridgeError::Protocol(
+                        "verifyJar response has a non-string signer digest".to_owned(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Lists the Sources provided by the Extension at `path`.
+    pub async fn list_sources(&self, path: &Path) -> Result<Vec<SourceInfo>, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct SourcesResult {
+            sources: Vec<SourceInfo>,
+        }
+        let result: SourcesResult = self
+            .request_typed("source.list", json!({ "jarPath": path.to_string_lossy() }))
+            .await?;
+        Ok(result.sources)
+    }
+
+    /// Requests the first page of popular Series from one Source.
+    pub async fn get_popular_manga(
+        &self,
+        path: &Path,
+        source_id: &str,
+        page: i32,
+    ) -> Result<MangasPage, BridgeError> {
+        self.request_typed(
+            "getPopularManga",
+            json!({
+                "jarPath": path.to_string_lossy(),
+                "sourceId": source_id,
+                "page": page,
+            }),
+        )
+        .await
+    }
+
+    /// Requests the first page of latest updates from one Source.
+    ///
+    /// # Errors
+    ///
+    /// Returns the host's error when the Source does not support latest updates.
+    pub async fn get_latest_updates(
+        &self,
+        path: &Path,
+        source_id: &str,
+        page: i32,
+    ) -> Result<MangasPage, BridgeError> {
+        self.request_typed(
+            "getLatestUpdates",
+            json!({
+                "jarPath": path.to_string_lossy(),
+                "sourceId": source_id,
+                "page": page,
+            }),
+        )
+        .await
+    }
+
+    /// Searches one Source for Series matching `query` with the given filter values.
+    pub async fn get_search_manga(
+        &self,
+        path: &Path,
+        source_id: &str,
+        page: i32,
+        query: &str,
+        filters: &[SearchFilter],
+    ) -> Result<MangasPage, BridgeError> {
+        self.request_typed(
+            "getSearchManga",
+            json!({
+                "jarPath": path.to_string_lossy(),
+                "sourceId": source_id,
+                "page": page,
+                "query": query,
+                "filters": filters,
+            }),
+        )
+        .await
+    }
+
+    /// Requests Series details and Chapters in one call.
+    pub async fn get_manga_update(
+        &self,
+        path: &Path,
+        source_id: &str,
+        url: &str,
+    ) -> Result<SeriesUpdate, BridgeError> {
+        self.request_typed(
+            "getMangaUpdate",
+            json!({
+                "jarPath": path.to_string_lossy(),
+                "sourceId": source_id,
+                "url": url,
+            }),
+        )
+        .await
+    }
+
+    /// Requests the Pages of one Chapter with the source request headers.
+    ///
+    /// Bridges that return a bare page array yield empty headers.
+    pub async fn get_page_list_with_headers(
+        &self,
+        path: &Path,
+        source_id: &str,
+        url: &str,
+    ) -> Result<PageList, BridgeError> {
+        let wire: PageListWire = self
+            .request_typed(
+                "getPageList",
+                json!({
+                    "jarPath": path.to_string_lossy(),
+                    "sourceId": source_id,
+                    "url": url,
+                }),
+            )
+            .await?;
+        Ok(match wire {
+            PageListWire::WithHeaders(list) => list,
+            PageListWire::Pages(pages) => PageList {
+                pages,
+                headers: std::collections::BTreeMap::new(),
+            },
+        })
+    }
+
+    /// Requests the filter definitions published by one Source.
+    pub async fn get_filter_list(
+        &self,
+        path: &Path,
+        source_id: &str,
+    ) -> Result<Vec<FilterDefinition>, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct FiltersResult {
+            filters: Vec<FilterDefinition>,
+        }
+        let result: FiltersResult = self
+            .request_typed(
+                "getFilterList",
+                json!({
+                    "jarPath": path.to_string_lossy(),
+                    "sourceId": source_id,
+                }),
+            )
+            .await?;
+        Ok(result.filters)
+    }
+
+    /// Asks one Source to resolve the image URL of one Page.
+    ///
+    /// Returns an empty string when the extension supplies no override.
+    pub async fn get_image_url(
+        &self,
+        path: &Path,
+        source_id: &str,
+        page: &Page,
+    ) -> Result<String, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct ImageUrlResult {
+            #[serde(rename = "imageUrl")]
+            image_url: String,
+        }
+        let result: ImageUrlResult = self
+            .request_typed(
+                "getImageUrl",
+                json!({
+                    "jarPath": path.to_string_lossy(),
+                    "sourceId": source_id,
+                    "url": page.url,
+                    "index": page.index,
+                    "imageUrl": page.image_url,
+                }),
+            )
+            .await?;
+        Ok(result.image_url)
+    }
+
+    /// Requests the recorded preference screen of one Source.
+    pub async fn get_preference_screen(
+        &self,
+        path: &Path,
+        source_id: &str,
+    ) -> Result<PreferenceScreenInfo, BridgeError> {
+        self.request_typed(
+            "getPreferenceScreen",
+            json!({
+                "jarPath": path.to_string_lossy(),
+                "sourceId": source_id,
+            }),
+        )
+        .await
+    }
+
+    /// Returns the stored preference values of one Source package.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport or protocol error when the host fails.
+    pub async fn get_preferences(
+        &self,
+        path: &Path,
+        source_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, Value>, BridgeError> {
+        #[derive(serde::Deserialize)]
+        struct PreferencesResult {
+            values: std::collections::BTreeMap<String, Value>,
+        }
+        let result: PreferencesResult = self
+            .request_typed(
+                "getPreferences",
+                json!({
+                    "jarPath": path.to_string_lossy(),
+                    "sourceId": source_id,
+                }),
+            )
+            .await?;
+        Ok(result.values)
+    }
+
+    /// Stores one preference value for one Source package.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport or protocol error when the host fails.
+    pub async fn set_preference(
+        &self,
+        path: &Path,
+        source_id: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<(), BridgeError> {
+        let _result: Value = self
+            .request_typed(
+                "setPreference",
+                json!({
+                    "jarPath": path.to_string_lossy(),
+                    "sourceId": source_id,
+                    "key": key,
+                    "value": value,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn request_typed<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<T, BridgeError> {
+        let response = self.request_with_id(self.next_id(), method, params).await?;
+        serde_json::from_value(response)
+            .map_err(|error| BridgeError::Protocol(format!("invalid {method} result: {error}")))
+    }
+
+    /// Sends a request with a caller-chosen id and waits for its response.
+    ///
+    /// # Errors
+    ///
+    /// Returns the bridge's error response, a protocol error, or a disconnection.
+    pub async fn request_with_id(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, BridgeError> {
+        let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let mut bytes = serde_json::to_vec(&frame).map_err(|error| {
+            BridgeError::Protocol(format!("could not encode JSON-RPC frame: {error}"))
+        })?;
+        bytes.push(b'\n');
+        let writer = self.writer.clone().ok_or(BridgeError::Disconnected)?;
+        // One deadline covers writing the frame and waiting for its response.
+        let deadline = tokio::time::Instant::now() + self.request_timeout;
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut state = lock_pending(&self.pending)?;
+            if let Some(terminal) = &state.terminal {
+                return Err(terminal.clone());
+            }
+            if state.waiting.contains_key(&id) {
+                return Err(BridgeError::Protocol(format!(
+                    "duplicate request id {id} is already in use"
+                )));
+            }
+            state.waiting.insert(id, sender);
+        }
+        let mut guard = RequestGuard {
+            pending: Arc::clone(&self.pending),
+            writer: Arc::clone(&writer),
+            id,
+            armed: true,
+        };
+        // A timed-out or failed write can leave a partial frame in the
+        // stream, so poison the session instead of writing the next frame
+        // onto the orphaned prefix.
+        let write_error =
+            match tokio::time::timeout_at(deadline, write_bytes(&writer, &bytes)).await {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error),
+                Err(_) => Some(BridgeError::Timeout {
+                    operation: operation_label(method),
+                    timeout: self.request_timeout,
+                }),
+            };
+        if let Some(error) = write_error {
+            guard.disarm();
+            fail_pending(&self.pending, &error);
+            return Err(error);
+        }
+        match tokio::time::timeout_at(deadline, receiver).await {
+            Ok(Ok(result)) => {
+                guard.disarm();
+                result
+            }
+            Ok(Err(_)) => {
+                guard.disarm();
+                Err(BridgeError::Disconnected)
+            }
+            Err(_) => {
+                let _ = tokio::time::timeout(
+                    CANCEL_WRITE_TIMEOUT,
+                    self.write_frame(
+                        &json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": id } }),
+                        "$/cancelRequest",
+                        CANCEL_WRITE_TIMEOUT,
+                    ),
+                )
+                .await;
+                guard.disarm();
+                self.remove_pending(id);
+                Err(BridgeError::Timeout {
+                    operation: operation_label(method),
+                    timeout: self.request_timeout,
+                })
+            }
+        }
+    }
+
+    fn remove_pending(&self, id: u64) {
+        if let Ok(mut state) = lock_pending(&self.pending) {
+            state.waiting.remove(&id);
+        }
+    }
+
+    fn terminal_error(&self) -> Result<(), BridgeError> {
+        let state = lock_pending(&self.pending)?;
+        match &state.terminal {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Sends a notification, which never receives a response.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error if the frame cannot be written.
+    async fn notify(&self, method: &str, params: Value) -> Result<(), BridgeError> {
+        self.terminal_error()?;
+        let frame = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        self.write_frame(&frame, method, self.request_timeout).await
+    }
+
+    /// Ends the session: fails every waiter, closes the transport write side
+    /// so the peer sees end of input, stops the reader task, drops both
+    /// transport halves, and awaits any child reaping that registers.
+    pub async fn close(&mut self) {
+        fail_pending(&self.pending, &BridgeError::Disconnected);
+        if let Some(writer) = self.writer.take() {
+            {
+                let mut writer = writer.lock().await;
+                let _ = writer.shutdown().await;
+            }
+            drop(writer);
+        }
+        if let Some(reader) = self.reader.take() {
+            reader.abort();
+            let _ = reader.await;
+        }
+        crate::process::wait_for_reaps().await;
+    }
+
+    /// Asks the bridge to cancel an in-flight request.
+    pub async fn cancel(&self, id: u64) -> Result<(), BridgeError> {
+        self.notify("$/cancelRequest", json!({ "id": id })).await
+    }
+
+    async fn write_frame(
+        &self,
+        frame: &Value,
+        operation: &str,
+        budget: Duration,
+    ) -> Result<(), BridgeError> {
+        let mut bytes = serde_json::to_vec(frame).map_err(|error| {
+            BridgeError::Protocol(format!("could not encode JSON-RPC frame: {error}"))
+        })?;
+        bytes.push(b'\n');
+        let writer = self.writer.clone().ok_or(BridgeError::Disconnected)?;
+        let outcome = match tokio::time::timeout(budget, write_bytes(&writer, &bytes)).await {
+            Ok(result) => result,
+            Err(_) => Err(BridgeError::Timeout {
+                operation: operation_label(operation),
+                timeout: budget,
+            }),
+        };
+        if let Err(error) = &outcome {
+            // A partial frame may already be in the stream; poison the
+            // session so no later frame is written onto its prefix.
+            fail_pending(&self.pending, error);
+        }
+        outcome
+    }
+}
+
+impl Drop for BridgeClient {
+    fn drop(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            reader.abort();
+        }
+    }
+}
+
+fn dispatch(
+    message: &Value,
+    pending: &Pending,
+    sink: Option<&mpsc::Sender<Notification>>,
+) -> Result<(), BridgeError> {
+    let Some(object) = message.as_object() else {
+        return Err(BridgeError::Protocol(
+            "bridge frame is not a JSON object".to_owned(),
+        ));
+    };
+    if let Some(id_value) = object.get("id") {
+        if id_value.is_null() {
+            return Err(id_less_error(object));
+        }
+        let Some(id) = id_value.as_u64() else {
+            return Err(BridgeError::Protocol(format!(
+                "bridge response id is not an unsigned integer: {id_value}"
+            )));
+        };
+        if object.contains_key("method") {
+            return Err(BridgeError::Protocol(format!(
+                "bridge sent a request with id {id} instead of a response"
+            )));
+        }
+        let sender = lock_pending(pending)?.waiting.remove(&id);
+        let Some(sender) = sender else {
+            tracing::debug!(id, "dropping bridge response with no waiting request");
+            return Ok(());
+        };
+        let result = response_result(object, id);
+        let _ = sender.send(result);
+        return Ok(());
+    }
+
+    if object.contains_key("error") {
+        return Err(id_less_error(object));
+    }
+    let Some(method) = object.get("method").and_then(Value::as_str) else {
+        return Err(BridgeError::Protocol(
+            "bridge frame has no id, method, result, or error".to_owned(),
+        ));
+    };
+    let notification = Notification {
+        method: method.to_owned(),
+        params: object.get("params").cloned().unwrap_or(Value::Null),
+    };
+    tracing::debug!(method = %notification.method, "bridge notification");
+    if let Some(sink) = sink
+        && let Err(error) = sink.try_send(notification)
+    {
+        tracing::warn!(error = %error, "dropping bridge notification");
+    }
+    Ok(())
+}
+
+fn id_less_error(object: &serde_json::Map<String, Value>) -> BridgeError {
+    match object.get("error") {
+        Some(error) => {
+            let code = error.get("code").and_then(Value::as_i64);
+            let text = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown bridge error");
+            match code {
+                Some(code) => BridgeError::Protocol(format!(
+                    "bridge reported an error without a request id (code {code}): {text}"
+                )),
+                None => BridgeError::Protocol(format!(
+                    "bridge reported an error without a request id: {text}"
+                )),
+            }
+        }
+        None => BridgeError::Protocol("bridge frame has a null id and no error".to_owned()),
+    }
+}
+
+fn response_result(object: &serde_json::Map<String, Value>, id: u64) -> Result<Value, BridgeError> {
+    if let Some(error) = object.get("error") {
+        let Some(code) = error.get("code").and_then(Value::as_i64) else {
+            return Err(BridgeError::Protocol(
+                "bridge error object has no integer code".to_owned(),
+            ));
+        };
+        let Some(text) = error.get("message").and_then(Value::as_str) else {
+            return Err(BridgeError::Protocol(
+                "bridge error object has no message string".to_owned(),
+            ));
+        };
+        return if code == -32800 {
+            Err(BridgeError::Cancelled { id })
+        } else if matches!(code, -32700 | -32600 | -32601 | -32602 | -32603) {
+            // Standard protocol codes mean the peer itself broke the
+            // protocol; the generic -32000 request error stays a rejection.
+            Err(BridgeError::Protocol(format!(
+                "bridge reported error {code}: {text}"
+            )))
+        } else {
+            Err(BridgeError::Rejected {
+                code,
+                message: text.to_owned(),
+            })
+        };
+    }
+    match object.get("result") {
+        Some(result) => Ok(result.clone()),
+        None => Err(BridgeError::Protocol(format!(
+            "bridge response for request {id} has neither result nor error"
+        ))),
+    }
+}
+
+fn lock_pending(pending: &Pending) -> Result<PendingGuard<'_>, BridgeError> {
+    pending
+        .lock()
+        .map_err(|_| BridgeError::State("pending request state poisoned".to_owned()))
+}
+
+fn write_failure(error: &std::io::Error) -> BridgeError {
+    tracing::debug!(%error, "could not write a bridge frame");
+    BridgeError::Disconnected
+}
+
+fn fail_pending(pending: &Pending, error: &BridgeError) {
+    let mut state = match pending.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if state.terminal.is_none() {
+        state.terminal = Some(error.clone());
+    }
+    if let Some(terminal) = state.terminal.clone() {
+        for (_, sender) in state.waiting.drain() {
+            let _ = sender.send(Err(terminal.clone()));
+        }
+    }
+}
