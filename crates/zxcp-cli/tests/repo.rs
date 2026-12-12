@@ -318,24 +318,41 @@ async fn a_changed_fingerprint_wins_over_a_failing_second_fetch() {
         .await
         .expect("bind test server");
     let address = listener.local_addr().expect("local address");
+    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let server = tokio::spawn(async move {
-        let mut requests = 0usize;
         while let Ok((mut socket, _)) = listener.accept().await {
-            requests += 1;
-            let target = socket.local_addr().expect("local address");
-            let path = format!("http://{target}/missing.pb");
-            let payload = if requests == 1 {
-                INLINE.to_vec()
-            } else {
-                index_with(changed, Some(path))
-            };
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                payload.len()
-            );
-            let _ = socket.write_all(header.as_bytes()).await;
-            let _ = socket.write_all(&payload).await;
-            let _ = socket.shutdown().await;
+            let requests = requests.clone();
+            tokio::spawn(async move {
+                // Read the request before replying, like serve(): closing a
+                // socket with unread data can RST and discard the response.
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                loop {
+                    let read = socket.read(&mut buffer).await.expect("read request");
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if request.contains(&b'\n') {
+                        break;
+                    }
+                }
+                let request_number = requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let target = socket.local_addr().expect("local address");
+                let path = format!("http://{target}/missing.pb");
+                let payload = if request_number == 1 {
+                    INLINE.to_vec()
+                } else {
+                    index_with(changed, Some(path))
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&payload).await;
+                let _ = socket.shutdown().await;
+            });
         }
     });
     let dir = data_dir("trust-before-second-fetch");
@@ -355,7 +372,13 @@ async fn a_changed_fingerprint_wins_over_a_failing_second_fetch() {
         .expect("second add");
     server.abort();
 
-    assert!(first.status.success());
+    assert!(
+        first.status.success(),
+        "first add failed with status {:?}: stdout={} stderr={}",
+        first.status,
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
     assert_eq!(
         second.status.code(),
         Some(zxcp_core::EXIT_TRUST_CONFIRMATION_REQUIRED)

@@ -284,21 +284,56 @@ fn spawn_child(
     Ok((child, stdin, stdout, stderr_task))
 }
 
-/// Waits for `child` to exit, kills it after `grace`, waits a further
-/// `grace` for the kill to take effect, and only then removes the JAR
-/// directory. Runs as its own task so shutdown does not wait on it directly.
-async fn reap_and_remove(mut child: Child, jar_dir: PathBuf, grace: Duration) {
-    match tokio::time::timeout(grace, child.wait()).await {
-        Ok(_) => {}
-        Err(_) => {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(grace, child.wait()).await;
+/// Waits for `child` to exit, returning `true` only when the exit is
+/// confirmed by a completed wait. The whole wait runs against one
+/// deadline `2 * grace` from entry: the child first gets up to `grace`
+/// to exit on its own, then the kill is sent and re-sent after every
+/// failed wait until the deadline, and no single wait runs past it.
+/// A wait error yields before retrying, so a persistently failing wait
+/// cannot spin a runtime worker. Returns `false` when the deadline
+/// expires without a confirmed exit; callers must then treat the child
+/// as still running. At the production grace the bound is 10s,
+/// matching [`CHILD_SHUTDOWN_TIMEOUT`].
+async fn wait_for_child_exit(child: &mut Child, grace: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + grace * 2;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining.min(grace), child.wait()).await {
+            Ok(Ok(_)) => return true,
+            Ok(Err(_)) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return false;
+                }
+                let _ = child.start_kill();
+                tokio::task::yield_now().await;
+            }
+            Err(_) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return false;
+                }
+                let _ = child.start_kill();
+            }
         }
     }
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = fs::remove_dir_all(&jar_dir);
-    })
-    .await;
+}
+
+/// Waits for `child` to exit (see [`wait_for_child_exit`] for the bound)
+/// and removes the JAR directory only when the exit is confirmed. When
+/// the bound expires unconfirmed, the directory is kept and a warning
+/// logged, rather than removed under a child that may still recreate
+/// it. Runs as its own task so shutdown does not wait on it directly.
+async fn reap_and_remove(mut child: Child, jar_dir: PathBuf, grace: Duration) {
+    if wait_for_child_exit(&mut child, grace).await {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = fs::remove_dir_all(&jar_dir);
+        })
+        .await;
+    } else {
+        tracing::warn!(
+            dir = %jar_dir.display(),
+            "child exit unconfirmed; keeping temporary bridge JAR directory"
+        );
+    }
 }
 
 static SPAWNS: AtomicU64 = AtomicU64::new(0);
@@ -451,8 +486,7 @@ impl Drop for ChildTransport {
                         Some(dir) => reap_and_remove(child, dir, grace).await,
                         None => {
                             let mut child = child;
-                            let _ = child.start_kill();
-                            let _ = tokio::time::timeout(grace, child.wait()).await;
+                            let _ = wait_for_child_exit(&mut child, grace).await;
                         }
                     }
                 });
@@ -460,34 +494,48 @@ impl Drop for ChildTransport {
             }
             Err(_) => {
                 let mut child = child;
-                let _ = child.start_kill();
                 let fallback_dir = jar_dir.clone();
                 let grace = self.grace;
                 let spawned = std::thread::Builder::new()
                     .name("zxcp-bridge-reap".to_owned())
                     .spawn(move || {
+                        // Poll against one deadline, re-sending the kill
+                        // after every non-exit poll; remove only on a
+                        // confirmed exit, otherwise keep the directory.
                         let deadline = std::time::Instant::now() + grace * 2;
-                        loop {
+                        let confirmed = loop {
                             match child.try_wait() {
-                                Ok(Some(_)) | Err(_) => break,
-                                Ok(None) => {
+                                Ok(Some(_)) => break true,
+                                Ok(None) | Err(_) => {
                                     if std::time::Instant::now() >= deadline {
-                                        break;
+                                        break false;
                                     }
-                                    std::thread::sleep(Duration::from_millis(10));
+                                    let _ = child.start_kill();
+                                    std::thread::yield_now();
                                 }
                             }
-                        }
-                        if let Some(dir) = jar_dir {
-                            let _ = fs::remove_dir_all(dir);
+                        };
+                        if confirmed {
+                            if let Some(dir) = jar_dir {
+                                let _ = fs::remove_dir_all(dir);
+                            }
+                        } else if let Some(dir) = &jar_dir {
+                            tracing::warn!(
+                                dir = %dir.display(),
+                                "child exit unconfirmed; keeping temporary bridge JAR directory"
+                            );
                         }
                     });
                 if spawned.is_err()
-                    && let Some(dir) = fallback_dir
+                    && let Some(dir) = &fallback_dir
                 {
                     // The closure (and the child handle, via kill-on-drop)
-                    // was dropped with the failed spawn; remove now.
-                    let _ = fs::remove_dir_all(dir);
+                    // was dropped with the failed spawn, so the kill was
+                    // sent but the exit is unconfirmed; keep the directory.
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        "reap thread did not start; keeping temporary bridge JAR directory"
+                    );
                 }
             }
         }
@@ -789,5 +837,32 @@ mod tests {
             "reaping took {:?}",
             started.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reaping_with_no_grace_keeps_the_jar_directory() {
+        // Zero grace makes confirmation impossible for a running child
+        // on every path (timeout or wait error hits the entry deadline),
+        // so the directory must be kept rather than removed under it.
+        // The child handle drops inside reap_and_remove, whose
+        // kill-on-drop signals the child; this test removes the kept
+        // directory itself.
+        let directory = tempfile::TempDir::new().expect("jar directory");
+        let dir_path = directory.path().to_path_buf();
+        std::fs::write(dir_path.join("bridge.jar"), b"jar").expect("write jar file");
+        let child = Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn hung child");
+
+        reap_and_remove(child, dir_path.clone(), Duration::ZERO).await;
+
+        assert!(
+            dir_path.exists(),
+            "unconfirmed exit removed the jar directory"
+        );
+        std::fs::remove_dir_all(dir_path).expect("clean up kept directory");
     }
 }

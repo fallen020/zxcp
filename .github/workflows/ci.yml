@@ -270,6 +270,7 @@ jobs:
       - uses: ./.github/actions/setup-toolchain
         with:
           with-rust: "true"
+          with-java: "true"
           rust-targets: ${{ matrix.target }}
           rust-cache-shared-key: ${{ matrix.target }}
       - name: Download bridge JAR
