@@ -628,10 +628,18 @@ mod tests {
     #[cfg(unix)]
     async fn looping_child_transport(
         dir_path: &std::path::Path,
-        script: &std::path::Path,
         pid_path: &std::path::Path,
     ) -> ChildTransport {
-        let mut child = Command::new(script)
+        // Spawn the looping shell directly with `sh -c`, never through a
+        // script file: the waited child, the pid recorded below, and the
+        // process running the loop are one and the same process by
+        // construction on every platform. A confirmed exit for that pid
+        // therefore confirms the loop itself has stopped, and no distinct
+        // looping process can recreate the directory afterwards.
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("while true; do mkdir -p \"$1\"; : > \"$1/alive\"; sleep 0.05; done")
+            .arg("looping-child")
             .arg(dir_path)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -646,7 +654,7 @@ mod tests {
         std::fs::write(pid_path, pid.to_string()).expect("write looping child pid");
         // Wait until the loop is actually running (its marker file
         // exists) so later removal races exercise a live child, not one
-        // that has not opened its script yet.
+        // that has not started yet.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !dir_path.join("alive").exists() {
             if tokio::time::Instant::now() >= deadline {
@@ -665,21 +673,6 @@ mod tests {
             dir_path.to_path_buf(),
             Duration::from_millis(200),
         )
-    }
-
-    #[cfg(unix)]
-    fn looping_child_script(dir_path: &std::path::Path) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
-        let script = dir_path.join("child.sh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nwhile true; do mkdir -p \"$1\"; : > \"$1/alive\"; sleep 0.05; done\n",
-        )
-        .expect("write child script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
-            .expect("make child script executable");
-        script
     }
 
     /// Bounded wait until the looping child named by the pid file is gone.
@@ -727,7 +720,6 @@ mod tests {
         let directory = tempfile::TempDir::new().expect("jar directory");
         let dir_path = directory.path().to_path_buf();
         std::fs::write(dir_path.join("bridge.jar"), b"jar").expect("write jar file");
-        let script = looping_child_script(&dir_path);
         let pid_parent = tempfile::TempDir::new().expect("pid directory");
         let pid_path = pid_parent.path().join("child.pid");
 
@@ -739,7 +731,7 @@ mod tests {
         let transport_dir = dir_path.clone();
         let transport_pid = pid_path.clone();
         runtime.block_on(async move {
-            let transport = looping_child_transport(&transport_dir, &script, &transport_pid).await;
+            let transport = looping_child_transport(&transport_dir, &transport_pid).await;
             drop(transport);
         });
         runtime.block_on(wait_for_reaps());
@@ -768,7 +760,6 @@ mod tests {
         let directory = tempfile::TempDir::new().expect("jar directory");
         let dir_path = directory.path().to_path_buf();
         std::fs::write(dir_path.join("bridge.jar"), b"jar").expect("write jar file");
-        let script = looping_child_script(&dir_path);
         let pid_parent = tempfile::TempDir::new().expect("pid directory");
         let pid_path = pid_parent.path().join("child.pid");
 
@@ -780,7 +771,7 @@ mod tests {
         let transport_dir = dir_path.clone();
         let transport_pid = pid_path.clone();
         runtime.block_on(async move {
-            let transport = looping_child_transport(&transport_dir, &script, &transport_pid).await;
+            let transport = looping_child_transport(&transport_dir, &transport_pid).await;
             let client =
                 crate::client::BridgeClient::new(Box::new(transport) as BoxedTransport, None);
             drop(client);
