@@ -13,14 +13,7 @@ use crate::{
 ///
 /// Returns [`Error::InvalidLibraryVersion`] unless `version` has exactly two decimal components.
 pub fn parse_library_version(version: &str) -> Result<(u32, u32)> {
-    let mut parts = version.split('.');
-    let (Some(major), Some(minor), None) = (parts.next(), parts.next(), parts.next()) else {
-        return Err(invalid(version));
-    };
-    let (Ok(major), Ok(minor)) = (major.parse::<u32>(), minor.parse::<u32>()) else {
-        return Err(invalid(version));
-    };
-    Ok((major, minor))
+    zxcp_core::parse_library_version(version).ok_or_else(|| invalid(version))
 }
 
 fn invalid(version: &str) -> Error {

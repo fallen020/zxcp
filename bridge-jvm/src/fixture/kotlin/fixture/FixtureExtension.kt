@@ -17,7 +17,6 @@ class FixtureFactory : SourceFactory {
     override fun createSources(): List<Source> = listOf(AlphaSource(), QuietSource())
 }
 
-/** A source with full support. */
 class AlphaSource : CatalogueSource {
     override val id: Long = 1234567890123456789L
     override val name: String = "Fixture Alpha"
@@ -58,7 +57,6 @@ class AlphaSource : CatalogueSource {
         )
 }
 
-/** A source that cannot list latest updates. */
 class QuietSource : CatalogueSource {
     override val id: Long = 8765432109876543210L
     override val name: String = "Fixture Quiet"

@@ -12,7 +12,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.putJsonArray
 
-/** Handles protocol methods and delegates source calls. */
 class RpcDispatcher {
     private val json = Json
     private val sources = SourceDispatcher()

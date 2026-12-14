@@ -1370,9 +1370,6 @@ class HelpGroupTests(unittest.TestCase):
 
     def test_help_narrow_width(self) -> None:
         """--help at COLUMNS=80 wraps within 80 columns."""
-        import os
-        import subprocess
-
         script = Path(__file__).resolve().parent.parent / "check.py"
         env = dict(os.environ)
         env["COLUMNS"] = "80"

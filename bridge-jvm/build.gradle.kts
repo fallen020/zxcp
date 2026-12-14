@@ -25,7 +25,7 @@ configurations["integrationTestImplementation"].extendsFrom(configurations["runt
 
 dependencies {
     implementation(project(":api"))
-    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.4.0")
+    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.4.10")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json-okio:1.11.0")
@@ -36,21 +36,15 @@ dependencies {
     testImplementation(kotlin("test"))
     testImplementation("io.reactivex:rxjava:1.3.8")
     "fixtureCompileOnly"(project(":api"))
-    "fixtureCompileOnly"("org.jetbrains.kotlin:kotlin-stdlib:2.4.0")
-    "fixtureCompileOnly"("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
-    "fixtureCompileOnly"("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
+    "fixtureCompileOnly"("org.jetbrains.kotlin:kotlin-stdlib:2.4.10")
 
     "probeCompileOnly"(project(":api"))
-    "probeCompileOnly"("org.jetbrains.kotlin:kotlin-stdlib:2.4.0")
-    "probeCompileOnly"("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
-    "probeCompileOnly"("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
-    "probeCompileOnly"("io.reactivex:rxjava:1.3.8")
+    "probeCompileOnly"("org.jetbrains.kotlin:kotlin-stdlib:2.4.10")
     "probeCompileOnly"("com.squareup.okhttp3:okhttp:5.5.0")
     "probeCompileOnly"("org.jsoup:jsoup:1.23.1")
 
     "integrationTestImplementation"(sourceSets.main.get().output)
     "integrationTestImplementation"("org.jetbrains.kotlin:kotlin-test-junit5:2.4.10")
-    "integrationTestImplementation"("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
 }
 
 kotlin {
@@ -110,7 +104,7 @@ tasks.named<Test>("test") {
 }
 
 tasks.named("check") {
-    dependsOn(integrationTestTask)
+    dependsOn(integrationTestTask, "fixtureClasses")
 }
 
 val bridgeJar =

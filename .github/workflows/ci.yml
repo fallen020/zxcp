@@ -20,10 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
-      run_jvm: ${{ steps.plan.outputs.run_jvm }}
-      run_test: ${{ steps.plan.outputs.run_test }}
-      run_msrv: ${{ steps.plan.outputs.run_msrv }}
-      force_full: ${{ steps.plan.outputs.force_full }}
+      run_rust: ${{ steps.plan.outputs.run_rust }}
       test_matrix: ${{ steps.plan.outputs.test_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -85,10 +82,7 @@ jobs:
           else:
               matrix = {"include": PR_TIER}
           text = (
-              f"run_jvm={'true' if rust else 'false'}\n"
-              f"run_test={'true' if rust else 'false'}\n"
-              f"run_msrv={'true' if rust else 'false'}\n"
-              f"force_full={'true' if ff else 'false'}\n"
+              f"run_rust={'true' if rust else 'false'}\n"
               "test_matrix<<zxcp-matrix-delim\n"
               + json.dumps(matrix, separators=(",", ":")) + "\n"
               "zxcp-matrix-delim\n"
@@ -98,7 +92,7 @@ jobs:
               with open(out_path, "a", encoding="utf-8") as fh:
                   fh.write(text)
           print(text)
-          print(f"plan: event={event} force_full={ff} rust={rust} files={0 if files is None else len(files)}", file=sys.stderr)
+          print(f"plan: event={event} rust={rust} files={0 if files is None else len(files)}", file=sys.stderr)
           PY
 
   lint:
@@ -117,7 +111,6 @@ jobs:
           with-rust: "true"
           rust-cache-shared-key: x86_64-unknown-linux-gnu
           with-uv: "true"
-          uv-version: "0.13.15"
       - name: Run Python gates
         shell: bash
         env:
@@ -126,7 +119,8 @@ jobs:
       - name: Validate workflow YAML
         shell: bash
         run: |
-          for f in .github/workflows/*.yml .github/build-setup.yml .github/actions/*/action.yml; do
+          shopt -s nullglob
+          for f in .github/workflows/*.yml .github/workflows/*.yaml .github/build-setup.yml .github/actions/*/action.yml; do
             ruby -ryaml -e 'YAML.load_file(ARGV[0])' "$f"
             echo "OK $f"
           done
@@ -229,7 +223,7 @@ jobs:
     name: jvm
     needs:
       - plan
-    if: ${{ needs.plan.outputs.run_jvm == 'true' }}
+    if: ${{ needs.plan.outputs.run_rust == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -257,7 +251,7 @@ jobs:
     needs:
       - plan
       - jvm
-    if: ${{ always() && needs.plan.outputs.run_test == 'true' && needs.jvm.result == 'success' }}
+    if: ${{ always() && needs.plan.outputs.run_rust == 'true' && needs.jvm.result == 'success' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -295,7 +289,7 @@ jobs:
     name: msrv
     needs:
       - plan
-    if: ${{ needs.plan.outputs.run_msrv == 'true' }}
+    if: ${{ needs.plan.outputs.run_rust == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -332,9 +326,7 @@ jobs:
           JVM_RESULT: ${{ needs.jvm.result }}
           TEST_RESULT: ${{ needs.test.result }}
           MSRV_RESULT: ${{ needs.msrv.result }}
-          RUN_JVM: ${{ needs.plan.outputs.run_jvm }}
-          RUN_TEST: ${{ needs.plan.outputs.run_test }}
-          RUN_MSRV: ${{ needs.plan.outputs.run_msrv }}
+          RUN_RUST: ${{ needs.plan.outputs.run_rust }}
         run: |
           fail=0
           check() {
@@ -358,9 +350,9 @@ jobs:
             fail=1
           fi
           check lint "$LINT_RESULT" "true"
-          check jvm "$JVM_RESULT" "$RUN_JVM"
-          check test "$TEST_RESULT" "$RUN_TEST"
-          check msrv "$MSRV_RESULT" "$RUN_MSRV"
+          check jvm "$JVM_RESULT" "$RUN_RUST"
+          check test "$TEST_RESULT" "$RUN_RUST"
+          check msrv "$MSRV_RESULT" "$RUN_RUST"
           if [ "$fail" -ne 0 ]; then
             exit 1
           fi

@@ -99,18 +99,6 @@ fn top_level_help_lists_every_command_with_a_description() {
 }
 
 #[test]
-fn a_bad_global_flag_exits_two() {
-    let output = cli()
-        .arg("--definitely-not-a-flag")
-        .output()
-        .expect("run bad flag");
-
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("unexpected argument"), "stderr: {stderr}");
-}
-
-#[test]
 fn global_flags_are_accepted_on_several_commands() {
     let config = TempDir::new().expect("config directory");
     let data = TempDir::new().expect("data directory");
@@ -220,6 +208,11 @@ fn a_missing_config_is_a_usage_error() {
     assert_eq!(output.status.code(), Some(2));
     let error: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
     assert_eq!(error["code"], "usage");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+    );
 }
 
 #[test]

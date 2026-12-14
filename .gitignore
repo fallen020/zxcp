@@ -11,3 +11,7 @@
 **/.mypy_cache/
 
 .DS_Store
+**/*.snap.new
+plan-dist-manifest.json
+dist-manifest.json
+artifacts/

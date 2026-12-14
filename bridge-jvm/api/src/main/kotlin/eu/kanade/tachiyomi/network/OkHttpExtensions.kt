@@ -34,6 +34,8 @@ fun Call.asObservable(): Observable<Response> =
                     response.close()
                 }
             } catch (error: Exception) {
+                // Errors after dispose/cancel are intentionally dropped: the
+                // RxJava emitter is disposed, so no subscriber remains to notify.
                 if (!cancelled.get()) {
                     emitter.onError(error)
                 }

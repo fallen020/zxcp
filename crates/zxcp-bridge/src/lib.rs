@@ -24,16 +24,16 @@ pub use error::BridgeError;
 pub use frame::MAX_FRAME_BYTES;
 pub use java::{
     CandidateKind, CommandProbe, JAVA_PROBE_TIMEOUT, JavaCandidate, JavaError, JavaSources,
-    MIN_JAVA_MAJOR, PROBE_OUTPUT_MAX_BYTES, VersionProbe, java_major_version, resolve_java,
+    VersionProbe, java_major_version, resolve_java,
 };
 pub use jre::{
-    AssetFetcher, AssetQuery, HttpFetcher, JRE_DIR, JreError, MANIFEST_FILE, MAX_IMAGE_BYTES,
-    ManagedJre, asset_query, headers_for_cross_origin, host_asset_query, install_jre, list_jre,
-    managed_java_path, origin_of, read_manifest, remove_jre,
+    AssetFetcher, AssetQuery, HttpFetcher, JreError, ManagedJre, asset_query,
+    headers_for_cross_origin, host_asset_query, install_jre, list_jre, managed_java_path,
+    read_manifest, remove_jre,
 };
 pub use process::{
-    BoxedTransport, BridgeTransport, CHILD_SHUTDOWN_TIMEOUT, MAX_STDERR_LINE_BYTES, SpawnTransport,
-    TransportFuture, drain_stderr, spawn_bridge, wait_for_reaps,
+    BoxedTransport, BridgeTransport, CHILD_SHUTDOWN_TIMEOUT, SpawnTransport, TransportFuture,
+    drain_stderr, spawn_bridge, wait_for_reaps,
 };
 pub use session::BridgeSession;
 pub use source::{

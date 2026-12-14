@@ -18,13 +18,13 @@ use tokio::{io::AsyncReadExt, process::Command};
 use crate::{jre::managed_java_path, process::kill_tree};
 
 /// The lowest Java version the CLI can use.
-pub const MIN_JAVA_MAJOR: u32 = 21;
+pub(crate) const MIN_JAVA_MAJOR: u32 = 21;
 
 /// How long one `java -version` probe may run.
 pub const JAVA_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most probe output kept from each stream; the rest is discarded.
-pub const PROBE_OUTPUT_MAX_BYTES: u64 = 1024 * 1024;
+pub(crate) const PROBE_OUTPUT_MAX_BYTES: u64 = 1024 * 1024;
 
 /// Where a Java candidate came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

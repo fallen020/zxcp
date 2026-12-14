@@ -5,9 +5,7 @@ package probefactory
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.SourceFactory
-import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.online.HttpSource
 import okhttp3.Request
@@ -18,7 +16,6 @@ class FactoryProbe : SourceFactory {
     override fun createSources(): List<Source> = listOf(FactoryAlpha(), FactoryBeta())
 }
 
-/** First factory probe source. */
 class FactoryAlpha : HttpSource() {
     override val name: String = "Factory Alpha"
     override val lang: String = "en"
@@ -34,7 +31,6 @@ class FactoryAlpha : HttpSource() {
     override fun popularMangaParse(response: Response): MangasPage = parsePage(response.body.string())
 }
 
-/** Second factory probe source. */
 class FactoryBeta : HttpSource() {
     override val name: String = "Factory Beta"
     override val lang: String = "fr"

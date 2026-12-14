@@ -747,14 +747,6 @@ class SubprocessRunner:
 class Reporter(Protocol):
     """Receives run events and renders them for a human or a machine."""
 
-    def begin(self, steps: list[Step]) -> None:
-        """Prepare for a run over the given steps.
-
-        Args:
-            steps: All steps in the run, in run order.
-        """
-        ...
-
     def step_start(self, step: Step, index: int, total: int) -> None:
         """Report that a step is starting.
 
@@ -779,10 +771,6 @@ class Reporter(Protocol):
         Args:
             text: Note text to show.
         """
-        ...
-
-    def tick(self) -> None:
-        """Advance any live animation by one frame."""
         ...
 
     def fixed_files(self, files: list[str]) -> None:
@@ -915,7 +903,7 @@ def _short_name(step_id: str) -> str:
     return step_id.split(":", 1)[1] if ":" in step_id else step_id
 
 
-def _symbols_for(stream: object) -> tuple[str, str, str]:
+def symbols_for(stream: object) -> tuple[str, str, str]:
     """Return (pass, fail, skip) symbols for a stream's encoding.
 
     Args:
@@ -930,6 +918,8 @@ def _symbols_for(stream: object) -> tuple[str, str, str]:
         return "ok", "FAIL", "-"
     return "✓", "✗", "○"
 
+
+_symbols_for = symbols_for
 
 SCOPE_TITLES: dict[str, tuple[str, str]] = {
     "python": ("\ue73c", "Python"),
@@ -1027,7 +1017,7 @@ def verdict_text(
     """
     ok_symbol, fail_symbol, _skip_symbol = symbols
     counts = _status_counts(results)
-    failed = counts["fail"] + counts["env"] + counts["timeout"] + counts["cancelled"]
+    failed = _failed_count(counts)
     duration = format_duration(seconds)
     if failed == 0:
         slowest = max(results, key=lambda r: r.seconds, default=None)
@@ -1071,17 +1061,6 @@ class PlainReporter:
         """
         self._out = _SafeTextStream(out if out is not None else sys.stdout)
         self._err = _SafeTextStream(err if err is not None else sys.stderr)
-
-    def begin(self, steps: list[Step]) -> None:
-        """Do nothing (plain mode needs no run-wide state).
-
-        Args:
-            steps: All steps in the run.
-        """
-        del steps
-
-    def tick(self) -> None:
-        """Do nothing (plain mode has no live line)."""
 
     def step_start(self, step: Step, index: int, total: int) -> None:
         """Do nothing (plain mode prints on finish).
@@ -1149,7 +1128,7 @@ class PlainReporter:
             seconds: Total wall-clock duration of the run.
         """
         counts = _status_counts(results)
-        failed = counts["fail"] + counts["env"] + counts["timeout"] + counts["cancelled"]
+        failed = _failed_count(counts)
         print(
             f"SUMMARY passed={counts['pass']} skipped={counts['skip']} "
             f"failed={failed} in {seconds:.2f}s",
@@ -1280,6 +1259,18 @@ def failure_lines(result: StepResult) -> list[str]:
     return lines
 
 
+def _failed_count(counts: dict[str, int]) -> int:
+    """Return the total number of failed results in a status count.
+
+    Args:
+        counts: Status counts from ``_status_counts``.
+
+    Returns:
+        The sum of the fail, env, timeout, and cancelled counts.
+    """
+    return counts["fail"] + counts["env"] + counts["timeout"] + counts["cancelled"]
+
+
 def _status_counts(results: list[StepResult]) -> dict[str, int]:
     """Count step results by status.
 
@@ -1354,7 +1345,7 @@ def _nonrun_result(step: Step) -> StepResult | None:
     return None
 
 
-def _finish_result(result: StepResult, log_dir: Path | None) -> StepResult:
+def finish_result(result: StepResult, log_dir: Path | None) -> StepResult:
     """Attach diagnostics and write the per-step log for a result.
 
     Args:
@@ -1368,6 +1359,9 @@ def _finish_result(result: StepResult, log_dir: Path | None) -> StepResult:
     if log_dir is not None:
         result = _write_log(log_dir, result)
     return result
+
+
+_finish_result = finish_result
 
 
 def _run_one(
@@ -1394,11 +1388,11 @@ def _run_one(
     """
     plain = _nonrun_result(step)
     if plain is not None:
-        return _finish_result(plain, log_dir)
-    return _finish_result(runner.run(step, fix=fix, timeout=timeout, on_tick=on_tick), log_dir)
+        return finish_result(plain, log_dir)
+    return finish_result(runner.run(step, fix=fix, timeout=timeout, on_tick=on_tick), log_dir)
 
 
-def _kill_active_children(runner: object) -> None:
+def kill_active_children(runner: object) -> None:
     """Kill a runner's active children, when the runner supports it.
 
     Called from cancellation handling outside the SIGINT handler, where
@@ -1410,6 +1404,9 @@ def _kill_active_children(runner: object) -> None:
     kill_active = getattr(runner, "kill_active", None)
     if callable(kill_active):
         kill_active()
+
+
+_kill_active_children = kill_active_children
 
 
 def install_sigint_handler(
@@ -1603,7 +1600,7 @@ def run_steps(
                     if result.status in ("fail", "env", "timeout") and not keep_going:
                         stopped = True
             except KeyboardInterrupt:
-                _kill_active_children(runner)
+                kill_active_children(runner)
                 if current is not None:
                     cancelled_result = StepResult(
                         step=current,
@@ -1713,7 +1710,7 @@ def _run_steps_parallel(
             for future in futures:
                 future.result()
         except KeyboardInterrupt:
-            _kill_active_children(runner)
+            kill_active_children(runner)
             raise
 
 
@@ -1958,13 +1955,14 @@ class PrettyReporter:
         """
         self._out = _SafeTextStream(out if out is not None else sys.stdout)
         self._err = _SafeTextStream(err if err is not None else sys.stderr)
+        self._plain = PlainReporter(out=self._out, err=self._err)
         self._color = color
         if environ is None:
             environ = os.environ
         isatty = getattr(self._out, "isatty", None)
         tty_live = (bool(isatty()) if callable(isatty) else False) and "NO_COLOR" not in environ
         self._live = tty_live if live is None else (live and tty_live)
-        self._ok_symbol, self._fail_symbol, self._skip_symbol = _symbols_for(out)
+        self._ok_symbol, self._fail_symbol, self._skip_symbol = symbols_for(out)
         self._scope: str | None = None
         self._live_active = False
         self._cursor_depth = 0
@@ -2096,8 +2094,7 @@ class PrettyReporter:
         Args:
             files: Repository-relative paths this run fixed.
         """
-        for path in files:
-            print(f"fixed: {path}", file=self._out, flush=True)
+        self._plain.fixed_files(files)
 
     def summary(self, results: list[StepResult], seconds: float) -> None:
         """Print the shared verdict line (no table).
@@ -2161,17 +2158,6 @@ class JsonReporter:
             event: Event fields to serialize.
         """
         print(json.dumps(event), file=self._out, flush=True)
-
-    def begin(self, steps: list[Step]) -> None:
-        """Do nothing (JSON events are per-step).
-
-        Args:
-            steps: All steps in the run.
-        """
-        del steps
-
-    def tick(self) -> None:
-        """Do nothing (JSON mode never animates)."""
 
     def step_start(self, step: Step, index: int, total: int) -> None:
         """Emit the step-start event.
@@ -2249,19 +2235,9 @@ class GithubReporter:
         """
         self._out = _SafeTextStream(out if out is not None else sys.stdout)
         self._err = _SafeTextStream(err if err is not None else sys.stderr)
+        self._plain = PlainReporter(out=self._out, err=self._err)
         self._step_summary_path = step_summary_path
         self._title = title
-
-    def begin(self, steps: list[Step]) -> None:
-        """Do nothing (GitHub groups are per-step).
-
-        Args:
-            steps: All steps in the run.
-        """
-        del steps
-
-    def tick(self) -> None:
-        """Do nothing (GitHub mode never animates)."""
 
     def step_start(self, step: Step, index: int, total: int) -> None:
         """Open a workflow group for the step.
@@ -2306,8 +2282,7 @@ class GithubReporter:
         Args:
             files: Repository-relative paths this run fixed.
         """
-        for path in files:
-            print(f"fixed: {path}", file=self._out, flush=True)
+        self._plain.fixed_files(files)
 
     def summary(self, results: list[StepResult], seconds: float) -> None:
         """Append a markdown summary table and print the verdict.
@@ -2332,7 +2307,7 @@ class GithubReporter:
             )
         lines.append(
             f"\n{counts['pass']} passed, {counts['skip']} skipped, "
-            f"{counts['fail'] + counts['env'] + counts['timeout'] + counts['cancelled']} failed "
+            f"{_failed_count(counts)} failed "
             f"in {seconds:.2f}s"
         )
         text = "\n".join(lines) + "\n"

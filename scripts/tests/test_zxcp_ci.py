@@ -10,8 +10,10 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -305,7 +307,6 @@ class DiagnosticsTests(unittest.TestCase):
 
     def test_clippy_blank_line_run_parses_promptly(self) -> None:
         """A long blank-line run after a Clippy location parses promptly."""
-        import time
 
         output = " --> crates/x.rs:3:9\n" + "\n" * 100_000
         started = time.monotonic()
@@ -364,7 +365,6 @@ class ParallelTests(unittest.TestCase):
 
     def test_subprocess_timeout_status(self) -> None:
         """A step exceeding its timeout reports timeout with the kill code."""
-        import sys
 
         step = Step(
             id="a:slow",
@@ -382,7 +382,6 @@ class RunnerRobustnessTests(unittest.TestCase):
 
     def test_non_utf8_output_does_not_crash(self) -> None:
         """Non-UTF-8 child output is captured and logged without crashing."""
-        import sys
 
         step = Step(
             id="a:bytes",
@@ -409,8 +408,6 @@ class RunnerRobustnessTests(unittest.TestCase):
 
     def test_timeout_returns_promptly_with_setsid_grandchild(self) -> None:
         """A setsid grandchild holding the pipe cannot hang the timeout."""
-        import sys
-        import time
 
         step = Step(
             id="a:daemon",
@@ -434,7 +431,6 @@ class RunnerRobustnessTests(unittest.TestCase):
 
     def test_timeout_output_kept_when_grandchild_holds_pipe(self) -> None:
         """Bytes printed before a timeout survive into the result and log."""
-        import sys
 
         step = Step(
             id="a:daemon",
@@ -475,8 +471,6 @@ class RunnerRobustnessTests(unittest.TestCase):
 
     def test_timeout_snapshots_decode_bytes_and_keep_str(self) -> None:
         """Byte-valued timeout snapshots decode; str and None are unchanged."""
-        import subprocess
-        import time
 
         scenarios = [
             (
@@ -532,7 +526,6 @@ class RunnerRobustnessTests(unittest.TestCase):
 
     def test_timeout_exit_code_is_signal_death(self) -> None:
         """Timeout results carry the killed child's real returncode."""
-        import sys
 
         if zxcp_ci.is_windows():
             self.skipTest("POSIX signal returncodes only")
@@ -553,7 +546,6 @@ class RunnerRobustnessTests(unittest.TestCase):
 
     def test_invalid_timeout_is_env_not_crash(self) -> None:
         """NaN/inf timeouts report env instead of raising ValueError."""
-        import sys
 
         step = Step(
             id="a:ok",
@@ -565,7 +557,6 @@ class RunnerRobustnessTests(unittest.TestCase):
 
     def test_output_is_capped(self) -> None:
         """Captured output retains only a bounded tail."""
-        import sys
 
         step = Step(
             id="a:chatty",
@@ -579,8 +570,6 @@ class RunnerRobustnessTests(unittest.TestCase):
 
     def test_verbose_echo_once_no_bare_dollar_line(self) -> None:
         """Verbose echo is one indented line on stderr, never bare ``$ ``."""
-        import contextlib
-        import sys
 
         step = Step(id="a:echo", cmd=(sys.executable, "-c", "pass"), cwd=Path("."))
         err = io.StringIO()
@@ -594,8 +583,6 @@ class RunnerRobustnessTests(unittest.TestCase):
 
     def test_verbose_returns_captured_stdout_and_stderr(self) -> None:
         """Verbose mode streams to each stream and returns captured output."""
-        import contextlib
-        import sys
 
         step = Step(
             id="a:probe",
@@ -620,8 +607,6 @@ class RunnerRobustnessTests(unittest.TestCase):
 
     def test_non_verbose_captures_without_streaming(self) -> None:
         """Non-verbose mode captures output without streaming it live."""
-        import contextlib
-        import sys
 
         step = Step(
             id="a:probe",
@@ -876,34 +861,24 @@ class WindowsTimeoutCleanupTests(unittest.TestCase):
         run_case(None, 1)
 
 
-def _interrupt_signal(windows: bool | None = None) -> int:
+def _interrupt_signal() -> int:
     """Return the signal that interrupts a driver process.
-
-    Args:
-        windows: Windows form; defaults to the current platform.
 
     Returns:
         ``CTRL_C_EVENT`` on Windows, otherwise ``SIGINT``.
     """
-    if windows is None:
-        windows = zxcp_ci.is_windows()
-    if windows:
+    if zxcp_ci.is_windows():
         return getattr(signal, "CTRL_C_EVENT", 0)
     return signal.SIGINT
 
 
-def _interrupt_creationflags(windows: bool | None = None) -> int:
+def _interrupt_creationflags() -> int:
     """Return creation flags for a driver that must receive Ctrl-C.
-
-    Args:
-        windows: Windows form; defaults to the current platform.
 
     Returns:
         ``CREATE_NEW_PROCESS_GROUP`` on Windows, otherwise zero.
     """
-    if windows is None:
-        windows = zxcp_ci.is_windows()
-    if windows:
+    if zxcp_ci.is_windows():
         return getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     return 0
 
@@ -926,9 +901,6 @@ class SigintTests(unittest.TestCase):
 
     def test_sigint_kills_child_and_summarizes(self) -> None:
         """SIGINT to the driver kills its child and exits 130."""
-        import subprocess
-        import sys
-        import time
 
         scripts_dir = Path(__file__).resolve().parent.parent
         with tempfile.TemporaryDirectory() as directory:
@@ -976,9 +948,6 @@ class SigintTests(unittest.TestCase):
 
     def test_sigint_handler_never_blocks_on_child_lock(self) -> None:
         """SIGINT while the main thread holds the child lock still exits 130."""
-        import subprocess
-        import sys
-        import time
 
         scripts_dir = Path(__file__).resolve().parent.parent
         with tempfile.TemporaryDirectory() as directory:
@@ -1030,9 +999,6 @@ class SigintTests(unittest.TestCase):
 
     def test_sigint_kills_parallel_children_and_summarizes(self) -> None:
         """SIGINT in parallel lanes kills their children and exits 130."""
-        import subprocess
-        import sys
-        import time
 
         scripts_dir = Path(__file__).resolve().parent.parent
         with tempfile.TemporaryDirectory() as directory:
@@ -1089,10 +1055,6 @@ class SigintTests(unittest.TestCase):
 
     def test_parallel_sigint_summary_exit_agrees_with_process(self) -> None:
         """SIGINT in parallel lanes records cancelled steps and summary exit 130."""
-        import json
-        import subprocess
-        import sys
-        import time
 
         scripts_dir = Path(__file__).resolve().parent.parent
         with tempfile.TemporaryDirectory() as directory:
@@ -1206,7 +1168,6 @@ class FixedFilesTests(unittest.TestCase):
 
     def test_json_fixed_event_shape_and_order(self) -> None:
         """JsonReporter emits one fixed event before the summary."""
-        import json
 
         out, err = io.StringIO(), io.StringIO()
         reporter = zxcp_ci.JsonReporter(out=out, err=err)
@@ -1434,13 +1395,12 @@ class DurationFormatTests(unittest.TestCase):
 class PrettyRestyleTests(unittest.TestCase):
     """Check grouped pretty output, live line, verdict, ASCII fallback."""
 
-    def _reporter(self, out: object, err: object, *, color: bool = False) -> object:
+    def _reporter(self, out: object, err: object) -> object:
         """Build a pretty reporter for tests.
 
         Args:
             out: Output stream.
             err: Error stream.
-            color: Whether color is enabled.
 
         Returns:
             A PrettyReporter.
@@ -1448,7 +1408,6 @@ class PrettyRestyleTests(unittest.TestCase):
         return zxcp_ci.PrettyReporter(
             out=out,  # type: ignore[arg-type]
             err=err,  # type: ignore[arg-type]
-            color=color,
             environ={},
         )
 
@@ -1587,8 +1546,6 @@ class GithubSurrogateTests(unittest.TestCase):
 
     def test_github_real_child_non_utf8(self) -> None:
         """A real non-UTF-8 child in github format exits 1 with a summary."""
-        import subprocess
-        import sys
 
         scripts_dir = Path(__file__).resolve().parent.parent
         driver_code = (
@@ -1661,7 +1618,6 @@ class SpinnerPollTests(unittest.TestCase):
 
     def test_poll_spinner_frames_and_single_final_line(self) -> None:
         """A slow real step animates frames then settles to one final line."""
-        import sys
 
         out, err = FakeStream(tty=True), io.StringIO()
         reporter = zxcp_ci.PrettyReporter(out=out, err=err, color=True, environ={})

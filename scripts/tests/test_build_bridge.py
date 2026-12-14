@@ -15,12 +15,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import zxcp_ci
 from tests import load_script
 
 build_bridge = load_script("build_bridge", "build-bridge.py")
 BuildBridgeError = build_bridge.BuildBridgeError
-
-import zxcp_ci
 
 GOOD_JAVA = 'openjdk version "21.0.5" 2025-10-21'
 

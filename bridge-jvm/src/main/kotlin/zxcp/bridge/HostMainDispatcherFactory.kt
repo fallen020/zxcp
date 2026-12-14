@@ -8,7 +8,6 @@ import kotlinx.coroutines.internal.MainDispatcherFactory
 import java.util.concurrent.Executors
 import kotlin.coroutines.CoroutineContext
 
-/** Factory list type named by the dispatcher factory contract. */
 @OptIn(InternalCoroutinesApi::class)
 private typealias DispatcherFactories = List<MainDispatcherFactory>
 

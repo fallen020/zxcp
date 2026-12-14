@@ -25,15 +25,9 @@ open class Preference() {
 
     /** Whether this preference can be changed. */
     var isEnabled: Boolean = true
-        set(value) {
-            field = value
-        }
 
     /** Whether this preference is shown. */
     var isVisible: Boolean = true
-        set(value) {
-            field = value
-        }
 
     /** Default value recorded for this preference. The host records it; it does not apply it. */
     var defaultValue: Any? = null

@@ -24,9 +24,9 @@ use sha2::{Digest, Sha256};
 use crate::java::java_executable_name;
 
 /// Directory inside the data directory that holds managed runtimes.
-pub const JRE_DIR: &str = "jre";
+pub(crate) const JRE_DIR: &str = "jre";
 /// Name of the manifest that records the installed runtime.
-pub const MANIFEST_FILE: &str = "manifest.json";
+pub(crate) const MANIFEST_FILE: &str = "manifest.json";
 
 const MANIFEST_LOCK_FILE: &str = ".manifest.lock";
 const MANIFEST_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
@@ -179,7 +179,7 @@ impl HttpFetcher {
 }
 
 /// Largest page or cover body a header fetch will read, in bytes.
-pub const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 const MAX_REDIRECTS: usize = 5;
 
@@ -250,7 +250,7 @@ fn parse_url(url: &str) -> Option<ParsedUrl> {
 
 /// Returns the origin (`scheme://host:port`) of `url`, when it parses.
 #[must_use]
-pub fn origin_of(url: &str) -> Option<String> {
+pub(crate) fn origin_of(url: &str) -> Option<String> {
     parse_url(url).map(|parsed| parsed.origin)
 }
 

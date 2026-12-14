@@ -19,7 +19,7 @@ pub(crate) static CONFIG_READS: std::sync::atomic::AtomicUsize =
 
 /// Returns the default data directory for this platform.
 #[must_use]
-pub fn default_data_dir() -> PathBuf {
+pub(crate) fn default_data_dir() -> PathBuf {
     directories::ProjectDirs::from("", "", "zxcp").map_or_else(
         || std::env::temp_dir().join("zxcp"),
         |directories| directories.data_dir().to_path_buf(),

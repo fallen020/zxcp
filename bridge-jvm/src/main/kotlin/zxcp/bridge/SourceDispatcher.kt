@@ -25,7 +25,6 @@ import java.net.URI
 import java.net.URISyntaxException
 import eu.kanade.tachiyomi.source.model.Page as SourcePage
 
-/** Calls source methods and maps their models to the wire representation. */
 class SourceDispatcher {
     private val json = Json
 
@@ -34,14 +33,14 @@ class SourceDispatcher {
         const val PAGE_RESOLUTION_PARALLELISM = 8
     }
 
-    /** Returns the first page of popular series from the selected source. */
+    /** Returns a page of popular series from the selected source. */
     suspend fun popular(params: JsonObject?): JsonElement {
         val page = JsonParams.requiredInt(params, "page")
         val (source, namespace) = loadSource(params)
         return inPreferenceNamespace(namespace) { pageInfoOf(json, source.getPopularManga(page = page)) }
     }
 
-    /** Returns the first page of latest updates, or fails when unsupported. */
+    /** Returns a page of latest updates, or fails when unsupported. */
     suspend fun latest(params: JsonObject?): JsonElement {
         val page = JsonParams.requiredInt(params, "page")
         val (source, namespace) = loadSource(params)
@@ -51,7 +50,6 @@ class SourceDispatcher {
         return inPreferenceNamespace(namespace) { pageInfoOf(json, source.getLatestUpdates(page = page)) }
     }
 
-    /** Searches the selected source with the given query and supplied filter values. */
     suspend fun search(params: JsonObject?): JsonElement {
         val query = JsonParams.requiredString(params, "query")
         val page = JsonParams.requiredInt(params, "page")
@@ -63,7 +61,6 @@ class SourceDispatcher {
         }
     }
 
-    /** Returns combined series details and chapters from one source call. */
     suspend fun update(params: JsonObject?): JsonElement {
         val (source, namespace) = loadSource(params)
         val manga = SManga.create().apply { url = JsonParams.requiredString(params, "url") }
@@ -134,7 +131,6 @@ class SourceDispatcher {
         }
     }
 
-    /** Returns the filter definitions published by the selected source. */
     suspend fun filterList(params: JsonObject?): JsonElement {
         val (source, namespace) = loadSource(params)
         val definitions =
@@ -148,7 +144,6 @@ class SourceDispatcher {
         return definitions
     }
 
-    /** Returns the image URL the selected source resolves for one page. */
     suspend fun imageUrl(params: JsonObject?): JsonElement {
         val (source, namespace) = loadSource(params)
         val page =

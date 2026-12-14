@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-@file:Suppress("FunctionName")
+@file:Suppress("FunctionName") // published uppercase GET/POST names extensions link
 
 package eu.kanade.tachiyomi.network
 

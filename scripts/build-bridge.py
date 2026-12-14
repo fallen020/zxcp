@@ -282,7 +282,7 @@ def run_build(
         try:
             java_result = active_runner.run(java_step, timeout=timeout)
         except KeyboardInterrupt:
-            zxcp_ci._kill_active_children(active_runner)
+            zxcp_ci.kill_active_children(active_runner)
             cancelled_result = zxcp_ci.StepResult(
                 step=java_step,
                 status="cancelled",
@@ -297,7 +297,7 @@ def run_build(
         java_end_emitted = False
         deferred_reporter = _DeferredStepEndReporter(active_reporter)
         try:
-            finished_java = zxcp_ci._finish_result(java_result, log_dir)
+            finished_java = zxcp_ci.finish_result(java_result, log_dir)
             validation_error: BuildBridgeError | None = None
             if finished_java.status == "env":
                 validation_error = BuildBridgeError(
@@ -345,7 +345,7 @@ def run_build(
                 total_override=2,
             )
         except KeyboardInterrupt:
-            zxcp_ci._kill_active_children(active_runner)
+            zxcp_ci.kill_active_children(active_runner)
             if finished_java is None:
                 cancelled_result = zxcp_ci.StepResult(
                     step=java_step,
@@ -399,7 +399,6 @@ def run_build(
             active_reporter.summary([finished_java, failure_result], time.monotonic() - started)
             raise BuildBridgeError(f"Gradle finished without producing the expected JAR: {jar}")
         deferred_reporter.emit_deferred()
-        # Before the verdict: part of the gradle step's completion.
         active_reporter.note(f"Built {jar}")
         active_reporter.summary(all_results, time.monotonic() - started)
         return 0

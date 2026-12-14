@@ -428,9 +428,10 @@ private class ProbeServer {
                             client.getOutputStream().write(bytes)
                             client.getOutputStream().flush()
                         }
-                    } catch (_: Exception) {
+                    } catch (error: Exception) {
                         if (running.get()) {
                             // One broken connection must not stop later requests in this test run.
+                            System.err.println("probe test server connection failed: $error")
                         }
                     }
                 }

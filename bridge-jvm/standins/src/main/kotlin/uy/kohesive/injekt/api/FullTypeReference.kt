@@ -9,5 +9,13 @@ import java.lang.reflect.Type
 abstract class FullTypeReference<T> : TypeReference<T> {
     /** The reflected type argument captured from the subclass. */
     override val type: Type
-        get() = (javaClass.genericSuperclass as ParameterizedType).actualTypeArguments[0]
+        get() {
+            val parameterized =
+                javaClass.genericSuperclass as? ParameterizedType
+                    ?: error(
+                        "FullTypeReference must extend a parameterized type, " +
+                            "got ${javaClass.genericSuperclass}",
+                    )
+            return parameterized.actualTypeArguments[0]
+        }
 }

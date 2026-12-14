@@ -22,21 +22,17 @@ import java.io.Writer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** The frame a finished job should send back to its caller. */
 internal sealed interface LaunchOutcome {
     /** The job was cancelled, including work that ignored the cancel. */
     data object Cancelled : LaunchOutcome
 
-    /** The job completed and its result should be sent. */
     data object Succeeded : LaunchOutcome
 
-    /** The job failed with this message. */
     data class Failed(
         val message: String,
     ) : LaunchOutcome
 }
 
-/** Decides the response frame for a job outcome and its cancellation state. */
 internal fun launchOutcome(
     failure: Throwable?,
     contextActive: Boolean,

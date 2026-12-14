@@ -203,19 +203,30 @@ fn extension_summary(extension: &Extension) -> ExtensionSummary {
 }
 
 fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
+    fetch_capped(url, MAX_INDEX_BYTES, true, fetch_error)
+}
+
+fn fetch_capped(
+    url: &str,
+    max: u64,
+    check_status: bool,
+    map_error: fn(&str, String) -> Error,
+) -> Result<Vec<u8>> {
     let mut response = AGENT
         .get(url)
         .call()
-        .map_err(|error| fetch_error(url, error.to_string()))?;
-    let status = response.status().as_u16();
-    if status >= 400 {
-        return Err(Error::HttpStatus {
-            url: url.to_owned(),
-            status,
-        });
+        .map_err(|error| map_error(url, error.to_string()))?;
+    if check_status {
+        let status = response.status().as_u16();
+        if status >= 400 {
+            return Err(Error::HttpStatus {
+                url: url.to_owned(),
+                status,
+            });
+        }
     }
-    let bytes = read_capped(response.body_mut().as_reader(), MAX_INDEX_BYTES)
-        .map_err(|error| fetch_error(url, error.to_string()))?;
+    let bytes = read_capped(response.body_mut().as_reader(), max)
+        .map_err(|error| map_error(url, error.to_string()))?;
     Ok(bytes)
 }
 
@@ -229,12 +240,7 @@ fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
 /// Returns [`Error::Download`] for a failed fetch and [`Error::InstallIo`] when the file cannot
 /// be written.
 pub(crate) fn download_jar(url: &str, destination: &Path, max: u64) -> Result<()> {
-    let mut response = AGENT
-        .get(url)
-        .call()
-        .map_err(|error| download_error(url, error.to_string()))?;
-    let bytes = read_capped(response.body_mut().as_reader(), max)
-        .map_err(|error| download_error(url, error.to_string()))?;
+    let bytes = fetch_capped(url, max, false, download_error)?;
     let mut file = File::create(destination).map_err(|error| io_error(&error))?;
     file.write_all(&bytes).map_err(|error| io_error(&error))?;
     file.sync_all().map_err(|error| io_error(&error))

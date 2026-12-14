@@ -21,7 +21,6 @@ mod output;
 pub use bridge::{handshake_with, run_handshake_with, run_jre_with, verify_artifact_with};
 pub use cli::{Cli, Command, ExtCommand, JreCommand, RepoCommand, tracing_level};
 pub use commands::download::parse_retry_delays;
-pub use config::default_data_dir;
 pub use confirmation::{Confirmation, no_confirmation, terminal_confirmation};
 pub use output::{EXIT_CODE_TABLE, FAILURE_CODES};
 

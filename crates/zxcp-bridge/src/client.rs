@@ -405,7 +405,7 @@ impl BridgeClient {
         Ok(result.sources)
     }
 
-    /// Requests the first page of popular Series from one Source.
+    /// Requests a page of popular Series from one Source.
     pub async fn get_popular_manga(
         &self,
         path: &Path,
@@ -423,7 +423,7 @@ impl BridgeClient {
         .await
     }
 
-    /// Requests the first page of latest updates from one Source.
+    /// Requests a page of latest updates from one Source.
     ///
     /// # Errors
     ///

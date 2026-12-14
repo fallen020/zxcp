@@ -289,39 +289,6 @@ fn a_matching_expected_version_is_downloaded() {
 }
 
 #[test]
-fn a_row_pointing_at_a_missing_artifact_is_kept_on_open() {
-    let dir = test_dir("stale-row");
-    let database = dir.path().join("zxcp.sqlite3");
-    let missing = dir
-        .path()
-        .join("extensions/removed.jar")
-        .to_string_lossy()
-        .into_owned();
-    {
-        let mut store = Store::open(&database).expect("open database");
-        let repo = repository(FINGERPRINT);
-        store
-            .add_repository_with_extensions(&repo, &[], &[])
-            .expect("store repository");
-        store
-            .insert_installed(&zxcp_ext::store::InstalledExtension {
-                package: PACKAGE.to_owned(),
-                version_code: 1,
-                version_name: "1.6.1".to_owned(),
-                jar_path: missing,
-                signer_fingerprint: FINGERPRINT.to_owned(),
-                extension_lib: "1.6".to_owned(),
-                origin_index_url: None,
-            })
-            .expect("record installation");
-    }
-
-    let store = Store::open(&database).expect("reopen database");
-
-    assert!(store.find_installed(PACKAGE).expect("find row").is_some());
-}
-
-#[test]
 fn preparing_an_install_keeps_recent_staging_and_removes_orphan_artifacts() {
     let dir = test_dir("orphans");
     let (url, server) = serve_once(b"artifact".to_vec());

@@ -265,7 +265,6 @@ async fn a_later_fingerprint_change_is_reported_and_the_pin_is_kept() {
         while let Ok((mut socket, _)) = listener.accept().await {
             let requests = requests.clone();
             tokio::spawn(async move {
-                // Read the request head before replying, like serve().
                 let _ = read_request_head(&mut socket).await;
                 let request_number = requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 let payload = if request_number == 1 {
@@ -353,7 +352,6 @@ async fn a_changed_fingerprint_wins_over_a_failing_second_fetch() {
             let requests = requests.clone();
             let recorded = std::sync::Arc::clone(&recorded);
             tokio::spawn(async move {
-                // Read the request head before replying, like serve().
                 let request = read_request_head(&mut socket).await;
                 let request = String::from_utf8_lossy(&request);
                 let requested_path = request.split_whitespace().nth(1).unwrap_or("/").to_owned();
@@ -579,7 +577,6 @@ async fn a_stalled_index_server_fails_instead_of_hanging() {
     let (drip_tx, mut drip_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let server = tokio::spawn(async move {
         if let Ok((mut socket, _)) = listener.accept().await {
-            // Read the request head before replying, like serve().
             let _ = read_request_head(&mut socket).await;
             let header = "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n";
             let _ = socket.write_all(header.as_bytes()).await;

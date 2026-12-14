@@ -5,9 +5,7 @@ package zxcp.bridge
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 
-/** Maps source models to the wire representation. */
 object ModelMapping {
-    /** Maps one series to wire fields. */
     fun series(manga: SManga) =
         SeriesInfo(
             url = manga.url,
@@ -20,7 +18,6 @@ object ModelMapping {
             genre = manga.genre,
         )
 
-    /** Maps one chapter to wire fields. */
     fun chapter(chapter: SChapter) =
         ChapterInfo(
             url = chapter.url,

@@ -396,7 +396,6 @@ def _merge_base(
     SHA candidate is ignored because it names no commit.
 
     Args:
-        root: Repository root directory.
         explicit_base: Base ref from the command line, if given.
         environ: Environment mapping to read base settings from.
         collect: Function running a git command and returning lines.
@@ -566,7 +565,15 @@ CHANGED_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     ("jvm", ("bridge-jvm/",)),
-    ("workflow", (".github/workflows/", ".github/actions/")),
+    (
+        "workflow",
+        (
+            ".github/workflows/",
+            ".github/actions/",
+            ".github/build-setup.yml",
+            ".github/dependabot.yml",
+        ),
+    ),
 )
 
 QUICK_STEP_IDS: tuple[str, ...] = (
@@ -915,7 +922,7 @@ def collect_doctor_rows(
         DoctorRow(
             "uv",
             uv_version,
-            "any (gate runs pinned ruff 0.17.6 through uv)",
+            "any (gate runs pinned Ruff through uv)",
             "install uv",
         ),
         DoctorRow(
@@ -941,7 +948,7 @@ def collect_doctor_rows(
         DoctorRow(
             "actionlint",
             actionlint_found,
-            "1.7.12 on PATH (optional; CI installs it)",
+            "any on PATH (CI pins 1.7.12)",
             f"install from {ACTIONLINT_INSTALL_URL}",
             required=False,
         ),
@@ -964,7 +971,7 @@ def format_doctor(
     Returns:
         One aligned row per tool, hints wrapped under missing rows.
     """
-    ok_symbol, fail_symbol, skip_symbol = zxcp_ci._symbols_for(out_stream)
+    ok_symbol, fail_symbol, skip_symbol = zxcp_ci.symbols_for(out_stream)
     width = max((len(row.tool) for row in rows), default=0)
 
     def paint(code: str, text: str) -> str:

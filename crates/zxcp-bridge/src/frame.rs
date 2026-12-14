@@ -20,7 +20,6 @@ impl<R> FrameReader<R>
 where
     R: AsyncRead + Unpin,
 {
-    /// Wraps an async byte stream.
     pub(crate) fn new(inner: R) -> Self {
         Self {
             inner,

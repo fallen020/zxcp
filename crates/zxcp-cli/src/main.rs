@@ -57,7 +57,7 @@ fn exit_code(code: i32) -> u8 {
         Ok(code) => code,
         Err(error) => {
             eprintln!("zxcp: invalid exit code {code}: {error}");
-            u8::try_from(EXIT_ERROR).expect("documented exit code")
+            EXIT_ERROR.cast_unsigned() as u8
         }
     }
 }

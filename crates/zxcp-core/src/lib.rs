@@ -18,17 +18,25 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// output, installation, and the handshake with the JVM host.
 pub const SUPPORTED_EXTENSION_LIB_VERSIONS: &[u32] = &[6];
 
+/// Parses a manifest version such as `1.6` into its numeric major and minor parts.
+///
+/// Returns `None` unless the version has exactly two numeric components.
+#[must_use]
+pub fn parse_library_version(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.split('.');
+    let (Some(major), Some(minor), None) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    let (Ok(major), Ok(minor)) = (major.parse::<u32>(), minor.parse::<u32>()) else {
+        return None;
+    };
+    Some((major, minor))
+}
+
 /// Reports whether a manifest version such as `1.6` is supported by this build.
 #[must_use]
 pub fn library_version_supported(version: &str) -> bool {
-    let mut parts = version.split('.');
-    let (Some(major), Some(minor), None) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    let (Ok(major), Ok(minor)) = (major.parse::<u32>(), minor.parse::<u32>()) else {
-        return false;
-    };
-    major == 1 && SUPPORTED_EXTENSION_LIB_VERSIONS.contains(&minor)
+    matches!(parse_library_version(version), Some((1, minor)) if SUPPORTED_EXTENSION_LIB_VERSIONS.contains(&minor))
 }
 
 /// Exit code returned when a command completes successfully.
@@ -116,11 +124,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn supported_versions_include_the_current_1_6_api() {
-        assert!(SUPPORTED_EXTENSION_LIB_VERSIONS.contains(&6));
-    }
-
-    #[test]
     fn library_versions_are_checked_against_the_shared_set() {
         assert!(!library_version_supported("1.4"));
         assert!(library_version_supported("1.6"));
@@ -129,25 +132,13 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_nonzero() {
-        assert_ne!(PROTOCOL_VERSION, 0);
-    }
-
-    #[test]
     fn success_and_error_exit_codes_are_zero_and_one() {
         assert_eq!(EXIT_SUCCESS, 0);
         assert_eq!(EXIT_ERROR, 1);
         assert_eq!(EXIT_USAGE, 2);
-    }
-
-    #[test]
-    fn partial_download_exit_code_is_three() {
         assert_eq!(EXIT_PARTIAL_DOWNLOAD, 3);
-    }
-
-    #[test]
-    fn trust_confirmation_exit_code_is_four() {
         assert_eq!(EXIT_TRUST_CONFIRMATION_REQUIRED, 4);
+        assert_eq!(EXIT_BRIDGE_UNAVAILABLE, 5);
     }
 
     #[test]

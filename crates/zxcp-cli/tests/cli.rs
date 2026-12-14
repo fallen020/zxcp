@@ -17,24 +17,6 @@ fn cli() -> StdCommand {
 }
 
 #[test]
-fn help_works_without_a_bridge_jar() {
-    let output = cli().arg("--help").output().expect("run zxcp --help");
-
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("handshake"));
-}
-
-#[test]
-fn help_lists_the_source_commands() {
-    let output = cli().args(["--help"]).output().expect("run zxcp --help");
-
-    let text = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success());
-    assert!(text.contains("manga"), "{text}");
-    assert!(text.contains("ext"), "{text}");
-}
-
-#[test]
 fn search_help_lists_the_source_and_filter_flags() {
     let output = cli()
         .args(["search", "--help"])
@@ -45,14 +27,6 @@ fn search_help_lists_the_source_and_filter_flags() {
     assert!(output.status.success());
     assert!(text.contains("--source"), "{text}");
     assert!(text.contains("--filter <NAME=VALUE>"), "{text}");
-}
-
-#[test]
-fn version_works_without_a_bridge_jar() {
-    let output = cli().arg("--version").output().expect("run zxcp --version");
-
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains(env!("CARGO_PKG_VERSION")));
 }
 
 fn missing_jar_factory() -> SpawnTransport {

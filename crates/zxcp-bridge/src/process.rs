@@ -23,7 +23,7 @@ use tokio::{
 
 /// The most bridge stderr kept for one traced line; draining continues past
 /// the cap so a noisy child stays capped instead of blocking on a full pipe.
-pub const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
 
 /// How long process exit should wait for bridge reaping tasks to finish:
 /// the shutdown grace, a kill wait of the same length, and directory removal.

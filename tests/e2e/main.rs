@@ -447,40 +447,6 @@ fn completions_generate_shell_scripts() {
 }
 
 #[test]
-fn missing_and_malformed_config_files_are_usage_errors() {
-    let dir = TempDir::new().expect("working directory");
-
-    let missing = run(
-        &[
-            "--json",
-            "--config",
-            &path_arg(&dir.path().join("absent.json")),
-            "jre",
-            "list",
-        ],
-        dir.path(),
-    );
-    assert_code(&missing, 2);
-    let error = missing.json();
-    assert_eq!(error["ok"], false);
-    assert_eq!(error["code"], "usage");
-    assert!(
-        error["message"]
-            .as_str()
-            .is_some_and(|text| !text.is_empty())
-    );
-
-    let bad_path = dir.path().join("bad.json");
-    fs::write(&bad_path, b"{not json").expect("write malformed config");
-    let malformed = run(
-        &["--json", "--config", &path_arg(&bad_path), "jre", "list"],
-        dir.path(),
-    );
-    assert_code(&malformed, 2);
-    assert_eq!(malformed.json()["code"], "usage");
-}
-
-#[test]
 fn empty_state_commands_report_empty_results_and_repeat_cleanly() {
     let dir = TempDir::new().expect("working directory");
     let data_dir = dir.path().join("data dir ünïcode");

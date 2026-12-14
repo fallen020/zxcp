@@ -17,7 +17,6 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.putJsonArray
 
-/** Maps one filter definition to its wire form. */
 internal fun filterDefinition(filter: Filter<*>): JsonObject =
     when (filter) {
         is Filter.Header -> {
@@ -78,7 +77,6 @@ internal fun filterDefinition(filter: Filter<*>): JsonObject =
         }
     }
 
-/** Maps one recorded preference to its wire form. */
 internal fun preferenceDefinition(preference: Preference): JsonObject =
     buildJsonObject {
         put("kind", JsonPrimitive(preferenceKind(preference)))

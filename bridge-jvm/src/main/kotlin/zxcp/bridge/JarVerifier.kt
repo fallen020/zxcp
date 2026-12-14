@@ -82,8 +82,9 @@ object JarVerifier {
             // chunks so a large entry is never retained whole in memory.
             archive.getInputStream(entry).use { stream ->
                 val buffer = ByteArray(BUFFER_SIZE)
-                while (stream.read(buffer) >= 0) {
-                    // Discard: verification happens as the stream is read.
+                var read = stream.read(buffer)
+                while (read >= 0) {
+                    read = stream.read(buffer)
                 }
             }
         } catch (error: SecurityException) {

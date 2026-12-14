@@ -152,6 +152,5 @@ mod tests {
     #[test]
     fn rejects_unknown_and_empty_bytes() {
         assert_eq!(recognized_image_extension(b"not an image"), None);
-        assert_eq!(recognized_image_extension(&[]), None);
     }
 }

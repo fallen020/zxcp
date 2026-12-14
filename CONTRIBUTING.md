@@ -90,7 +90,7 @@ A failing step stops the run. The default run includes every scope, workflow lin
 
 Exit codes are `0` (pass), `1` (a gate step failed), `2` (usage error), and `3` (environment failure, such as a missing tool). Step summaries always show the real child exit code.
 
-Optional local hook (not installed by the scripts): point `.git/hooks/pre-commit` at `python3 scripts/check.py --quick --changed` to run the quick changed-scopes gate before committing. Set `ZXCP_SKIP_HOOKS=1` in the hook to bypass it.
+Optional local hook (not installed by the scripts): point `.git/hooks/pre-commit` at `python3 scripts/check.py --quick --changed` to run the quick changed-scopes gate before committing. `ZXCP_SKIP_HOOKS` is honored only if your hook checks it: set `ZXCP_SKIP_HOOKS=1` in the hook to bypass it (the scripts do not install or read it).
 
 For more gate options, run:
 

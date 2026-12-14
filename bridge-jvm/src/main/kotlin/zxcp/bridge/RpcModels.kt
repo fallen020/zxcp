@@ -7,7 +7,6 @@ import kotlinx.serialization.Serializable
 /** Wire version agreed by the CLI and the host. */
 const val PROTOCOL_VERSION = 1
 
-/** Version reported by this host. */
 const val BRIDGE_VERSION = "0.1.0"
 
 /** Wire code for the 1.6 API. */
@@ -16,7 +15,6 @@ const val LIBRARY_VERSION_1_6 = 6
 /** Extension Library Versions this host can load, as minor numbers of 1.x versions. */
 val SUPPORTED_LIBRARY_VERSIONS = listOf(LIBRARY_VERSION_1_6)
 
-/** One source offered by an extension. */
 @Serializable
 data class SourceInfo(
     val id: String,
@@ -24,7 +22,6 @@ data class SourceInfo(
     val language: String,
 )
 
-/** A series in catalogue output. */
 @Serializable
 data class SeriesInfo(
     val url: String,
@@ -37,7 +34,6 @@ data class SeriesInfo(
     val genre: String,
 )
 
-/** One chapter in series details. */
 @Serializable
 data class ChapterInfo(
     val url: String,
@@ -47,14 +43,12 @@ data class ChapterInfo(
     val dateUpload: Long,
 )
 
-/** One page of catalogue results. */
 @Serializable
 data class MangasPageInfo(
     val mangas: List<SeriesInfo>,
     val hasNextPage: Boolean,
 )
 
-/** Combined series details and chapters. */
 @Serializable
 data class SeriesUpdateInfo(
     val manga: SeriesInfo,

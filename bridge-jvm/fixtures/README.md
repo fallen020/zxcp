@@ -22,3 +22,14 @@ project's own `:api` stand-ins. They are not checked in.
   lists measured signature names from the published 1.6 API surface
   (class, method, and parameter types only, no code). The conformance test
   asserts every entry exists on the stand-in classes.
+
+## Signed fixture provenance
+
+`fixture.jar` in this directory is a frozen, checked-in signed binary: its
+signer digest is pinned in `JarVerifierTest`, so the file must not be
+regenerated silently. The sources under `src/fixture/` and the `fixtureJar`
+Gradle task produce only the unsigned precursor (`fixture-unsigned.jar`) for
+manual re-signing; no signing key is stored in this repository. To refresh
+the fixture, build the unsigned precursor, sign it by hand with the holder's
+key, replace `fixture.jar`, and update the pinned digest in
+`JarVerifierTest` in the same change.
