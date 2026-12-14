@@ -6,6 +6,7 @@ import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
+import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import eu.kanade.tachiyomi.source.online.HttpSource
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -63,22 +64,10 @@ class SourceDispatcher {
     }
 
     /** Returns combined series details and chapters from one source call. */
-    @Suppress("DEPRECATION") // the host calls the deprecated published chapter hook below
     suspend fun update(params: JsonObject?): JsonElement {
         val (source, namespace) = loadSource(params)
         val manga = SManga.create().apply { url = JsonParams.requiredString(params, "url") }
-        val result =
-            inPreferenceNamespace(namespace) {
-                source.getMangaUpdate(
-                    manga = manga,
-                    chapters = emptyList(),
-                    fetchDetails = true,
-                    fetchChapters = true,
-                )
-            }
-        (source as? HttpSource)?.let { httpSource ->
-            result.chapters.forEach { chapter -> httpSource.prepareNewChapter(chapter, result.manga) }
-        }
+        val result = mangaUpdate(source, namespace, manga)
         val info =
             SeriesUpdateInfo(
                 ModelMapping.series(result.manga),
@@ -87,30 +76,52 @@ class SourceDispatcher {
         return json.encodeToJsonElement(SeriesUpdateInfo.serializer(), info)
     }
 
+    /** Fetches series details and chapters for an already loaded source inside its preference namespace. */
+    @Suppress("DEPRECATION") // the host calls the deprecated published chapter hook below
+    internal suspend fun mangaUpdate(
+        source: Source,
+        namespace: String,
+        manga: SManga,
+    ): SMangaUpdate =
+        inPreferenceNamespace(namespace) {
+            val result =
+                source.getMangaUpdate(
+                    manga = manga,
+                    chapters = emptyList(),
+                    fetchDetails = true,
+                    fetchChapters = true,
+                )
+            (source as? HttpSource)?.let { httpSource ->
+                result.chapters.forEach { chapter -> httpSource.prepareNewChapter(chapter, result.manga) }
+            }
+            result
+        }
+
     /** Returns the pages of one chapter, with resolved image URLs and source request headers. */
     suspend fun pageList(params: JsonObject?): JsonElement {
         val (source, namespace) = loadSource(params)
         val chapter = SChapter.create().apply { url = JsonParams.requiredString(params, "url") }
-        val pages =
+        val (pages, headers) =
             inPreferenceNamespace(namespace) {
                 val listed = source.getPageList(chapter = chapter)
                 // Up to PAGE_RESOLUTION_PARALLELISM resolutions run at once on this one
                 // source instance, so an extension's image-URL resolution must tolerate
                 // concurrent calls from this host. Page order is preserved by awaitAll.
                 val semaphore = Semaphore(PAGE_RESOLUTION_PARALLELISM)
-                coroutineScope {
-                    listed
-                        .map { page ->
-                            async {
-                                semaphore.withPermit {
-                                    resolveImageUrl(source, page)
-                                    PageInfo(page.index, page.url, page.imageUrl, pageHeaders(source, page))
+                val resolved =
+                    coroutineScope {
+                        listed
+                            .map { page ->
+                                async {
+                                    semaphore.withPermit {
+                                        resolveImageUrl(source, page)
+                                        PageInfo(page.index, page.url, page.imageUrl, pageHeaders(source, page))
+                                    }
                                 }
-                            }
-                        }.awaitAll()
-                }
+                            }.awaitAll()
+                    }
+                resolved to (source as? HttpSource)?.headers
             }
-        val headers = (source as? HttpSource)?.headers
         return buildJsonObject {
             put("pages", json.encodeToJsonElement(ListSerializer(PageInfo.serializer()), pages))
             putJsonObject("headers") {

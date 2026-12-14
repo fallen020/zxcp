@@ -74,21 +74,26 @@ class PreferenceManager {
         }
 
         private fun sanitize(part: String): String {
-            val cleaned =
-                part
-                    .map { character ->
-                        if (character.isLetterOrDigit() || character in "._-") character else '_'
-                    }.joinToString("")
-                    .ifBlank { "_" }
-            if (cleaned == part) {
-                return cleaned
+            // Dot-only parts would navigate as relative path components, so they skip the plain fast path.
+            if (
+                part.isNotEmpty() &&
+                part.all { it.isLetterOrDigit() || it in "._-" } &&
+                !part.all { it == '.' }
+            ) {
+                return part
             }
-            val digest =
-                java.security.MessageDigest
-                    .getInstance("SHA-256")
-                    .digest(part.toByteArray(Charsets.UTF_8))
-                    .joinToString("") { "%02x".format(it) }
-            return cleaned + "-" + digest.substring(0, 8)
+            // A plain part never contains '~', so escaping each unsafe char as
+            // '~' plus its hex code keeps encoded parts distinct from plain ones.
+            // Dots are encoded too so dot-only parts stay contained.
+            return part
+                .map { character ->
+                    if (character.isLetterOrDigit() || character in "_-") {
+                        character.toString()
+                    } else {
+                        "~" + "%04x".format(character.code)
+                    }
+                }.joinToString("")
+                .ifBlank { "~" }
         }
 
         private fun preferencesRoot(): File {

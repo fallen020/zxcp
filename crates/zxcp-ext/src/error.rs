@@ -95,6 +95,13 @@ pub enum Error {
         url: String,
     },
 
+    /// The registration at an index URL changed after it was inspected for removal.
+    #[error("repository at {url} changed since it was inspected; nothing was removed")]
+    RepositoryChanged {
+        /// The index URL whose registration changed.
+        url: String,
+    },
+
     /// Several repositories share the name used to select one for removal.
     #[error("multiple repositories are named {name}")]
     AmbiguousRepositoryName {
@@ -143,6 +150,15 @@ pub enum Error {
     /// The store file exists but is empty, truncated, or not a readable database.
     #[error("store file is damaged: {path}: {detail}")]
     DamagedStore {
+        /// Path of the store file that could not be opened.
+        path: String,
+        /// Why the file was refused.
+        detail: String,
+    },
+
+    /// Another connection is using the store, so it cannot be opened right now.
+    #[error("store is busy: {path}: {detail}; wait or retry later")]
+    StoreBusy {
         /// Path of the store file that could not be opened.
         path: String,
         /// Why the file was refused.

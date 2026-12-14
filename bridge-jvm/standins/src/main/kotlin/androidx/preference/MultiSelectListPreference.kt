@@ -7,7 +7,7 @@ import android.content.Context
 /** Minimal stand-in for a multi-select list preference. */
 open class MultiSelectListPreference(
     context: Context,
-) : DialogPreference() {
+) : DialogPreference(context) {
     private var valuesState: MutableSet<String>? = null
 
     /** Labels shown for each entry value. */

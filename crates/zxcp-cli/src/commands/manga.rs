@@ -15,7 +15,7 @@ use crate::{
         sources_for_installed_all,
     },
     config::DATABASE_FILE,
-    output::{Failure, failure_for_bridge_error},
+    output::{Failure, escape_terminal, failure_for_bridge_error},
 };
 
 pub(crate) async fn run_manga(
@@ -34,10 +34,20 @@ pub(crate) async fn run_manga(
         return Failure::Usage.report(stdout, stderr, "--source must not be empty", json);
     }
     let database = data_dir.join(DATABASE_FILE);
+    // A colon prefix naming an installed package lists sources only for that
+    // package; any other prefix stays part of a whole source name.
+    let named_package = selector
+        .and_then(|value| value.split_once(':'))
+        .map(|(package, _)| package.to_owned());
     // rusqlite reads run on a blocking worker so a locked database cannot stall the runtime.
     let prepared = tokio::task::spawn_blocking(move || {
         let store = Store::open(&database)?;
-        let installed = store.list_installed()?;
+        let mut installed = store.list_installed()?;
+        let named_package =
+            named_package.filter(|package| installed.iter().any(|row| &row.package == package));
+        if let Some(package) = &named_package {
+            installed.retain(|row| row.package == *package);
+        }
         let declared: Vec<String> = installed
             .iter()
             .filter(|row| !row.extension_lib.is_empty())
@@ -180,18 +190,20 @@ fn emit_manga(
         "chapters": chapters,
     });
     let mut lines = vec![
-        format!("TITLE={}", series.title),
-        format!("AUTHOR={}", series.author),
-        format!("ARTIST={}", series.artist),
+        format!("TITLE={}", escape_terminal(&series.title)),
+        format!("AUTHOR={}", escape_terminal(&series.author)),
+        format!("ARTIST={}", escape_terminal(&series.artist)),
         format!("STATUS={}", status_label(series.status)),
-        format!("DESCRIPTION={}", series.description),
-        format!("GENRES={}", series.genre),
-        format!("COVER={}", series.thumbnail_url),
+        format!("DESCRIPTION={}", escape_terminal(&series.description)),
+        format!("GENRES={}", escape_terminal(&series.genre)),
+        format!("COVER={}", escape_terminal(&series.thumbnail_url)),
     ];
     for chapter in &update.chapters {
         lines.push(format!(
             "CHAPTER {} {} date={}",
-            chapter.chapter_number, chapter.name, chapter.date_upload
+            chapter.chapter_number,
+            escape_terminal(&chapter.name),
+            chapter.date_upload
         ));
     }
     let human = lines.join("\n");

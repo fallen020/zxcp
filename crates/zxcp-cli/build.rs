@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Generates the manual page from a full mirror of the public command tree.
+//! Generates the manual pages from a full mirror of the public command tree.
 
-use std::{env, fs, path::PathBuf};
+use std::{env, path::PathBuf};
 
 use clap::{Arg, ArgAction, Command};
 
@@ -11,13 +11,8 @@ fn main() {
         eprintln!("zxcp: OUT_DIR is not set; Cargo must run this build script");
         std::process::exit(1);
     };
-    let mut roff = Vec::new();
-    if let Err(error) = clap_mangen::Man::new(command_tree()).render(&mut roff) {
-        eprintln!("zxcp: cannot render manual page: {error}");
-        std::process::exit(1);
-    }
-    if let Err(error) = fs::write(PathBuf::from(directory).join("zxcp.1"), roff) {
-        eprintln!("zxcp: cannot write manual page: {error}");
+    if let Err(error) = clap_mangen::generate_to(command_tree(), PathBuf::from(directory)) {
+        eprintln!("zxcp: cannot generate manual pages: {error}");
         std::process::exit(1);
     }
     println!("cargo:rerun-if-changed=build.rs");

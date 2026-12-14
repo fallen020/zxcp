@@ -18,6 +18,7 @@ import re
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import zxcp_ci
@@ -31,6 +32,52 @@ _VERSION_PATTERN = re.compile(r'version\s+"([^"]+)"')
 
 class BuildBridgeError(Exception):
     """Raised when a build prerequisite is missing or unusable."""
+
+
+class _DeferredStepEndReporter:
+    """Hold step-end events until the caller validates the result.
+
+    Every other reporter call delegates to the wrapped reporter.
+    """
+
+    def __init__(self, inner: zxcp_ci.Reporter) -> None:
+        """Wrap ``inner``, holding its step-end events.
+
+        Args:
+            inner: Reporter receiving the held events once emitted.
+        """
+        self._inner = inner
+        self.deferred: zxcp_ci.StepResult | None = None
+
+    def __getattr__(self, name: str) -> object:
+        """Delegate reporter calls other than ``step_end`` to the inner reporter.
+
+        Args:
+            name: Attribute requested on the wrapped reporter.
+
+        Returns:
+            The inner reporter's attribute.
+        """
+        return getattr(self._inner, name)
+
+    def step_end(self, result: zxcp_ci.StepResult) -> None:
+        """Hold a step-end event instead of emitting it.
+
+        Args:
+            result: The step result to emit later.
+        """
+        self.deferred = result
+
+    def emit_deferred(self, result: zxcp_ci.StepResult | None = None) -> None:
+        """Emit the held step end, or a replacement result when given.
+
+        Args:
+            result: Replacement result to emit instead of the held one.
+        """
+        held = result if result is not None else self.deferred
+        self.deferred = None
+        if held is not None:
+            self._inner.step_end(held)
 
 
 def parse_java_major(output: str) -> int | None:
@@ -212,9 +259,10 @@ def run_build(
         log_dir: Per-step log directory, or ``None`` for no logs.
 
     Returns:
-        Zero on success, 130 when interrupted, otherwise the Gradle
-        wrapper's real exit code. Environment, timeout, and cancelled
-        failures raise ``BuildBridgeError`` instead of returning.
+        Zero on success, 130 when interrupted, and one when the Gradle
+        wrapper fails (its real exit code stays in the step result and
+        the error line). Environment, timeout, and cancelled failures
+        raise ``BuildBridgeError`` instead of returning.
 
     Raises:
         BuildBridgeError: If a build prerequisite is missing or the JAR
@@ -234,6 +282,7 @@ def run_build(
         try:
             java_result = active_runner.run(java_step, timeout=timeout)
         except KeyboardInterrupt:
+            zxcp_ci._kill_active_children(active_runner)
             cancelled_result = zxcp_ci.StepResult(
                 step=java_step,
                 status="cancelled",
@@ -244,53 +293,112 @@ def run_build(
             active_reporter.step_end(cancelled_result)
             active_reporter.summary([cancelled_result], time.monotonic() - started)
             return zxcp_ci.EXIT_INTERRUPTED
-        finished_java = zxcp_ci._finish_result(java_result, log_dir)
-        active_reporter.step_end(finished_java)
-        if finished_java.status == "env":
-            raise BuildBridgeError(
-                f"Java 21 or newer is required but `{executable}` was not found. "
-                "Install a JDK 21 or newer, set JAVA_HOME to it or put it on "
-                f"PATH, then run this script again. ({finished_java.output.strip()})"
-            )
-        if finished_java.status == "timeout":
-            raise BuildBridgeError(f"Java version check timed out after {timeout}s")
-        _classify_java_output(
-            finished_java.output,
-            finished_java.exit_code if finished_java.exit_code is not None else 1,
-            executable,
-        )
-        require_wrapper(project_dir, zxcp_ci.is_windows() if windows is None else windows)
+        finished_java: zxcp_ci.StepResult | None = None
+        java_end_emitted = False
+        deferred_reporter = _DeferredStepEndReporter(active_reporter)
+        try:
+            finished_java = zxcp_ci._finish_result(java_result, log_dir)
+            validation_error: BuildBridgeError | None = None
+            if finished_java.status == "env":
+                validation_error = BuildBridgeError(
+                    f"Java 21 or newer is required but `{executable}` was not found. "
+                    "Install a JDK 21 or newer, set JAVA_HOME to it or put it on "
+                    f"PATH, then run this script again. ({finished_java.output.strip()})"
+                )
+            elif finished_java.status == "timeout":
+                validation_error = BuildBridgeError(
+                    f"Java version check timed out after {timeout}s"
+                )
+            else:
+                try:
+                    _classify_java_output(
+                        finished_java.output,
+                        finished_java.exit_code if finished_java.exit_code is not None else 1,
+                        executable,
+                    )
+                    require_wrapper(
+                        project_dir, zxcp_ci.is_windows() if windows is None else windows
+                    )
+                except BuildBridgeError as error:
+                    validation_error = error
+            if validation_error is not None:
+                failure_result = (
+                    finished_java
+                    if finished_java.status in ("env", "timeout")
+                    else replace(finished_java, status="env")
+                )
+                java_end_emitted = True
+                active_reporter.step_end(failure_result)
+                active_reporter.summary([failure_result], time.monotonic() - started)
+                raise validation_error
+            java_end_emitted = True
+            active_reporter.step_end(finished_java)
 
-        gradle_results, _code = zxcp_ci.run_steps(
-            [gradle_step],
-            active_runner,
-            active_reporter,
-            timeout=timeout,
-            log_dir=log_dir,
-            emit_summary=False,
-            index_offset=1,
-            total_override=2,
-        )
+            gradle_results, _code = zxcp_ci.run_steps(
+                [gradle_step],
+                active_runner,
+                deferred_reporter,
+                timeout=timeout,
+                log_dir=log_dir,
+                emit_summary=False,
+                index_offset=1,
+                total_override=2,
+            )
+        except KeyboardInterrupt:
+            zxcp_ci._kill_active_children(active_runner)
+            if finished_java is None:
+                cancelled_result = zxcp_ci.StepResult(
+                    step=java_step,
+                    status="cancelled",
+                    exit_code=None,
+                    seconds=time.monotonic() - started,
+                    output="interrupted",
+                )
+                active_reporter.step_end(cancelled_result)
+                active_reporter.summary([cancelled_result], time.monotonic() - started)
+                return zxcp_ci.EXIT_INTERRUPTED
+            cancelled_result = zxcp_ci.StepResult(
+                step=gradle_step,
+                status="cancelled",
+                exit_code=None,
+                seconds=time.monotonic() - started,
+                output="interrupted",
+            )
+            if not java_end_emitted:
+                active_reporter.step_end(finished_java)
+            active_reporter.step_start(gradle_step, 2, 2)
+            active_reporter.step_end(cancelled_result)
+            active_reporter.summary([finished_java, cancelled_result], time.monotonic() - started)
+            return zxcp_ci.EXIT_INTERRUPTED
         all_results = [finished_java, *gradle_results]
         gradle_result = gradle_results[0]
         if gradle_result.status == "cancelled":
+            deferred_reporter.emit_deferred()
             active_reporter.summary(all_results, time.monotonic() - started)
             return zxcp_ci.EXIT_INTERRUPTED
         if gradle_result.status == "timeout":
+            deferred_reporter.emit_deferred()
             active_reporter.summary(all_results, time.monotonic() - started)
             raise BuildBridgeError(f"Gradle step timed out after {timeout}s")
         if gradle_result.status == "env":
+            deferred_reporter.emit_deferred()
             active_reporter.summary(all_results, time.monotonic() - started)
             raise BuildBridgeError(
                 f"cannot run the Gradle wrapper: {gradle_result.output.strip()}"
             )
         returncode = gradle_result.exit_code if gradle_result.exit_code is not None else 1
         if returncode != 0:
+            deferred_reporter.emit_deferred()
             active_reporter.summary(all_results, time.monotonic() - started)
-            return returncode
+            print(f"error: Gradle exited with code {returncode}", file=sys.stderr, flush=True)
+            return zxcp_ci.clamp_exit_code(returncode)
         jar = project_dir / "build" / "libs" / "bridge.jar"
         if not jar.is_file():
+            failure_result = replace(gradle_result, status="env")
+            deferred_reporter.emit_deferred(failure_result)
+            active_reporter.summary([finished_java, failure_result], time.monotonic() - started)
             raise BuildBridgeError(f"Gradle finished without producing the expected JAR: {jar}")
+        deferred_reporter.emit_deferred()
         # Before the verdict: part of the gradle step's completion.
         active_reporter.note(f"Built {jar}")
         active_reporter.summary(all_results, time.monotonic() - started)
@@ -379,11 +487,7 @@ def main(argv: list[str] | None = None) -> int:
     except BuildBridgeError as error:
         print(f"error: {error}", file=sys.stderr, flush=True)
         return zxcp_ci.EXIT_ENV
-    if returncode == zxcp_ci.EXIT_INTERRUPTED:
-        return zxcp_ci.EXIT_INTERRUPTED
-    if returncode != 0:
-        print(f"error: Gradle exited with code {returncode}", file=sys.stderr, flush=True)
-    return zxcp_ci.clamp_exit_code(returncode)
+    return returncode
 
 
 if __name__ == "__main__":

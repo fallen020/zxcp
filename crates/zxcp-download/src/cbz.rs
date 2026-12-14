@@ -113,11 +113,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temporary_sibling(destination: &Path) -> PathBuf {
     let count = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let name = destination.file_name().map_or_else(
-        || "archive".to_owned(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    let temporary_name = format!(".{name}.part-{}-{count}", std::process::id());
+    let temporary_name = format!(".part-{}-{count}", std::process::id());
     destination.with_file_name(temporary_name)
 }
 
@@ -209,6 +205,30 @@ mod tests {
 
         assert!(write_cbz(staging.path(), &[], &destination).is_err());
         assert!(!destination.exists());
+    }
+
+    #[test]
+    fn write_cbz_succeeds_for_a_max_length_destination_basename() {
+        let staging = staging_with_pages();
+        let name = format!("{}.cbz", "a".repeat(251));
+        assert_eq!(name.len(), 255);
+        let destination = staging.path().join(&name);
+        let pages = [
+            StagedPage {
+                number: 1,
+                extension: "png",
+            },
+            StagedPage {
+                number: 2,
+                extension: "jpg",
+            },
+        ];
+
+        write_cbz(staging.path(), &pages, &destination).expect("write CBZ");
+
+        let file = fs::File::open(&destination).expect("open CBZ");
+        let archive = ZipArchive::new(file).expect("read CBZ");
+        assert_eq!(archive.len(), 3);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import math
 import os
@@ -19,7 +20,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Protocol, TextIO
+from typing import BinaryIO, Protocol, TextIO
 
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -209,7 +210,7 @@ class StepResult:
         exit_code: The child's real exit code, or ``None`` when no
             child ran or it was killed after a timeout.
         seconds: Wall-clock duration of the step.
-        output: Captured output text, empty for live-streamed steps.
+        output: Captured output text, including live-streamed steps.
         log: Path of the per-step log file, when one was written.
         skip_reason: Why the step was skipped, for skip results.
         diagnostics: Short parsed failure locations, when available.
@@ -279,17 +280,54 @@ def _kill_group(process: subprocess.Popen[str]) -> None:
     Args:
         process: The child process whose group should be killed.
     """
-    killpg = getattr(os, "killpg", None)
-    if killpg is not None:
+    if is_windows():
         try:
-            killpg(process.pid, signal.SIGKILL)
+            result = subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            result = None
+        if result is not None and result.returncode == 0:
             return
-        except OSError:
-            pass
+    else:
+        killpg = getattr(os, "killpg", None)
+        if killpg is not None:
+            try:
+                killpg(process.pid, signal.SIGKILL)
+                return
+            except OSError:
+                pass
     try:
         process.kill()
     except OSError:
         pass
+
+
+def _timeout_snapshot_text(expired: subprocess.TimeoutExpired) -> str:
+    """Decode the output snapshot carried by a timeout exception.
+
+    Text-mode ``Popen`` still reports timeout snapshots as bytes,
+    so decode them with the capture encoding
+    (``utf-8``/``surrogateescape``). ``stderr`` is ``None`` when
+    merged into ``stdout`` and contributes nothing then.
+
+    Args:
+        expired: Exception raised when the deadline passes.
+
+    Returns:
+        Decoded snapshot text, empty when no snapshot was kept.
+    """
+    parts: list[str] = []
+    for value in (expired.output, expired.stderr):
+        if isinstance(value, bytes):
+            parts.append(value.decode("utf-8", "surrogateescape"))
+        elif isinstance(value, str):
+            parts.append(value)
+    return "".join(parts)
 
 
 def _collect_after_kill(process: subprocess.Popen[str], partial: str, *, verbose: bool) -> str:
@@ -301,7 +339,8 @@ def _collect_after_kill(process: subprocess.Popen[str], partial: str, *, verbose
     Args:
         process: The killed child process.
         partial: Output collected before the timeout expired.
-        verbose: Whether output streamed live (nothing to collect).
+        verbose: Whether output is tee-captured by reader threads;
+            ``partial`` is their snapshot.
 
     Returns:
         Whatever output was collected.
@@ -318,12 +357,15 @@ def _collect_after_kill(process: subprocess.Popen[str], partial: str, *, verbose
                 process.wait(timeout=1)
             except subprocess.TimeoutExpired:
                 pass
-        return ""
+        return partial
     try:
         output, _ = process.communicate(timeout=2)
         return output or partial
     except subprocess.TimeoutExpired as second:
-        if process.stdout is not None:
+        # On Windows the reader thread holds the pipe while reading, so
+        # closing here can block until a surviving descendant exits. The
+        # daemon reader closes the pipe itself once it sees end of file.
+        if process.stdout is not None and not is_windows():
             try:
                 process.stdout.close()
             except OSError:
@@ -336,10 +378,92 @@ def _collect_after_kill(process: subprocess.Popen[str], partial: str, *, verbose
             process.wait(timeout=1)
         except subprocess.TimeoutExpired:
             pass
-        second_output = second.output
-        if isinstance(second_output, str) and second_output:
+        second_output = _timeout_snapshot_text(second)
+        if second_output:
             return second_output
         return partial
+
+
+def _tee_stream(
+    stream: BinaryIO,
+    dest: TextIO,
+    captured: list[str],
+    lock: threading.Lock,
+) -> None:
+    """Stream one child pipe to ``dest`` while appending to ``captured``.
+
+    Chunks are read raw (no newline translation, partial lines stream
+    live) and decoded incrementally, matching the non-verbose decode.
+
+    Args:
+        stream: Child pipe to read.
+        dest: Stream receiving each chunk as it arrives.
+        captured: Shared capture list, appended under ``lock``.
+        lock: Guards ``captured`` against the sibling tee thread.
+    """
+    safe = _SafeTextStream(dest)
+    decoder = codecs.getincrementaldecoder("utf-8")("surrogateescape")
+    read_chunk = getattr(stream, "read1", stream.read)
+    try:
+        while True:
+            chunk = read_chunk(8192)
+            if not chunk:
+                break
+            text = decoder.decode(chunk)
+            if text:
+                with lock:
+                    captured.append(text)
+                try:
+                    safe.write(text)
+                    safe.flush()
+                except (OSError, ValueError):
+                    pass
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            with lock:
+                captured.append(tail)
+            try:
+                safe.write(tail)
+                safe.flush()
+            except (OSError, ValueError):
+                pass
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _join_tee_threads(threads: list[threading.Thread], grace: float) -> None:
+    """Give tee threads a bounded grace to drain their pipes to EOF.
+
+    Args:
+        threads: Tee threads to wait for.
+        grace: Total seconds to wait across all threads. An escaped
+            grandchild holding a pipe must not block the runner forever.
+    """
+    deadline = time.monotonic() + grace
+    for thread in threads:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        thread.join(timeout=remaining)
+
+
+def _captured_text(captured: list[str], lock: threading.Lock) -> str:
+    """Return a snapshot of the tee capture list.
+
+    Args:
+        captured: Shared capture list.
+        lock: Guards ``captured`` against the tee threads.
+
+    Returns:
+        The captured text so far.
+    """
+    with lock:
+        return "".join(captured)
 
 
 class SubprocessRunner:
@@ -352,7 +476,7 @@ class SubprocessRunner:
         """Create a runner.
 
         Args:
-            verbose: Stream command output live instead of capturing.
+            verbose: Stream command output live and capture it too.
         """
         self._verbose = verbose
         err_isatty = getattr(sys.stderr, "isatty", None)
@@ -361,6 +485,9 @@ class SubprocessRunner:
         ) and "NO_COLOR" not in os.environ
         self._active: set[subprocess.Popen[str]] = set()
         self._lock = threading.Lock()
+        self._cancelled_event: threading.Event | None = None
+        self._snapshot_taken = False
+        self._kill_claimed: set[subprocess.Popen[str]] = set()
 
     def _wait_sliced(
         self,
@@ -427,10 +554,47 @@ class SubprocessRunner:
                 if on_tick is not None:
                     on_tick()
 
-    def kill_active(self) -> None:
-        """Kill every currently running child process group."""
+    def _bind_cancellation(self, cancelled: threading.Event) -> None:
+        """Bind a run's cancellation event for registration checks.
+
+        Called by ``install_sigint_handler`` on the main thread before
+        any step runs, never from the handler itself.
+
+        Args:
+            cancelled: Event set when Ctrl-C is received.
+        """
         with self._lock:
-            active = list(self._active)
+            self._cancelled_event = cancelled
+            self._snapshot_taken = False
+
+    def _kill_once(self, process: subprocess.Popen[str]) -> None:
+        """Kill a child unless a cleanup path already claimed it.
+
+        The claim is taken under ``_lock`` together with the snapshot
+        in ``kill_active`` and the check at registration, so exactly
+        one path kills each child.
+
+        Args:
+            process: The child to kill at most once.
+        """
+        with self._lock:
+            if process in self._kill_claimed:
+                return
+            self._kill_claimed.add(process)
+        _kill_group(process)
+
+    def kill_active(self) -> None:
+        """Kill every currently running child process group.
+
+        Taking the snapshot also records that cancellation cleanup
+        began: children registered afterwards kill themselves at
+        registration instead of waiting for a snapshot that already
+        passed.
+        """
+        with self._lock:
+            self._snapshot_taken = True
+            active = [p for p in self._active if p not in self._kill_claimed]
+            self._kill_claimed.update(active)
         for process in active:
             _kill_group(process)
 
@@ -481,13 +645,37 @@ class SubprocessRunner:
         command = list(step.fix) if fix and step.fix else list(step.cmd)
         if not command:
             return finish("env", None, f"empty command for step {step.id}")
+        kill_now = False
+        captured: list[str] = []
+        capture_lock = threading.Lock()
+        tee_threads: list[threading.Thread] = []
+        process: subprocess.Popen[str] | None = None
         try:
             if self._verbose:
                 echo = f"  $ {' '.join(command)}"
                 if self._dim_echo:
                     echo = f"\033[2m{echo}\033[0m"
                 print(echo, file=sys.stderr, flush=True)
-                process = subprocess.Popen(command, cwd=step.cwd, start_new_session=True)
+                process = subprocess.Popen(
+                    command,
+                    cwd=step.cwd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+                for stream, dest in (
+                    (process.stdout, sys.stdout),
+                    (process.stderr, sys.stderr),
+                ):
+                    if stream is None:
+                        continue
+                    thread = threading.Thread(
+                        target=_tee_stream,
+                        args=(stream, dest, captured, capture_lock),
+                        daemon=True,
+                    )
+                    thread.start()
+                    tee_threads.append(thread)
             else:
                 process = subprocess.Popen(
                     command,
@@ -501,26 +689,57 @@ class SubprocessRunner:
                 )
         except OSError as error:
             return finish("env", None, f"{' '.join(command)}: {error}")
-        with self._lock:
-            self._active.add(process)
+        except KeyboardInterrupt:
+            # The child may already exist while registration has not run yet;
+            # claim its one kill here instead of orphaning it.
+            if process is not None:
+                self._kill_once(process)
+                with self._lock:
+                    self._kill_claimed.discard(process)
+            if self._verbose:
+                _join_tee_threads(tee_threads, grace=2)
+            raise
         try:
+            with self._lock:
+                cancelled = self._snapshot_taken or (
+                    self._cancelled_event is not None and self._cancelled_event.is_set()
+                )
+                if cancelled:
+                    self._kill_claimed.add(process)
+                    kill_now = True
+                else:
+                    self._active.add(process)
+            if kill_now:
+                _kill_group(process)
             try:
                 if self._verbose:
                     returncode = self._wait_sliced(process, timeout, on_tick)
-                    output = ""
+                    _join_tee_threads(tee_threads, grace=2)
+                    output = _captured_text(captured, capture_lock)
                 else:
                     output = self._communicate_sliced(process, timeout, on_tick)
                     returncode = process.returncode
             except subprocess.TimeoutExpired as expired:
-                partial = expired.output if isinstance(expired.output, str) else ""
-                _kill_group(process)
+                partial = _timeout_snapshot_text(expired)
+                self._kill_once(process)
+                if self._verbose:
+                    partial = _captured_text(captured, capture_lock) or partial
                 output = _collect_after_kill(process, partial, verbose=self._verbose)
+                if self._verbose:
+                    _join_tee_threads(tee_threads, grace=2)
+                    output = _captured_text(captured, capture_lock) or output
                 killed_code = process.returncode
                 raw = killed_code if killed_code not in (0, None) else None
                 return finish("timeout", raw, _cap_output(output or ""))
+        except KeyboardInterrupt:
+            self._kill_once(process)
+            if self._verbose:
+                _join_tee_threads(tee_threads, grace=2)
+            raise
         finally:
             with self._lock:
                 self._active.discard(process)
+                self._kill_claimed.discard(process)
         status = "pass" if returncode == 0 else "fail"
         return finish(status, returncode, _cap_output(output))
 
@@ -943,7 +1162,7 @@ _DIAGNOSTIC_RE = re.compile(
     r"^(?P<path>\S+):(?P<line>\d+):(?P<col>\d+)(?::\s*(?P<msg>.*))?$", re.MULTILINE
 )
 _CLIPPY_LOCATION_RE = re.compile(
-    r"^\s*-->\s*(?P<path>\S+?):(?P<line>\d+):(?P<col>\d+)", re.MULTILINE
+    r"^[ \t]*-->[ \t]*(?P<path>\S+?):(?P<line>\d+):(?P<col>\d+)", re.MULTILINE
 )
 _PANIC_LOCATION_RE = re.compile(r"panicked at (?P<path>\S+?):(?P<line>\d+):(?P<col>\d+)")
 _DIAGNOSTIC_CODE_RE = re.compile(r"^(?P<code>[A-Z]+\d+)\s+(?P<msg>.*)$")
@@ -1179,39 +1398,57 @@ def _run_one(
     return _finish_result(runner.run(step, fix=fix, timeout=timeout, on_tick=on_tick), log_dir)
 
 
+def _kill_active_children(runner: object) -> None:
+    """Kill a runner's active children, when the runner supports it.
+
+    Called from cancellation handling outside the SIGINT handler, where
+    the active-child lock can be acquired safely.
+
+    Args:
+        runner: Runner whose ``kill_active`` (when present) is called.
+    """
+    kill_active = getattr(runner, "kill_active", None)
+    if callable(kill_active):
+        kill_active()
+
+
 def install_sigint_handler(
     runner: object, cancelled: threading.Event
 ) -> Callable[..., object] | None:
     """Install the shared Ctrl-C handler on the main thread.
 
-    Kills active child groups, sets ``cancelled``, raises
-    ``KeyboardInterrupt``. Outside ``run_steps`` (build-bridge's Java
-    probe) callers install it too, so no child is orphaned.
+    The handler only records cancellation and raises
+    ``KeyboardInterrupt``; it never takes the active-child lock, so
+    Ctrl-C inside a locked section cannot deadlock. Active children
+    are killed by the deferred cancellation handling outside the
+    handler. Outside ``run_steps`` (build-bridge's Java probe)
+    callers install it too, so no child is orphaned.
 
     Args:
-        runner: Runner whose ``kill_active`` (when present) is called.
+        runner: Runner whose active children deferred cancellation
+            handling kills. The handler itself does not call it.
         cancelled: Event set when Ctrl-C is received.
 
     Returns:
         The previous handler to restore, or ``None`` when not on the
         main thread (nothing installed).
     """
+    bind = getattr(runner, "_bind_cancellation", None)
+    if callable(bind):
+        bind(cancelled)
 
     def handler(signum: int, frame: object) -> None:
-        """Kill active children, mark cancellation, and interrupt.
+        """Record cancellation and interrupt, without touching locks.
 
         Args:
             signum: Signal number received.
             frame: Interrupted stack frame.
 
         Raises:
-            KeyboardInterrupt: Always, after killing active children.
+            KeyboardInterrupt: Always, after recording cancellation.
         """
         del signum, frame
         cancelled.set()
-        kill_active = getattr(runner, "kill_active", None)
-        if callable(kill_active):
-            kill_active()
         raise KeyboardInterrupt
 
     if threading.current_thread() is not threading.main_thread():
@@ -1366,6 +1603,7 @@ def run_steps(
                     if result.status in ("fail", "env", "timeout") and not keep_going:
                         stopped = True
             except KeyboardInterrupt:
+                _kill_active_children(runner)
                 if current is not None:
                     cancelled_result = StepResult(
                         step=current,
@@ -1460,6 +1698,8 @@ def _run_steps_parallel(
                     )
                 else:
                     result = _run_one(step, runner, fix=fix, timeout=timeout, log_dir=log_dir)
+                    if cancelled.is_set() and result.status != "skip":
+                        result = replace(result, status="cancelled", exit_code=None)
                 results[position] = result
                 if result.status in ("fail", "env", "timeout") and not keep_going:
                     stop.set()
@@ -1469,8 +1709,12 @@ def _run_steps_parallel(
 
     with ThreadPoolExecutor(max_workers=min(jobs, len(lanes))) as pool:
         futures = [pool.submit(run_lane, scope, lane) for scope, lane in lanes.items()]
-        for future in futures:
-            future.result()
+        try:
+            for future in futures:
+                future.result()
+        except KeyboardInterrupt:
+            _kill_active_children(runner)
+            raise
 
 
 def default_log_dir(root: Path) -> Path:
@@ -1516,28 +1760,25 @@ class MissingTool:
     hint: str
 
 
-def _skip_hint(steps: list[Step], missing_name: str) -> str:
+def _skip_hint(steps: list[Step], excluded_ids: tuple[str, ...]) -> str:
     """Build the ``--only`` combination that avoids a missing tool.
 
     Args:
         steps: Selected steps in run order.
-        missing_name: Name of the missing tool.
+        excluded_ids: Ids of the steps that need the missing tool.
 
     Returns:
         Hint naming the scopes or step ids that do not need the tool.
     """
-    kept = [
-        step
-        for step in steps
-        if _nonrun_result(step) is None and tool_for_step(step) != missing_name
-    ]
+    excluded = set(excluded_ids)
+    kept = [step for step in steps if _nonrun_result(step) is None and step.id not in excluded]
     if not kept:
         return "no selected scope avoids it"
     kept_scopes = {step.id.split(":", 1)[0] for step in kept}
     dropped_scopes = {
         step.id.split(":", 1)[0]
         for step in steps
-        if _nonrun_result(step) is None and tool_for_step(step) == missing_name
+        if _nonrun_result(step) is None and step.id in excluded
     }
     if kept_scopes & dropped_scopes:
         ids = ",".join(step.id for step in kept)
@@ -1548,6 +1789,28 @@ def _skip_hint(steps: list[Step], missing_name: str) -> str:
         if scope not in scopes:
             scopes.append(scope)
     return f"run with --only {','.join(scopes)} to skip it"
+
+
+def _java_available(lookup: Callable[[str], str | None]) -> bool:
+    """Return whether the Java executable the JVM gate will run exists.
+
+    A set ``JAVA_HOME`` selects ``bin/java`` (``java.exe`` on Windows),
+    which must exist and be executable, matching the Gradle wrapper;
+    there is no fallback to ``PATH`` in that case. Without
+    ``JAVA_HOME``, ``java`` is resolved through ``PATH``.
+
+    Args:
+        lookup: Tool lookup callable like ``shutil.which``.
+
+    Returns:
+        True when a usable Java executable was found.
+    """
+    java_home = os.environ.get("JAVA_HOME", "").strip()
+    if java_home:
+        exe_name = "java.exe" if is_windows() else "java"
+        executable = Path(java_home) / "bin" / exe_name
+        return executable.is_file() and (is_windows() or os.access(executable, os.X_OK))
+    return lookup("java") is not None
 
 
 def preflight(
@@ -1573,13 +1836,15 @@ def preflight(
         if _nonrun_result(step) is not None:
             continue
         needed = tool_for_step(step)
+        java_missing = False
         if step.id == "jvm:gradle":
             wrapper = gradle_wrapper_path(step.cwd)
             if not wrapper.is_file():
                 needed = str(wrapper)
-            elif lookup("java") is None:
+            elif not _java_available(lookup):
                 needed = "java"
-        if needed is None or lookup(needed) is not None:
+                java_missing = True
+        if not java_missing and (needed is None or lookup(needed) is not None):
             continue
         if needed not in missing:
             missing[needed] = []
@@ -1589,7 +1854,7 @@ def preflight(
         MissingTool(
             name=name,
             step_ids=tuple(missing[name]),
-            hint=_skip_hint(steps, name),
+            hint=_skip_hint(steps, tuple(missing[name])),
         )
         for name in order
     ]

@@ -6,6 +6,7 @@
 //! unique temporary directory. Only a complete extraction is renamed into place.
 
 use std::{
+    collections::{HashMap, HashSet, VecDeque},
     fmt::Write as _,
     fs::{self, File},
     io::Cursor,
@@ -43,6 +44,17 @@ struct ManifestLock {
 
 impl ManifestLock {
     fn acquire(data_dir: &Path, timeout: Duration) -> Result<Self, JreError> {
+        Self::acquire_inner(data_dir, timeout, &|file, pid| {
+            use std::io::Write as _;
+            write!(file, "{pid}")
+        })
+    }
+
+    fn acquire_inner(
+        data_dir: &Path,
+        timeout: Duration,
+        write_owner: &dyn Fn(&mut File, u32) -> std::io::Result<()>,
+    ) -> Result<Self, JreError> {
         let path = data_dir.join(MANIFEST_LOCK_FILE);
         fs::create_dir_all(data_dir)
             .map_err(|error| JreError::Io(format!("{}: {error}", data_dir.display())))?;
@@ -54,9 +66,12 @@ impl ManifestLock {
                 .open(&path)
             {
                 Ok(mut file) => {
-                    use std::io::Write as _;
                     let pid = std::process::id();
-                    let _ = write!(file, "{pid}");
+                    if let Err(error) = write_owner(&mut file, pid) {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(JreError::Io(format!("{}: {error}", path.display())));
+                    }
                     return Ok(Self { path, pid });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -322,21 +337,20 @@ fn is_absolute_url(location: &str) -> bool {
 }
 
 fn normalize_path(path: &str) -> String {
+    // Callers re-add the leading slash, so drop only that root marker.
+    // Later empty segments are real segments and must survive.
+    let path = path.strip_prefix('/').unwrap_or(path);
     let mut segments: Vec<&str> = Vec::new();
     for segment in path.split('/') {
         match segment {
-            "" | "." => {}
+            "." => {}
             ".." => {
                 segments.pop();
             }
             other => segments.push(other),
         }
     }
-    let mut normalized = segments.join("/");
-    if path.ends_with('/') && !normalized.is_empty() {
-        normalized.push('/');
-    }
-    normalized
+    segments.join("/")
 }
 
 fn resolve_redirect(current_url: &str, location: &str) -> Result<String, JreError> {
@@ -597,10 +611,25 @@ pub fn install_jre(data_dir: &Path, fetcher: &dyn AssetFetcher) -> Result<Manage
 
 type ManifestWriter = dyn Fn(&Path, &ManagedJre) -> Result<(), JreError>;
 
+type PublishHook = dyn Fn() -> Result<(), JreError>;
+
 fn install_jre_inner(
     data_dir: &Path,
     fetcher: &dyn AssetFetcher,
     write: &ManifestWriter,
+) -> Result<ManagedJre, JreError> {
+    install_jre_with_publish_hook(data_dir, fetcher, write, &|| Ok(()))
+}
+
+// The publish hook is a test seam for a crash after staging and before the
+// replacement is placed: returning an error abandons the install at that
+// point without restoring anything, matching the on-disk state a killed
+// process would leave. Production passes a no-op hook.
+fn install_jre_with_publish_hook(
+    data_dir: &Path,
+    fetcher: &dyn AssetFetcher,
+    write: &ManifestWriter,
+    before_publish: &PublishHook,
 ) -> Result<ManagedJre, JreError> {
     let query = host_asset_query()?;
     let response = fetcher.fetch(&query.url)?;
@@ -632,60 +661,64 @@ fn install_jre_inner(
         root: runtime_root,
         java,
     } = find_runtime(&staging.path).ok_or(JreError::MissingJava)?;
-    sweep_path_links(&runtime_root)?;
     tracing::debug!(java = %java.display(), "prepared managed runtime");
 
     let directory = directory_name(&asset.version);
     let target = root.join(&directory);
-    let previous = if target.exists() {
-        Some(root.join(format!(".previous-{token}")))
+    // Publish beside the selected runtime under a fresh name when the
+    // version-derived name is taken (a same-version reinstall), so the
+    // manifest keeps pointing at the complete previous runtime until the
+    // replacement is in place. The manifest rewrite below is then the only
+    // step that changes which runtime is selected, and both runtimes exist
+    // at that moment. Renaming onto the absent fresh name also avoids
+    // renaming over an existing directory, which Windows refuses.
+    let publish_directory = if target.exists() {
+        format!("{directory}-{token}")
     } else {
-        None
+        directory.clone()
     };
-    if let Some(previous) = &previous {
-        fs::rename(&target, previous).map_err(|error| {
-            JreError::Io(format!("cannot set aside {}: {error}", target.display()))
-        })?;
-    }
-    if let Err(error) = fs::rename(&runtime_root, &target) {
-        if let Some(previous) = &previous {
-            let _ = fs::rename(previous, &target);
-        }
+    let publish = root.join(&publish_directory);
+    sweep_install_leftovers(
+        &root,
+        prior.as_ref().map(|prior| prior.directory.as_str()),
+        &staging.path,
+    )?;
+    before_publish()?;
+    if let Err(error) = fs::rename(&runtime_root, &publish) {
         return Err(JreError::Io(format!(
             "cannot publish {}: {error}",
-            target.display()
+            publish.display()
         )));
     }
     if runtime_root == staging.path {
         staging.disarm();
     }
+    // Sweep under the published directory name, before the manifest selects
+    // this runtime: `..` segments must resolve as they will in the published
+    // layout, so a link that re-enters by the staging name is rejected here
+    // instead of dangling after the rename.
+    if let Err(error) = sweep_path_links(&publish) {
+        let _ = fs::remove_dir_all(&publish);
+        return Err(error);
+    }
 
     let installed = ManagedJre {
         version: asset.version,
-        directory,
+        directory: publish_directory,
         os: query.os.to_owned(),
         arch: query.arch.to_owned(),
     };
     if let Err(error) = write(&root, &installed) {
-        let failed = root.join(format!(".failed-{token}"));
-        let _ = fs::rename(&target, &failed);
-        if let Some(previous) = &previous {
-            fs::rename(previous, &target).map_err(|restore| {
-                JreError::Io(format!(
-                    "manifest publish failed ({error}); cannot restore the earlier runtime: {restore}"
-                ))
-            })?;
-        }
-        let _ = fs::remove_dir_all(&failed);
+        let _ = fs::remove_dir_all(&publish);
         return Err(error);
-    }
-    if let Some(previous) = previous {
-        let _ = fs::remove_dir_all(previous);
     }
     if let Some(prior) = prior
         && prior.directory != installed.directory
     {
         let _ = fs::remove_dir_all(root.join(prior.directory));
+    }
+    if directory != installed.directory {
+        let _ = fs::remove_dir_all(&target);
     }
     Ok(installed)
 }
@@ -836,7 +869,9 @@ fn extract_archive(kind: ArchiveKind, bytes: &[u8], stage: &Path) -> Result<(), 
             let entries = archive
                 .entries()
                 .map_err(|error| JreError::Archive(error.to_string()))?;
-            let mut symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+            let mut symlinks: Vec<(PathBuf, PathBuf, SymlinkTargetKind)> = Vec::new();
+            let mut directories: Vec<PathBuf> = Vec::new();
+            let mut files: Vec<PathBuf> = Vec::new();
             for entry in entries {
                 let mut entry = entry.map_err(|error| JreError::Archive(error.to_string()))?;
                 let path = entry
@@ -856,8 +891,17 @@ fn extract_archive(kind: ArchiveKind, bytes: &[u8], stage: &Path) -> Result<(), 
                 if entry_type.is_symlink() {
                     let link = link_name
                         .ok_or_else(|| JreError::UnsafeEntry(path.display().to_string()))?;
-                    symlinks.push((normalized_entry_path(&path), link));
+                    symlinks.push((
+                        normalized_entry_path(&path),
+                        link,
+                        SymlinkTargetKind::Unknown,
+                    ));
                     continue;
+                }
+                if entry_type.is_dir() {
+                    directories.push(normalized_entry_path(&path));
+                } else {
+                    files.push(normalized_entry_path(&path));
                 }
                 let unpacked = entry
                     .unpack_in(stage)
@@ -865,6 +909,35 @@ fn extract_archive(kind: ArchiveKind, bytes: &[u8], stage: &Path) -> Result<(), 
                 if !unpacked {
                     return Err(JreError::UnsafeEntry(path.display().to_string()));
                 }
+            }
+            // Record each link's target kind from the collected entries
+            // before creating any link, so the choice does not depend on
+            // intermediate links already existing or targets being on disk.
+            let directory_set: HashSet<PathBuf> = directories.iter().cloned().collect();
+            let file_set: HashSet<PathBuf> = files.iter().cloned().collect();
+            let mut implied_directories: HashSet<PathBuf> = HashSet::new();
+            for path in directories
+                .iter()
+                .chain(&files)
+                .chain(symlinks.iter().map(|(path, _, _)| path))
+            {
+                implied_directories.extend(path.ancestors().skip(1).map(Path::to_path_buf));
+            }
+            // The last entry for a path is the one left on disk, so a later
+            // insert replaces an earlier link target at the same path.
+            let mut link_targets: HashMap<PathBuf, PathBuf> = HashMap::new();
+            for (path, link, _) in &symlinks {
+                link_targets.insert(path.clone(), link.clone());
+            }
+            for (path, link, kind) in &mut symlinks {
+                *kind = recorded_target_kind(
+                    path,
+                    link,
+                    &directory_set,
+                    &file_set,
+                    &implied_directories,
+                    &link_targets,
+                );
             }
             create_collected_symlinks(symlinks, stage)?;
         }
@@ -956,108 +1029,150 @@ fn guard_link(entry_path: &Path, link: &Path, hard_link: bool) -> Result<(), Jre
 
 /// Creates every collected symlink after the regular entries exist.
 ///
-/// Ready symlinks are created first. When none are ready, the fallback
-/// creates symlinks whose ancestors and target path hold no still-pending
-/// symlink, shrinking the pending set each round.
+/// Each link's dependencies are the collected symlinks at its parent
+/// ancestors, at every pending path its target traversal crosses with
+/// `..`, and at every ancestor of its resolved target. Ready links
+/// (dependencies created and the target present in the stage) are created
+/// first. Links whose target stays missing are then created in the
+/// fallback phase, which only waits for the same dependencies. A link in
+/// a dependency cycle, or one whose target cannot be resolved inside the
+/// archive, is never created; the first such link in archive order is
+/// reported. Dependencies are always created first, so creation order
+/// does not decide the Windows symlink type: the type choice reads the
+/// kind recorded from the collected archive entries (see
+/// `recorded_target_kind`), and only an unknown kind falls back to
+/// checking the target on disk at creation time.
 fn create_collected_symlinks(
-    symlinks: Vec<(PathBuf, PathBuf)>,
+    symlinks: Vec<(PathBuf, PathBuf, SymlinkTargetKind)>,
     stage: &Path,
 ) -> Result<(), JreError> {
-    let mut pending = symlinks;
-    while !pending.is_empty() {
-        let pending_paths: Vec<PathBuf> = pending.iter().map(|(path, _)| path.clone()).collect();
-        let mut deferred: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut progressed = false;
-        for (path, link) in pending {
-            if symlink_ready(&path, &link, stage, &pending_paths) {
-                create_symlink(&path, &link, stage)?;
-                progressed = true;
-            } else {
-                deferred.push((path, link));
-            }
+    let count = symlinks.len();
+    let mut by_path: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+    for (index, (path, _, _)) in symlinks.iter().enumerate() {
+        by_path
+            .entry(normalized_entry_path(path))
+            .or_default()
+            .push(index);
+    }
+    let mut plans: Vec<SymlinkPlan> = Vec::with_capacity(count);
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut remaining: Vec<usize> = Vec::with_capacity(count);
+    for (index, (path, link, _)) in symlinks.iter().enumerate() {
+        let plan = symlink_dependencies(path, link, &by_path);
+        for dependency in &plan.dependencies {
+            dependents[*dependency].push(index);
         }
-        if deferred.is_empty() {
-            break;
+        remaining.push(plan.dependencies.len());
+        plans.push(plan);
+    }
+    let mut created = vec![false; count];
+    let mut parked: Vec<usize> = Vec::new();
+    let mut queue: VecDeque<usize> = (0..count)
+        .filter(|index| remaining[*index] == 0 && plans[*index].target.is_some())
+        .collect();
+    while let Some(index) = queue.pop_front() {
+        let ready = plans[index]
+            .target
+            .as_ref()
+            .is_some_and(|target| stage.join(target).symlink_metadata().is_ok());
+        if !ready {
+            parked.push(index);
+            continue;
         }
-        if !progressed {
-            let mut remaining = deferred;
-            while !remaining.is_empty() {
-                let remaining_paths: Vec<PathBuf> =
-                    remaining.iter().map(|(path, _)| path.clone()).collect();
-                let mut still: Vec<(PathBuf, PathBuf)> = Vec::new();
-                let mut created_any = false;
-                for (path, link) in remaining {
-                    if fallback_eligible(&path, &link, &remaining_paths) {
-                        create_symlink(&path, &link, stage)?;
-                        created_any = true;
-                    } else {
-                        still.push((path, link));
-                    }
-                }
-                if still.is_empty() {
-                    break;
-                }
-                if !created_any {
-                    let Some((path, _)) = still.first() else {
-                        break;
-                    };
-                    return Err(JreError::UnsafeEntry(path.display().to_string()));
-                }
-                remaining = still;
-            }
-            break;
-        }
-        pending = deferred;
+        let (path, link, kind) = &symlinks[index];
+        create_symlink(path, link, *kind, stage)?;
+        created[index] = true;
+        release_dependents(index, &dependents, &plans, &mut remaining, &mut queue);
+    }
+    parked.sort_unstable();
+    let mut queue: VecDeque<usize> = parked.into_iter().collect();
+    while let Some(index) = queue.pop_front() {
+        let (path, link, kind) = &symlinks[index];
+        create_symlink(path, link, *kind, stage)?;
+        created[index] = true;
+        release_dependents(index, &dependents, &plans, &mut remaining, &mut queue);
+    }
+    if let Some(index) = created.iter().position(|done| !done) {
+        return Err(JreError::UnsafeEntry(
+            symlinks[index].0.display().to_string(),
+        ));
     }
     Ok(())
 }
 
-/// Reports whether a collected symlink can be created now.
-///
-/// Creation waits until no ancestor is a still-pending symlink and the
-/// target path exists, so a symlink to another collected symlink is
-/// created only after the intermediate symlink.
-fn symlink_ready(entry_path: &Path, link: &Path, stage: &Path, pending_paths: &[PathBuf]) -> bool {
-    let normalized_entry = normalized_entry_path(entry_path);
-    if has_pending_parent_symlink(&normalized_entry, pending_paths) {
-        return false;
-    }
-    match fallback_target(&normalized_entry, link, pending_paths) {
-        FallbackTarget::PendingSymlink | FallbackTarget::Unresolvable => false,
-        FallbackTarget::Resolved(target) => {
-            if target
-                .ancestors()
-                .any(|ancestor| pending_paths.iter().any(|pending| pending == ancestor))
-            {
-                return false;
-            }
-            stage.join(target).symlink_metadata().is_ok()
+/// Decrements the dependents of a created link, queueing each one whose
+/// dependencies are all created and whose target resolved.
+fn release_dependents(
+    index: usize,
+    dependents: &[Vec<usize>],
+    plans: &[SymlinkPlan],
+    remaining: &mut [usize],
+    queue: &mut VecDeque<usize>,
+) {
+    for dependent in &dependents[index] {
+        remaining[*dependent] -= 1;
+        if remaining[*dependent] == 0 && plans[*dependent].target.is_some() {
+            queue.push_back(*dependent);
         }
     }
 }
 
-fn has_pending_parent_symlink(entry_path: &Path, pending_paths: &[PathBuf]) -> bool {
-    entry_path
-        .ancestors()
-        .skip(1)
-        .any(|ancestor| pending_paths.iter().any(|pending| pending == ancestor))
+/// The collected symlinks that must be created before one link, and the
+/// archive path its target resolves to. A `None` target means the link
+/// traversal escapes the archive root or is absolute, so the link can
+/// never be created.
+struct SymlinkPlan {
+    dependencies: Vec<usize>,
+    target: Option<PathBuf>,
 }
 
-/// Ancestor symlinks and symlinks on the target path are created first,
-/// so the Windows type choice sees the intermediate symlink already in
-/// place. A dangling final target has no evidence of its kind: on
-/// Windows it gets a file symlink, which is wrong when the intended
-/// target is a directory.
-fn fallback_eligible(entry_path: &Path, link: &Path, pending_paths: &[PathBuf]) -> bool {
-    let normalized_entry = normalized_entry_path(entry_path);
-    if has_pending_parent_symlink(&normalized_entry, pending_paths) {
-        return false;
+fn symlink_dependencies(
+    entry_path: &Path,
+    link: &Path,
+    by_path: &HashMap<PathBuf, Vec<usize>>,
+) -> SymlinkPlan {
+    fn extend_with(deps: &mut Vec<usize>, by_path: &HashMap<PathBuf, Vec<usize>>, path: &Path) {
+        if let Some(indices) = by_path.get(path) {
+            deps.extend(indices.iter().copied());
+        }
     }
-    match fallback_target(&normalized_entry, link, pending_paths) {
-        FallbackTarget::PendingSymlink | FallbackTarget::Unresolvable => false,
-        FallbackTarget::Resolved(target) => !target
-            .ancestors()
-            .any(|ancestor| pending_paths.iter().any(|pending| pending == ancestor)),
+    let normalized_entry = normalized_entry_path(entry_path);
+    let mut dependencies: Vec<usize> = Vec::new();
+    for ancestor in normalized_entry.ancestors().skip(1) {
+        extend_with(&mut dependencies, by_path, ancestor);
+    }
+    let mut normalized = normalized_entry
+        .parent()
+        .map_or_else(PathBuf::new, normalized_entry_path);
+    for component in link.components() {
+        match component {
+            Component::Normal(name) => normalized.push(name),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                extend_with(&mut dependencies, by_path, &normalized);
+                if !normalized.pop() {
+                    return SymlinkPlan {
+                        dependencies: Vec::new(),
+                        target: None,
+                    };
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return SymlinkPlan {
+                    dependencies: Vec::new(),
+                    target: None,
+                };
+            }
+        }
+    }
+    for ancestor in normalized.ancestors() {
+        extend_with(&mut dependencies, by_path, ancestor);
+    }
+    dependencies.sort_unstable();
+    dependencies.dedup();
+    SymlinkPlan {
+        dependencies,
+        target: Some(normalized),
     }
 }
 
@@ -1071,32 +1186,121 @@ fn normalized_entry_path(path: &Path) -> PathBuf {
     normalized
 }
 
-enum FallbackTarget {
-    Resolved(PathBuf),
-    PendingSymlink,
-    Unresolvable,
+/// The kind of a collected symlink target, recorded during extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SymlinkTargetKind {
+    Directory,
+    File,
+    Unknown,
 }
 
-fn fallback_target(entry_path: &Path, link: &Path, pending_paths: &[PathBuf]) -> FallbackTarget {
-    let mut normalized = entry_path
+/// Records the kind of a collected symlink target from the archive entries.
+///
+/// The target path is resolved against the collected entries, expanding
+/// collected symlinks on the way, so the result does not depend on what
+/// exists on disk when the link is created. A collected directory entry
+/// at the target, or any collected entry under the target, records a
+/// directory; a collected file entry at the target records a file.
+/// Anything else (including a target that escapes the archive root or a
+/// symlink cycle) is unknown.
+fn recorded_target_kind(
+    entry_path: &Path,
+    link: &Path,
+    directories: &HashSet<PathBuf>,
+    files: &HashSet<PathBuf>,
+    implied_directories: &HashSet<PathBuf>,
+    link_targets: &HashMap<PathBuf, PathBuf>,
+) -> SymlinkTargetKind {
+    let Some(target) = resolve_collected_target(entry_path, link, link_targets) else {
+        return SymlinkTargetKind::Unknown;
+    };
+    if target.as_os_str().is_empty() || directories.contains(&target) {
+        return SymlinkTargetKind::Directory;
+    }
+    if files.contains(&target) {
+        return SymlinkTargetKind::File;
+    }
+    if implied_directories.contains(&target) {
+        SymlinkTargetKind::Directory
+    } else {
+        SymlinkTargetKind::Unknown
+    }
+}
+
+/// Resolves a link target to a normalized archive path, expanding any
+/// collected symlink the path passes through. Returns `None` for an
+/// absolute target, a target that escapes the archive root, or a chain
+/// longer than the link step limit.
+fn resolve_collected_target(
+    entry_path: &Path,
+    link: &Path,
+    link_targets: &HashMap<PathBuf, PathBuf>,
+) -> Option<PathBuf> {
+    enum Part {
+        Name(std::ffi::OsString),
+        Parent,
+        Current,
+    }
+    fn queue_parts(path: &Path) -> Option<VecDeque<Part>> {
+        let mut queue = VecDeque::new();
+        for component in path.components() {
+            match component {
+                Component::Normal(name) => queue.push_back(Part::Name(name.to_os_string())),
+                Component::ParentDir => queue.push_back(Part::Parent),
+                Component::CurDir => queue.push_back(Part::Current),
+                Component::Prefix(_) | Component::RootDir => return None,
+            }
+        }
+        Some(queue)
+    }
+    let mut queue = queue_parts(link)?;
+    let mut resolved = normalized_entry_path(entry_path)
         .parent()
-        .map_or_else(PathBuf::new, normalized_entry_path);
-    for component in link.components() {
-        match component {
-            Component::Normal(name) => normalized.push(name),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if pending_paths.iter().any(|pending| pending == &normalized) {
-                    return FallbackTarget::PendingSymlink;
-                }
-                if !normalized.pop() {
-                    return FallbackTarget::Unresolvable;
+        .map_or_else(PathBuf::new, Path::to_path_buf);
+    let mut steps = 0usize;
+    while let Some(part) = queue.pop_front() {
+        steps += 1;
+        if steps > MAX_LINK_STEPS {
+            return None;
+        }
+        match part {
+            Part::Current => {}
+            Part::Parent => {
+                if !resolved.pop() {
+                    return None;
                 }
             }
-            Component::Prefix(_) | Component::RootDir => return FallbackTarget::Unresolvable,
+            Part::Name(name) => {
+                let mut candidate = resolved.clone();
+                candidate.push(&name);
+                // The index keeps the last collected entry for a path, the
+                // one left on disk.
+                let Some(pointed) = link_targets.get(&candidate) else {
+                    resolved.push(name);
+                    continue;
+                };
+                let mut spliced = queue_parts(pointed)?;
+                spliced.extend(queue);
+                queue = spliced;
+            }
         }
     }
-    FallbackTarget::Resolved(normalized)
+    Some(resolved)
+}
+
+/// Chooses the Windows symlink type from the recorded target kind.
+///
+/// A recorded directory or file wins over the target's state on disk at
+/// creation time, so a dangling directory link still gets a directory
+/// symlink. An unknown kind keeps the previous fallback: the type
+/// follows whether the target is a directory on disk right now.
+#[cfg(any(windows, test))]
+fn windows_symlink_is_dir(kind: SymlinkTargetKind, target_is_dir: bool) -> bool {
+    match kind {
+        SymlinkTargetKind::Directory => true,
+        SymlinkTargetKind::File => false,
+        SymlinkTargetKind::Unknown => target_is_dir,
+    }
 }
 
 /// Prepares the destination of one collected symlink inside the stage.
@@ -1140,11 +1344,17 @@ fn prepare_symlink_destination(entry_path: &Path, stage: &Path) -> Result<PathBu
 ///
 /// Archive targets use forward slashes on every platform. Rebuilding the
 /// target component by component stores a native relative target, so the
-/// installed link can be read back through the platform path handling. A
-/// target that resolves to an existing directory inside the stage gets a
-/// directory symlink; anything else gets a file symlink.
+/// installed link can be read back through the platform path handling. The
+/// symlink type follows the target kind recorded during extraction (see
+/// `recorded_target_kind`); only an unknown kind falls back to checking
+/// whether the target is a directory on disk right now.
 #[cfg(windows)]
-fn create_windows_symlink(entry_path: &Path, link: &Path, stage: &Path) -> Result<(), JreError> {
+fn create_windows_symlink(
+    entry_path: &Path,
+    link: &Path,
+    kind: SymlinkTargetKind,
+    stage: &Path,
+) -> Result<(), JreError> {
     let mut target = PathBuf::new();
     for component in link.components() {
         match component {
@@ -1161,7 +1371,7 @@ fn create_windows_symlink(entry_path: &Path, link: &Path, stage: &Path) -> Resul
         .parent()
         .map_or_else(|| stage.to_path_buf(), Path::to_path_buf);
     let resolved_target = parent.join(&target);
-    let link_result = if resolved_target.is_dir() {
+    let link_result = if windows_symlink_is_dir(kind, resolved_target.is_dir()) {
         std::os::windows::fs::symlink_dir(&target, &destination)
     } else {
         std::os::windows::fs::symlink_file(&target, &destination)
@@ -1172,18 +1382,27 @@ fn create_windows_symlink(entry_path: &Path, link: &Path, stage: &Path) -> Resul
 }
 
 /// Creates one collected symlink in the staging tree.
-fn create_symlink(entry_path: &Path, link: &Path, stage: &Path) -> Result<(), JreError> {
+///
+/// The recorded target kind only selects the Windows symlink type; Unix
+/// creation does not use it.
+fn create_symlink(
+    entry_path: &Path,
+    link: &Path,
+    kind: SymlinkTargetKind,
+    stage: &Path,
+) -> Result<(), JreError> {
     #[cfg(windows)]
     {
-        create_windows_symlink(entry_path, link, stage)
+        create_windows_symlink(entry_path, link, kind, stage)
     }
     #[cfg(unix)]
     {
+        let _ = kind;
         create_unix_symlink(entry_path, link, stage)
     }
     #[cfg(not(any(windows, unix)))]
     {
-        let _ = (entry_path, link, stage);
+        let _ = (entry_path, link, kind, stage);
         Err(JreError::Archive("symlinks are unsupported".to_owned()))
     }
 }
@@ -1199,9 +1418,9 @@ fn create_unix_symlink(entry_path: &Path, link: &Path, stage: &Path) -> Result<(
 
 /// Rejects any link in the runtime tree whose resolved target leaves it.
 ///
-/// Installation renames the runtime root into place only after this sweep
-/// passes, so a chain of links cannot point the installed runtime outside
-/// the runtime root it will be renamed from.
+/// Installation runs this after renaming the runtime root to its published
+/// directory and before the manifest selects it, so a chain of links cannot
+/// point the installed runtime outside the published runtime root.
 fn sweep_path_links(root: &Path) -> Result<(), JreError> {
     let canonical_root = fs::canonicalize(root)
         .map_err(|error| JreError::Io(format!("{}: {error}", root.display())))?;
@@ -1323,6 +1542,44 @@ fn find_runtime(stage: &Path) -> Option<RuntimeLayout> {
         }
     }
     None
+}
+
+/// Removes entries in the runtime root that no manifest selects.
+///
+/// Runs under the manifest lock after the replacement is staged, so every
+/// entry except the manifest, the runtime the manifest selects, and the
+/// current staging directory is a leftover from an interrupted install: a
+/// staging or backup directory, a temporary manifest file, a published
+/// replacement that was never selected by a manifest update, or a runtime
+/// no manifest records.
+fn sweep_install_leftovers(
+    root: &Path,
+    selected: Option<&str>,
+    staging: &Path,
+) -> Result<(), JreError> {
+    let entries =
+        fs::read_dir(root).map_err(|error| JreError::Io(format!("{}: {error}", root.display())))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| JreError::Io(format!("{}: {error}", root.display())))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == MANIFEST_FILE
+            || path == staging
+            || selected.is_some_and(|directory| name == directory)
+        {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|error| JreError::Io(format!("{}: {error}", path.display())))?;
+        let remove = if file_type.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        remove.map_err(|error| JreError::Io(format!("{}: {error}", path.display())))?;
+    }
+    Ok(())
 }
 
 fn write_manifest(root: &Path, manifest: &ManagedJre) -> Result<(), JreError> {
@@ -1463,6 +1720,25 @@ mod tests {
         assert!(lock_path.exists(), "drop removed the successor's lock");
     }
 
+    #[test]
+    fn a_failed_lock_owner_write_is_not_reported_as_acquired() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let lock_path = dir.path().join(".manifest.lock");
+
+        let result = ManifestLock::acquire_inner(dir.path(), Duration::from_secs(5), &|_, _| {
+            Err(std::io::Error::other("injected owner write failure"))
+        });
+
+        match result {
+            Err(JreError::Io(_)) => {}
+            Err(other) => panic!("unexpected error: {other:?}"),
+            Ok(_) => panic!("failed owner write was reported as acquired"),
+        }
+        assert!(!lock_path.exists(), "failed owner write left a lock file");
+        let again = ManifestLock::acquire(dir.path(), Duration::from_secs(5));
+        assert!(again.is_ok(), "failed acquisition left the lock blocked");
+    }
+
     const TEST_JAVA_BYTES: &[u8] = b"java executable";
     const TEST_LICENSE_BYTES: &[u8] = b"license text";
     const TEST_LICENSE_TARGET: &str = "../java.base/LICENSE";
@@ -1592,6 +1868,28 @@ mod tests {
         assert!(
             matches!(error, JreError::UnsafeEntry(_)),
             "error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn install_rejects_a_link_that_goes_up_and_back_in_by_the_staging_name() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        // The link leaves the runtime root and re-enters it by its staging
+        // bundle name. That name is gone after the rename to the published
+        // directory, so the link would dangle there.
+        let fetcher = stub_fetcher_with_symlink("../../../jdk-21-jre/legal/java.base/LICENSE");
+
+        let error = install_jre(data_dir.path(), &fetcher)
+            .expect_err("link that only resolves under the staging name is rejected");
+
+        assert!(
+            matches!(error, JreError::UnsafeEntry(_)),
+            "error: {error:?}"
+        );
+        assert!(
+            read_manifest(data_dir.path())
+                .expect("read manifest")
+                .is_none()
         );
     }
 
@@ -1944,44 +2242,169 @@ mod tests {
         builder.append(&header, &[][..]).expect("append directory");
     }
 
+    fn dependency_plan(entry: &Path, link: &Path, pending: &[PathBuf]) -> SymlinkPlan {
+        let mut by_path: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+        for (index, path) in pending.iter().enumerate() {
+            by_path
+                .entry(normalized_entry_path(path))
+                .or_default()
+                .push(index);
+        }
+        symlink_dependencies(entry, link, &by_path)
+    }
+
     #[test]
-    fn fallback_eligibility_waits_for_a_pending_component_cancelled_by_parent() {
-        assert!(!fallback_eligible(
+    fn symlink_dependencies_wait_for_a_pending_component_cancelled_by_parent() {
+        // The `p` component is cancelled by the following `..`, but the
+        // link still waits for the pending symlink at `p`.
+        let plan = dependency_plan(
             Path::new("jdk/a/link"),
             Path::new("../p/../realdir"),
             &[PathBuf::from("jdk/a/link"), PathBuf::from("jdk/p")],
-        ));
-        assert!(fallback_eligible(
+        );
+        assert!(plan.dependencies.contains(&1));
+        let plan = dependency_plan(
             Path::new("jdk/link"),
             Path::new("realdir"),
             &[PathBuf::from("jdk/link")],
-        ));
-        assert!(!fallback_eligible(
+        );
+        assert!(plan.dependencies.is_empty());
+        assert_eq!(plan.target, Some(PathBuf::from("jdk/realdir")));
+        let plan = dependency_plan(
             Path::new("jdk/legal/link"),
             Path::new("module"),
             &[
                 PathBuf::from("jdk/legal/link"),
                 PathBuf::from("jdk/legal/module"),
             ],
-        ));
-        assert!(!fallback_eligible(
+        );
+        assert!(plan.dependencies.contains(&1));
+        let plan = dependency_plan(
             Path::new("jdk/link"),
             Path::new("../../outside"),
             &[PathBuf::from("jdk/link")],
-        ));
-        assert!(!fallback_eligible(
+        );
+        assert_eq!(plan.target, None);
+        let plan = dependency_plan(
             Path::new("./jdk/a/link"),
             Path::new("../p/../realdir"),
             &[PathBuf::from("jdk/a/link"), PathBuf::from("jdk/p")],
-        ));
-        assert!(!fallback_eligible(
+        );
+        assert!(plan.dependencies.contains(&1));
+        let plan = dependency_plan(
             Path::new("./jdk/dirlink/inner"),
             Path::new("../real"),
             &[
                 PathBuf::from("jdk/dirlink/inner"),
                 PathBuf::from("jdk/dirlink"),
             ],
-        ));
+        );
+        assert!(plan.dependencies.contains(&1));
+    }
+
+    #[test]
+    fn recorded_symlink_kind_uses_collected_entries_for_dangling_targets() {
+        let directories = [
+            PathBuf::from("jdk/legal/empty-dir"),
+            PathBuf::from("jdk/legal/java.base"),
+        ];
+        let files = [
+            PathBuf::from("jdk/legal/java.base/LICENSE"),
+            PathBuf::from("jdk/legal/real-file.txt"),
+            PathBuf::from("jdk/legal/implied/NOTES"),
+        ];
+        let symlinks = [
+            (
+                PathBuf::from("jdk/legal/module"),
+                PathBuf::from("java.base"),
+            ),
+            (PathBuf::from("jdk/legal/link"), PathBuf::from("module")),
+        ];
+        let directory_set: HashSet<PathBuf> = directories.iter().cloned().collect();
+        let file_set: HashSet<PathBuf> = files.iter().cloned().collect();
+        let mut implied_directories: HashSet<PathBuf> = HashSet::new();
+        for path in directories
+            .iter()
+            .chain(&files)
+            .chain(symlinks.iter().map(|(path, _)| path))
+        {
+            implied_directories.extend(path.ancestors().skip(1).map(Path::to_path_buf));
+        }
+        let link_targets: HashMap<PathBuf, PathBuf> = symlinks.iter().cloned().collect();
+        // The empty directory is a collected entry but nothing is on disk
+        // in this test, so a disk check would guess a file symlink.
+        assert_eq!(
+            recorded_target_kind(
+                Path::new("jdk/legal/dirlink"),
+                Path::new("empty-dir"),
+                &directory_set,
+                &file_set,
+                &implied_directories,
+                &link_targets,
+            ),
+            SymlinkTargetKind::Directory
+        );
+        assert_eq!(
+            recorded_target_kind(
+                Path::new("jdk/legal/impliedlink"),
+                Path::new("implied"),
+                &directory_set,
+                &file_set,
+                &implied_directories,
+                &link_targets,
+            ),
+            SymlinkTargetKind::Directory
+        );
+        assert_eq!(
+            recorded_target_kind(
+                Path::new("jdk/legal/filelink"),
+                Path::new("real-file.txt"),
+                &directory_set,
+                &file_set,
+                &implied_directories,
+                &link_targets,
+            ),
+            SymlinkTargetKind::File
+        );
+        assert_eq!(
+            recorded_target_kind(
+                Path::new("jdk/legal/link"),
+                Path::new("module"),
+                &directory_set,
+                &file_set,
+                &implied_directories,
+                &link_targets,
+            ),
+            SymlinkTargetKind::Directory
+        );
+        assert_eq!(
+            recorded_target_kind(
+                Path::new("jdk/legal/throughlink"),
+                Path::new("module/LICENSE"),
+                &directory_set,
+                &file_set,
+                &implied_directories,
+                &link_targets,
+            ),
+            SymlinkTargetKind::File
+        );
+        assert_eq!(
+            recorded_target_kind(
+                Path::new("jdk/legal/missinglink"),
+                Path::new("missing"),
+                &directory_set,
+                &file_set,
+                &implied_directories,
+                &link_targets,
+            ),
+            SymlinkTargetKind::Unknown
+        );
+        // Recorded kinds win over the disk state; unknown kinds keep the
+        // previous fallback of checking the target on disk.
+        assert!(windows_symlink_is_dir(SymlinkTargetKind::Directory, false));
+        assert!(!windows_symlink_is_dir(SymlinkTargetKind::File, true));
+        assert!(windows_symlink_is_dir(SymlinkTargetKind::Unknown, true));
+        assert!(!windows_symlink_is_dir(SymlinkTargetKind::Unknown, false));
     }
 
     fn stub_fetcher_with_cyclic_parent_symlink() -> StubFetcher {
@@ -2059,7 +2482,7 @@ mod tests {
     }
 
     #[test]
-    fn symlink_readiness_waits_for_a_pending_duplicate_destination() {
+    fn symlink_dependencies_wait_for_a_pending_duplicate_destination() {
         let stage = tempfile::TempDir::new().expect("stage directory");
         let root = stage.path().join("jdk");
         fs::create_dir_all(root.join("realdir")).expect("real directory");
@@ -2070,19 +2493,21 @@ mod tests {
             vec![PathBuf::from("jdk/p"), PathBuf::from("jdk/q")],
         ];
         for pending in &orders {
-            assert!(!symlink_ready(
-                Path::new("jdk/q"),
-                Path::new("p"),
-                stage.path(),
-                pending,
-            ));
+            let duplicate = pending
+                .iter()
+                .position(|path| path == Path::new("jdk/p"))
+                .expect("pending duplicate destination");
+            let plan = dependency_plan(Path::new("jdk/q"), Path::new("p"), pending);
+            assert!(plan.dependencies.contains(&duplicate));
         }
-        assert!(symlink_ready(
+        let plan = dependency_plan(
             Path::new("jdk/q"),
             Path::new("p"),
-            stage.path(),
             &[PathBuf::from("jdk/q")],
-        ));
+        );
+        assert!(plan.dependencies.is_empty());
+        assert_eq!(plan.target, Some(PathBuf::from("jdk/p")));
+        assert!(stage.path().join("jdk/p").symlink_metadata().is_ok());
     }
 
     fn stub_fetcher_with_duplicate_destination_symlink() -> StubFetcher {
@@ -2301,6 +2726,56 @@ mod tests {
     }
 
     #[test]
+    fn extract_resolves_a_long_symlink_chain_within_a_bounded_time() {
+        const LINKS: usize = 1000;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            append_file(&mut builder, "jdk-21-jre/real.txt", b"real");
+            // Reversed archive order: the last link in the chain comes first,
+            // so each link depends on the next one listed.
+            for index in (0..LINKS).rev() {
+                let target = if index + 1 < LINKS {
+                    format!("link-{}", index + 1)
+                } else {
+                    "real.txt".to_owned()
+                };
+                append_symlink(&mut builder, &format!("jdk-21-jre/link-{index}"), &target);
+            }
+            builder.finish().expect("finish archive");
+        }
+        let archive = encoder.finish().expect("finish gzip");
+        let stage = tempfile::TempDir::new().expect("stage directory");
+
+        let started = Instant::now();
+        extract_archive(ArchiveKind::TarGz, &archive, stage.path()).expect("extract archive");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "extracting a {LINKS}-link chain took {elapsed:?}"
+        );
+        for index in 0..LINKS {
+            let link = stage.path().join(format!("jdk-21-jre/link-{index}"));
+            let expected = if index + 1 < LINKS {
+                PathBuf::from(format!("link-{}", index + 1))
+            } else {
+                PathBuf::from("real.txt")
+            };
+            assert_eq!(
+                fs::read_link(&link).expect("read stored symlink target"),
+                expected,
+                "link-{index} target"
+            );
+        }
+        let last = stage.path().join(format!("jdk-21-jre/link-{}", LINKS - 1));
+        assert_eq!(
+            fs::read_to_string(&last).expect("read through last link"),
+            "real"
+        );
+    }
+
+    #[test]
     fn manifest_failure_keeps_the_previous_runtime() {
         let data_dir = tempfile::TempDir::new().expect("data directory");
         let fetcher = stub_fetcher();
@@ -2321,6 +2796,52 @@ mod tests {
                 .expect("managed java")
                 .is_file()
         );
+    }
+
+    #[test]
+    fn crash_before_publish_keeps_the_manifest_executable_on_same_version_reinstall() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher();
+        install_jre(data_dir.path(), &fetcher).expect("install first runtime");
+        let before = read_manifest(data_dir.path()).expect("read manifest");
+
+        let result =
+            install_jre_with_publish_hook(data_dir.path(), &fetcher, &write_manifest, &|| {
+                Err(JreError::Io("simulated crash before publish".to_owned()))
+            });
+
+        assert!(
+            matches!(result, Err(JreError::Io(_))),
+            "crash seam did not abort the reinstall: {result:?}"
+        );
+        assert_eq!(
+            read_manifest(data_dir.path()).expect("read manifest"),
+            before
+        );
+        let java = managed_java_path(data_dir.path()).expect("managed java");
+        assert!(
+            java.is_file(),
+            "manifest executable missing after crash: {}",
+            java.display()
+        );
+        assert_eq!(
+            fs::read(&java).expect("read java"),
+            TEST_JAVA_BYTES,
+            "manifest executable is not the complete previous runtime"
+        );
+
+        let installed = install_jre(data_dir.path(), &fetcher).expect("install after crash");
+        assert_eq!(
+            read_manifest(data_dir.path()).expect("read manifest"),
+            Some(installed)
+        );
+        let java = managed_java_path(data_dir.path()).expect("managed java");
+        assert!(
+            java.is_file(),
+            "reinstalled executable missing: {}",
+            java.display()
+        );
+        assert_eq!(fs::read(&java).expect("read java"), TEST_JAVA_BYTES);
     }
 
     #[test]
@@ -2493,6 +3014,54 @@ mod tests {
     }
 
     #[test]
+    fn resolve_redirect_preserves_empty_path_segments() {
+        let cases = [
+            ("https://host/", "a//b", "https://host/a//b"),
+            (
+                "https://host/a/b.jpg",
+                "c//d.jpg",
+                "https://host/a/c//d.jpg",
+            ),
+            ("https://host/a/b.jpg", "/x//y.jpg", "https://host/x//y.jpg"),
+            (
+                "https://host/a/b.jpg",
+                "/x///y.jpg",
+                "https://host/x///y.jpg",
+            ),
+            ("https://host/a/b.jpg", "/x//y/", "https://host/x//y/"),
+            ("https://host/a/b.jpg", "c//", "https://host/a/c//"),
+            (
+                "https://host/a/b.jpg",
+                "/x//y.jpg?a//b",
+                "https://host/x//y.jpg?a//b",
+            ),
+            (
+                "https://host/a/b.jpg",
+                "//cdn.test//x.jpg",
+                "https://cdn.test//x.jpg",
+            ),
+            (
+                "https://host/a/b.jpg",
+                "/x//./y/../z.jpg",
+                "https://host/x//z.jpg",
+            ),
+            (
+                "https://host/a/b.jpg",
+                "../x//y.jpg",
+                "https://host/x//y.jpg",
+            ),
+            ("https://host/a/b.jpg", "/x/y/", "https://host/x/y/"),
+        ];
+        for (current, location, expected) in cases {
+            assert_eq!(
+                resolve_redirect(current, location).expect("resolve redirect"),
+                expected,
+                "{current} + {location}"
+            );
+        }
+    }
+
+    #[test]
     fn fetch_with_headers_refuses_plain_http_to_a_non_loopback_host() {
         let headers = vec![("Authorization".to_owned(), "Bearer secret".to_owned())];
         let error = HttpFetcher
@@ -2519,7 +3088,7 @@ mod tests {
 
         let message = error.to_string();
         assert!(
-            message.contains("32") || message.contains("limit"),
+            message.contains("image exceeds the 33554432-byte limit (32 MiB)"),
             "{message}"
         );
         let _ = server.join();

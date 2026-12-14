@@ -16,6 +16,7 @@ fn installed(code: i64, library: &str) -> InstalledExtension {
         jar_path: String::new(),
         signer_fingerprint: String::new(),
         extension_lib: library.to_owned(),
+        origin_index_url: None,
     }
 }
 

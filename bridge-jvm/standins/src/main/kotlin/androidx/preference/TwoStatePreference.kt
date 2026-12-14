@@ -22,10 +22,8 @@ open class TwoStatePreference(
     /** Returns whether this preference is currently on. */
     fun isChecked(): Boolean = checkedState
 
-    /** Sets the state, unless the change listener rejects the value. */
+    /** Sets the state. Applied without consulting the change listener, as on the platform. */
     fun setChecked(checked: Boolean) {
-        if (callChangeListener(checked)) {
-            checkedState = checked
-        }
+        checkedState = checked
     }
 }

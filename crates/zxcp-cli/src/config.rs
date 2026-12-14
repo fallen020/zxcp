@@ -11,6 +11,12 @@ use serde::Deserialize;
 
 pub(crate) const DATABASE_FILE: &str = "zxcp.sqlite3";
 
+/// Number of config-file reads in this process; counted only in tests so a
+/// test can prove one command invocation reads the config exactly once.
+#[cfg(test)]
+pub(crate) static CONFIG_READS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Returns the default data directory for this platform.
 #[must_use]
 pub fn default_data_dir() -> PathBuf {
@@ -49,6 +55,8 @@ pub(crate) fn resolve_data_dir(
 ) -> Result<PathBuf, String> {
     let from_config = match config {
         Some(path) => {
+            #[cfg(test)]
+            CONFIG_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let contents = fs::read_to_string(path)
                 .map_err(|error| format!("cannot read config {}: {error}", path.display()))?;
             let parsed: ConfigFile = serde_json::from_str(&contents)

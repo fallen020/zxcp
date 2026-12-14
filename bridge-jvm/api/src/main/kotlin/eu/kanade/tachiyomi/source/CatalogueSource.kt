@@ -74,35 +74,34 @@ internal suspend fun <T> Observable<T>.awaitSingle(): T = single().awaitOne()
 
 private suspend fun <T> Observable<T>.awaitOne(): T =
     suspendCancellableCoroutine { continuation ->
-        val subscription =
-            subscribe(
-                object : Subscriber<T>() {
-                    override fun onStart() {
-                        request(1)
-                    }
+        val subscriber =
+            object : Subscriber<T>() {
+                override fun onStart() {
+                    request(1)
+                }
 
-                    override fun onNext(t: T) {
-                        if (continuation.isActive) {
-                            continuation.resume(t)
-                        }
+                override fun onNext(t: T) {
+                    if (continuation.isActive) {
+                        continuation.resume(t)
                     }
+                }
 
-                    override fun onCompleted() {
-                        if (continuation.isActive) {
-                            continuation.resumeWithException(
-                                IllegalStateException("observable completed without a value"),
-                            )
-                        }
+                override fun onCompleted() {
+                    if (continuation.isActive) {
+                        continuation.resumeWithException(
+                            IllegalStateException("observable completed without a value"),
+                        )
                     }
+                }
 
-                    override fun onError(error: Throwable) {
-                        if (continuation.isActive) {
-                            continuation.resumeWithException(error)
-                        }
+                override fun onError(error: Throwable) {
+                    if (continuation.isActive) {
+                        continuation.resumeWithException(error)
                     }
-                },
-            )
-        continuation.unsubscribeOnCancellation(subscription)
+                }
+            }
+        continuation.unsubscribeOnCancellation(subscriber)
+        subscribe(subscriber)
     }
 
 private fun <T> CancellableContinuation<T>.unsubscribeOnCancellation(subscription: Subscription) {

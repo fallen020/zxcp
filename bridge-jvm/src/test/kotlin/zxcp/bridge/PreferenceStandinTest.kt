@@ -14,10 +14,12 @@ import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class PreferenceStandinTest {
@@ -75,6 +77,35 @@ class PreferenceStandinTest {
     }
 
     @Test
+    fun `commit returns false when the backing file cannot be parsed`() {
+        val directory = Files.createTempDirectory("zxcp-prefs-").toFile()
+        try {
+            val file = File(directory, "store.properties")
+            val preferences = InMemorySharedPreferences(file)
+            file.writeText("key=\\uZZZZ\n")
+
+            assertFalse(preferences.edit().putString("name", "value").commit())
+            assertNull(preferences.getString("name", null))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `commit returns true when the backing file parses`() {
+        val directory = Files.createTempDirectory("zxcp-prefs-").toFile()
+        try {
+            val file = File(directory, "store.properties")
+            val preferences = InMemorySharedPreferences(file)
+            file.writeText("key=S:old\n")
+
+            assertTrue(preferences.edit().putString("name", "value").commit())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `preference manager stores files under the data directory`() {
         val directory = Files.createTempDirectory("zxcp-data-").toFile()
         val previous = System.getProperty("zxcp.dataDir")
@@ -113,6 +144,62 @@ class PreferenceStandinTest {
             val reloaded = InMemorySharedPreferences(file)
             assertEquals("one", reloaded.getString("from_first", null))
             assertEquals("two", reloaded.getString("from_second", null))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `cached reads refresh after another instance writes the store`() {
+        val directory = Files.createTempDirectory("zxcp-prefs-").toFile()
+        try {
+            val file = File(directory, "store.properties")
+            val first = InMemorySharedPreferences(file)
+            first
+                .edit()
+                .putString("name", "first")
+                .putInt("count", 1)
+                .apply()
+            assertEquals("first", first.getString("name", null))
+
+            val second = InMemorySharedPreferences(file)
+            second.edit().putString("name", "second-value").apply()
+
+            assertEquals("second-value", first.getString("name", null))
+            assertEquals(1, first.getInt("count", 0))
+
+            second
+                .edit()
+                .remove("name")
+                .putString("other", "present")
+                .apply()
+
+            assertFalse(first.contains("name"))
+            assertEquals("present", first.getString("other", null))
+
+            first.edit().putString("name", "third").apply()
+            assertEquals("third", first.getString("name", null))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `cached reads serve last-good values after a malformed external replacement and retry when fixed`() {
+        val directory = Files.createTempDirectory("zxcp-prefs-").toFile()
+        try {
+            val file = File(directory, "store.properties")
+            val preferences = InMemorySharedPreferences(file)
+            preferences.edit().putString("name", "first").apply()
+
+            file.writeText("name=X:bad\n")
+            assertEquals("first", preferences.getString("name", null))
+            assertEquals("first", preferences.getString("name", null))
+            assertFalse(preferences.edit().putString("name", "second").commit())
+            assertEquals("first", preferences.getString("name", null))
+
+            file.writeText("name=S:fixed-value\n")
+            assertEquals("fixed-value", preferences.getString("name", null))
         } finally {
             directory.deleteRecursively()
         }
@@ -189,6 +276,170 @@ class PreferenceStandinTest {
     }
 
     @Test
+    fun `store names with dot segments stay inside the preferences root`() {
+        val directory = Files.createTempDirectory("zxcp-data-").toFile()
+        val previous = System.getProperty("zxcp.dataDir")
+        try {
+            System.setProperty("zxcp.dataDir", directory.absolutePath)
+            File(directory, "preferences").mkdirs()
+            File(directory, "preferences/a").mkdirs()
+            val tag = directory.name
+            val crafted =
+                listOf(
+                    "../escape-$tag",
+                    "a/../../b-$tag",
+                    "..",
+                    ".",
+                    "/abs-$tag",
+                    "C:\\escape-$tag",
+                    "..\\escape-$tag",
+                )
+            for (name in crafted) {
+                PreferenceManager
+                    .getSharedPreferences(Context(), name)
+                    .edit()
+                    .putString("v", name)
+                    .apply()
+            }
+            PreferenceManager
+                .getSharedPreferences(Context(), "plain-store-$tag")
+                .edit()
+                .putString("v", "plain")
+                .apply()
+
+            val root = File(directory, "preferences")
+            val rootPath = root.canonicalFile.toPath()
+            val escaped =
+                directory
+                    .walkTopDown()
+                    .filter { it.isFile }
+                    .filter { it.name.endsWith(".properties") || it.name.endsWith(".lock") }
+                    .map { it.canonicalFile }
+                    .filter { !it.toPath().startsWith(rootPath) }
+                    .toList()
+            assertTrue(escaped.isEmpty(), "store files escaped the preferences root: $escaped")
+            val plain = File(root, "plain-store-$tag.properties")
+            assertTrue(plain.isFile, "plain store must keep its file name under ${root.path}")
+            assertEquals("plain", InMemorySharedPreferences(plain).getString("v", null))
+        } finally {
+            if (previous == null) {
+                System.clearProperty("zxcp.dataDir")
+            } else {
+                System.setProperty("zxcp.dataDir", previous)
+            }
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `spaced store name does not share a file with its literal digest name`() {
+        val directory = Files.createTempDirectory("zxcp-data-").toFile()
+        val previous = System.getProperty("zxcp.dataDir")
+        try {
+            System.setProperty("zxcp.dataDir", directory.absolutePath)
+            val namespace = "pkg-collision-" + directory.name
+            PreferenceManager.withNamespace(namespace) {
+                PreferenceManager
+                    .getSharedPreferences(Context(), "my prefs")
+                    .edit()
+                    .putString("v", "spaced")
+                    .apply()
+                PreferenceManager
+                    .getSharedPreferences(Context(), "my_prefs-a473b1df")
+                    .edit()
+                    .putString("v", "literal")
+                    .apply()
+            }
+
+            val literal = File(directory, "preferences/$namespace/my_prefs-a473b1df.properties")
+            assertTrue(literal.isFile, "expected literal store file at ${literal.path}")
+            assertEquals("literal", InMemorySharedPreferences(literal).getString("v", null))
+
+            val files =
+                File(directory, "preferences/$namespace")
+                    .listFiles()
+                    ?.filter { it.name.endsWith(".properties") }
+            assertEquals(2, files?.size, "expected two store files, got $files")
+            val spaced = files.orEmpty().single { it.absolutePath != literal.absolutePath }
+            assertEquals("spaced", InMemorySharedPreferences(spaced).getString("v", null))
+        } finally {
+            if (previous == null) {
+                System.clearProperty("zxcp.dataDir")
+            } else {
+                System.setProperty("zxcp.dataDir", previous)
+            }
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `plain store names keep their current file name`() {
+        val directory = Files.createTempDirectory("zxcp-data-").toFile()
+        val previous = System.getProperty("zxcp.dataDir")
+        try {
+            System.setProperty("zxcp.dataDir", directory.absolutePath)
+            val namespace = "pkg-plain-" + directory.name
+            PreferenceManager.withNamespace(namespace) {
+                PreferenceManager
+                    .getSharedPreferences(Context(), "my_prefs")
+                    .edit()
+                    .putString("v", "plain")
+                    .apply()
+                PreferenceManager
+                    .getDefaultSharedPreferences(Context())
+                    .edit()
+                    .putString("v", "default")
+                    .apply()
+            }
+
+            val plain = File(directory, "preferences/$namespace/my_prefs.properties")
+            assertTrue(plain.isFile, "expected plain store file at ${plain.path}")
+            assertEquals("plain", InMemorySharedPreferences(plain).getString("v", null))
+            val default = File(directory, "preferences/$namespace/zxcp_preferences.properties")
+            assertTrue(default.isFile, "expected default store file at ${default.path}")
+            assertEquals("default", InMemorySharedPreferences(default).getString("v", null))
+        } finally {
+            if (previous == null) {
+                System.clearProperty("zxcp.dataDir")
+            } else {
+                System.setProperty("zxcp.dataDir", previous)
+            }
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `preference files are created private and rewrites keep them private`() {
+        val directory = Files.createTempDirectory("zxcp-prefs-").toFile()
+        try {
+            val supportsPosix =
+                directory
+                    .toPath()
+                    .fileSystem
+                    .supportedFileAttributeViews()
+                    .contains("posix")
+            if (!supportsPosix) {
+                return
+            }
+            val privatePermissions = PosixFilePermissions.fromString("rw-------")
+            val file = File(directory, "store.properties")
+            val preferences = InMemorySharedPreferences(file)
+            preferences.edit().putString("name", "value").apply()
+
+            // The temp file is moved into place, so its mode becomes the file's mode.
+            assertEquals(privatePermissions, Files.getPosixFilePermissions(file.toPath()))
+
+            Files.setPosixFilePermissions(file.toPath(), privatePermissions)
+            preferences.edit().putString("name", "other").apply()
+
+            assertEquals(privatePermissions, Files.getPosixFilePermissions(file.toPath()))
+            assertEquals("other", InMemorySharedPreferences(file).getString("name", null))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `typed getters fail on a stored value of another type`() {
         val preferences = InMemorySharedPreferences()
         preferences.edit().putInt("count", 3).apply()
@@ -224,25 +475,55 @@ class PreferenceStandinTest {
     }
 
     @Test
-    fun `two state preferences consult change listeners`() {
+    fun `preference screen inherits preference operations`() {
+        val context = Context()
+        val screen = PreferenceScreen(context)
+
+        screen.isEnabled = false
+        screen.key = "settings"
+        screen.title = "Settings"
+
+        assertFalse(screen.isEnabled)
+        assertEquals("settings", screen.key)
+        assertEquals("Settings", screen.title)
+        assertEquals(context, screen.context)
+        val asPreference: Preference = screen
+        asPreference.isVisible = false
+        assertFalse(screen.isVisible)
+    }
+
+    @Test
+    fun `edit text preference keeps the supplied context`() {
+        val context = Context()
+
+        val preference = EditTextPreference(context)
+
+        assertSame(context, preference.context)
+        assertFalse(Preference().context === context)
+    }
+
+    @Test
+    fun `setChecked applies without consulting the change listener`() {
         val toggle = CheckBoxPreference(Context())
-        var seen: Any? = null
+        var calls = 0
         toggle.onPreferenceChangeListener =
             object : Preference.OnPreferenceChangeListener {
                 override fun onPreferenceChange(
                     preference: Preference,
                     newValue: Any?,
                 ): Boolean {
-                    seen = newValue
-                    return newValue == true
+                    calls++
+                    return false
                 }
             }
 
         toggle.setChecked(true)
-        toggle.setChecked(false)
-
-        assertEquals(false, seen)
         assertTrue(toggle.isChecked())
+
+        toggle.setChecked(false)
+        assertFalse(toggle.isChecked())
+
+        assertEquals(0, calls)
     }
 
     @Test
@@ -255,6 +536,27 @@ class PreferenceStandinTest {
 
         assertEquals(mutableSetOf("two"), preference.values)
         assertEquals(1, preference.findIndexOfValue("two"))
+    }
+
+    @Test
+    fun `multi select preference keeps the supplied context`() {
+        val context = Context()
+
+        val preference = MultiSelectListPreference(context)
+
+        assertSame(context, preference.context)
+        assertFalse(Preference().context === context)
+    }
+
+    @Test
+    fun `list preference returns -1 for a null lookup`() {
+        val choice = ListPreference(Context())
+        choice.entries = arrayOf<CharSequence>("New", "Old")
+        choice.entryValues = arrayOf<CharSequence>("new", "old")
+
+        assertEquals(-1, choice.findIndexOfValue(null))
+        assertEquals(1, choice.findIndexOfValue("old"))
+        assertEquals(-1, choice.findIndexOfValue("missing"))
     }
 
     @Test
@@ -278,6 +580,54 @@ class PreferenceStandinTest {
 
         assertEquals("old", choice.value)
         assertEquals(mutableSetOf("one"), multi.values)
+    }
+
+    @Test
+    fun `programmatic text assignment applies without consulting the change listener`() {
+        val text = EditTextPreference(Context())
+        var calls = 0
+        text.onPreferenceChangeListener =
+            object : Preference.OnPreferenceChangeListener {
+                override fun onPreferenceChange(
+                    preference: Preference,
+                    newValue: Any?,
+                ): Boolean {
+                    calls++
+                    return false
+                }
+            }
+
+        text.text = "hello"
+        assertEquals("hello", text.text)
+
+        text.text = null
+        assertNull(text.text)
+
+        text.text = ""
+        assertEquals("", text.text)
+
+        assertEquals(0, calls)
+    }
+
+    @Test
+    fun `setting value index without entry values keeps the current value`() {
+        val choice = ListPreference(Context())
+        choice.value = "old"
+        choice.entryValues = null
+
+        choice.setValueIndex(1)
+
+        assertEquals("old", choice.value)
+    }
+
+    @Test
+    fun `setting value index with entry values sets the indexed value`() {
+        val choice = ListPreference(Context())
+        choice.entryValues = arrayOf<CharSequence>("new", "old")
+
+        choice.setValueIndex(1)
+
+        assertEquals("old", choice.value)
     }
 
     @Test

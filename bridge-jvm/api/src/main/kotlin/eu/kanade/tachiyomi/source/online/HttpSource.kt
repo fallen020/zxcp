@@ -233,9 +233,9 @@ abstract class HttpSource : CatalogueSource {
         try {
             val uri = URI(url.replace(" ", "%20"))
             buildString {
-                append(uri.path.orEmpty())
-                uri.query?.let { append("?").append(it) }
-                uri.fragment?.let { append("#").append(it) }
+                append(uri.rawPath.orEmpty())
+                uri.rawQuery?.let { append("?").append(it) }
+                uri.rawFragment?.let { append("#").append(it) }
             }
         } catch (_: URISyntaxException) {
             url

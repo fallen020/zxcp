@@ -19,8 +19,8 @@ use tokio::{
 };
 use zip::ZipArchive;
 use zxcp_download::{
-    ChapterFailure, ChapterRequest, JobHandle, PAGE_CONCURRENCY, Retry, download_chapter,
-    page_permits,
+    ChapterFailure, ChapterRequest, FinishError, JobHandle, PAGE_CONCURRENCY, Retry,
+    download_chapter, page_permits,
 };
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nbytes";
@@ -52,7 +52,7 @@ impl JobHandle for RecordingJob {
         _staging: &Path,
         _total: usize,
         _downloaded: usize,
-    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
         self.states
             .lock()
             .expect("recording is usable")
@@ -96,8 +96,54 @@ impl JobHandle for FailingFinishJob {
         _staging: &Path,
         _total: usize,
         _downloaded: usize,
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
+        std::future::ready(Err(FinishError::Other("database is locked".to_owned())))
+    }
+
+    fn fail(
+        &self,
+        _staging: Option<&Path>,
+        _total: usize,
+        _downloaded: usize,
+        _error: &str,
     ) -> impl std::future::Future<Output = Result<(), String>> + Send {
-        std::future::ready(Err("database is locked".to_owned()))
+        std::future::ready(Ok(()))
+    }
+}
+
+/// A job whose finish blocks until released, then refuses as a stale claim.
+struct GatedClaimLostJob {
+    entered: mpsc::UnboundedSender<()>,
+    release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+}
+
+impl JobHandle for GatedClaimLostJob {
+    fn start(
+        &self,
+        _staging: &Path,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn finish(
+        &self,
+        _staging: &Path,
+        _total: usize,
+        _downloaded: usize,
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
+        let entered = self.entered.clone();
+        let release = Arc::clone(&self.release);
+        async move {
+            let _ = entered.send(());
+            let receiver = release.lock().expect("release is usable").take();
+            if let Some(receiver) = receiver {
+                let _ = receiver.await;
+            }
+            Err(FinishError::ClaimLost(
+                "job 1 result was not recorded because this run no longer holds the claim on it"
+                    .to_owned(),
+            ))
+        }
     }
 
     fn fail(
@@ -126,7 +172,7 @@ impl JobHandle for PanicFinishJob {
         _staging: &Path,
         _total: usize,
         _downloaded: usize,
-    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
         std::future::poll_fn(|_| panic!("simulated crash between rename and finish"))
     }
 
@@ -139,6 +185,40 @@ impl JobHandle for PanicFinishJob {
     ) -> impl std::future::Future<Output = Result<(), String>> + Send {
         std::future::ready(Ok(()))
     }
+}
+
+/// Attempt subdirectories inside a chapter staging directory, sorted by name.
+fn attempt_dirs(staging: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(staging)
+        .expect("read staging directory")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(".staging-attempt"))
+        })
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+/// The single attempt directory kept inside a chapter staging directory.
+fn the_attempt_dir(staging: &Path) -> PathBuf {
+    attempt_dirs(staging)
+        .into_iter()
+        .next()
+        .expect("attempt staging is kept")
+}
+
+fn cbz_page_bytes(archive_path: &Path, entry: &str) -> Vec<u8> {
+    let file = fs::File::open(archive_path).expect("open CBZ");
+    let mut archive = ZipArchive::new(file).expect("read CBZ");
+    let mut page = archive.by_name(entry).expect("page entry");
+    let mut bytes = Vec::new();
+    page.read_to_end(&mut bytes).expect("read page entry");
+    bytes
 }
 
 fn find_staging(series: &Path) -> PathBuf {
@@ -205,6 +285,14 @@ fn seed_owner(staging: &Path) {
         "https://series.test/a/12.5\nAlpha Source\nAlpha Series\n12.5\n",
     )
     .expect("seed staging owner");
+}
+
+fn seed_manifest(staging: &Path, page_urls: &[String]) {
+    let mut text = page_urls.join("\n");
+    if !page_urls.is_empty() {
+        text.push('\n');
+    }
+    fs::write(staging.join(".pages"), text).expect("seed staging manifest");
 }
 
 async fn settle() {
@@ -457,7 +545,7 @@ async fn a_failed_page_is_isolated_and_blocks_publication() {
     assert_eq!(failure.failed_pages, [bad]);
     let staging = failure.staging.expect("staging is kept");
     assert!(staging.is_dir());
-    assert!(staging.join("001.png").is_file());
+    assert!(the_attempt_dir(&staging).join("001.png").is_file());
     assert!(!series_dir(root.path()).join("Chapter 012.5.cbz").exists());
     assert_eq!(
         job.states.lock().expect("recording is usable").len(),
@@ -625,6 +713,119 @@ async fn a_finish_failure_after_publication_warns_and_leaves_one_archive() {
 }
 
 #[tokio::test]
+async fn a_stale_worker_finish_refusal_removes_only_its_published_files() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let series = series_dir(root.path());
+
+    let mut zombie_png = PNG.to_vec();
+    zombie_png.extend_from_slice(b"zombie page bytes");
+    let mut successor_png = PNG.to_vec();
+    successor_png.extend_from_slice(b"successor page bytes");
+
+    let (finish_entered_tx, mut finish_entered_rx) = mpsc::unbounded_channel::<()>();
+    let (finish_release_tx, finish_release_rx) = oneshot::channel::<()>();
+    let zombie_job = GatedClaimLostJob {
+        entered: finish_entered_tx,
+        release: Arc::new(Mutex::new(Some(finish_release_rx))),
+    };
+    let zombie_fetch = {
+        let bytes = zombie_png.clone();
+        move |_url: String, _headers: Vec<(String, String)>| {
+            let bytes = bytes.clone();
+            async move { Ok::<Vec<u8>, String>(bytes) }
+        }
+    };
+    let zombie_chapter = request(root.path());
+    let zombie_task = tokio::spawn(async move {
+        download_chapter(
+            zombie_chapter,
+            3,
+            zombie_fetch,
+            &zombie_job,
+            Retry::none(),
+            page_slots(),
+        )
+        .await
+    });
+    finish_entered_rx
+        .recv()
+        .await
+        .expect("zombie reached its finish after publishing");
+
+    // The zombie has published its cover and archive and is suspended in
+    // finish, where its claim token check will refuse.
+    let zombie_destination = series.join("Chapter 012.5.cbz");
+    let zombie_cover = series.join("cover.png");
+    assert!(
+        zombie_destination.is_file(),
+        "zombie archive was not published"
+    );
+    assert!(zombie_cover.is_file(), "zombie cover was not published");
+    let staging = find_staging(&series);
+
+    // The successor wins the job and publishes its own archive and cover
+    // under the next free names, finishing validly.
+    let mut successor_chapter = request(root.path());
+    successor_chapter.page_urls = vec!["https://series.test/successor.bin".to_owned()];
+    successor_chapter.resume_staging = Some(staging.clone());
+    let successor_fetch = {
+        let bytes = successor_png.clone();
+        move |_url: String, _headers: Vec<(String, String)>| {
+            let bytes = bytes.clone();
+            async move { Ok::<Vec<u8>, String>(bytes) }
+        }
+    };
+    let successor = download_chapter(
+        successor_chapter,
+        3,
+        successor_fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("successor finishes validly");
+    assert_eq!(successor.warning, None, "valid finish gained a warning");
+    assert_eq!(
+        successor.path.file_name().and_then(|name| name.to_str()),
+        Some("Chapter 012.5-2.cbz")
+    );
+
+    finish_release_tx
+        .send(())
+        .expect("release the zombie finish");
+    let zombie = zombie_task
+        .await
+        .expect("zombie task")
+        .expect("stale finish refusal stays a warning");
+    assert_eq!(zombie.path, zombie_destination);
+    assert!(
+        zombie
+            .warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("no longer holds the claim")),
+        "unexpected zombie warning: {:?}",
+        zombie.warning
+    );
+
+    assert!(
+        !zombie_destination.exists(),
+        "archive published by the stale worker was left behind"
+    );
+    assert!(
+        !zombie_cover.exists(),
+        "cover published by the stale worker was left behind"
+    );
+    assert_eq!(
+        cbz_page_bytes(&successor.path, "001.png"),
+        successor_png,
+        "successor archive was removed or corrupted by the stale cleanup"
+    );
+    assert!(successor.cover.is_file(), "successor cover was removed");
+    assert_eq!(archive_names(&series), ["Chapter 012.5-2.cbz"]);
+}
+
+#[tokio::test]
 async fn a_crash_between_rename_and_finish_recovers_the_published_archive() {
     let root = tempfile::tempdir().expect("temporary directory");
     let chapter = request(root.path());
@@ -737,6 +938,140 @@ async fn a_finish_failure_followed_by_a_rerun_publishes_one_archive() {
 }
 
 #[tokio::test]
+async fn a_stale_published_marker_for_another_output_directory_is_not_recovered() {
+    let old_root = tempfile::tempdir().expect("temporary directory");
+    let new_root = tempfile::tempdir().expect("temporary directory");
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+    let first = download_chapter(
+        request(old_root.path()),
+        3,
+        fetch,
+        &FailingFinishJob,
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("finish failure after publication is a warning");
+    assert!(first.warning.is_some());
+    let old_series = series_dir(old_root.path());
+    let staging = find_staging(&old_series);
+
+    let mut chapter = request(new_root.path());
+    chapter.resume_staging = Some(staging.clone());
+    let page_url = chapter.page_urls[0].clone();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let fetch = move |url: String, _headers: Vec<(String, String)>| {
+        let recorded = Arc::clone(&recorded);
+        async move {
+            recorded.lock().expect("recording is usable").push(url);
+            Ok::<Vec<u8>, String>(PNG.to_vec())
+        }
+    };
+    let job = RecordingJob::default();
+    let second = download_chapter(chapter, 3, fetch, &job, Retry::none(), page_slots())
+        .await
+        .expect("rerun publishes into the requested output directory");
+
+    let new_series = series_dir(new_root.path());
+    assert_eq!(second.path, new_series.join("Chapter 012.5.cbz"));
+    assert_eq!(cbz_page_bytes(&second.path, "001.png"), PNG);
+    assert_eq!(archive_names(&new_series), ["Chapter 012.5.cbz"]);
+    assert!(
+        first.path.is_file(),
+        "the archive in the old output directory was moved or removed"
+    );
+    assert_eq!(
+        archive_names(&old_series),
+        ["Chapter 012.5.cbz"],
+        "rerun recovered or republished into the old output directory"
+    );
+    assert!(
+        !calls
+            .lock()
+            .expect("recording is usable")
+            .contains(&page_url),
+        "staged page was refetched after the marker was discarded"
+    );
+    assert!(!staging.exists(), "staging survived the rerun");
+    assert!(
+        job.states
+            .lock()
+            .expect("recording is usable")
+            .iter()
+            .any(|state| state == "downloaded"),
+        "rerun did not finish the job"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_published_marker_through_a_symlinked_series_directory_still_recovers() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+    let first = download_chapter(
+        request(root.path()),
+        3,
+        fetch,
+        &FailingFinishJob,
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("finish failure after publication is a warning");
+    assert!(first.warning.is_some());
+    let series = series_dir(root.path());
+    let staging = find_staging(&series);
+    let attempt = the_attempt_dir(&staging);
+
+    let alias_parent = root.path().join("series-alias");
+    std::os::unix::fs::symlink(&series, &alias_parent).expect("symlink the series directory");
+    let aliased_destination =
+        alias_parent.join(first.path.file_name().expect("published archive name"));
+    let marker_path = attempt.join(".published");
+    let marker = fs::read_to_string(&marker_path).expect("read published marker");
+    let destination_text = first.path.to_string_lossy();
+    let aliased_text = aliased_destination.to_string_lossy();
+    let rewritten = marker.replace(&*destination_text, aliased_text.as_ref());
+    assert_ne!(rewritten, marker, "marker destination was not rewritten");
+    fs::write(&marker_path, rewritten).expect("rewrite published marker");
+
+    let mut chapter = request(root.path());
+    chapter.resume_staging = Some(staging.clone());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let fetch = move |url: String, _headers: Vec<(String, String)>| {
+        let recorded = Arc::clone(&recorded);
+        async move {
+            recorded.lock().expect("recording is usable").push(url);
+            Ok::<Vec<u8>, String>(PNG.to_vec())
+        }
+    };
+    let result = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("rerun recovers the published archive");
+
+    assert_eq!(result.path, aliased_destination);
+    assert!(
+        calls.lock().expect("recording is usable").is_empty(),
+        "rerun refetched instead of recognising the published archive"
+    );
+    assert_eq!(archive_names(&series).len(), 1);
+    assert!(!staging.exists(), "recovered staging was not cleaned up");
+}
+
+#[tokio::test]
 async fn a_rerun_with_an_added_page_does_not_recover_the_stale_archive() {
     let root = tempfile::tempdir().expect("temporary directory");
     let chapter = request(root.path());
@@ -804,6 +1139,175 @@ async fn a_rerun_with_an_added_page_does_not_recover_the_stale_archive() {
 }
 
 #[tokio::test]
+async fn a_zombie_and_its_successor_write_to_distinct_attempt_staging() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let series = series_dir(root.path());
+    let staging = series.join(".staging");
+    fs::create_dir_all(&staging).expect("create staging directory");
+    seed_owner(&staging);
+
+    let mut zombie_png = PNG.to_vec();
+    zombie_png.extend_from_slice(b"zombie page bytes");
+    let mut successor_png = PNG.to_vec();
+    successor_png.extend_from_slice(b"successor page bytes");
+
+    let mut zombie_chapter = request(root.path());
+    zombie_chapter.resume_staging = Some(staging.clone());
+    let page_url = zombie_chapter.page_urls[0].clone();
+
+    let (zombie_page_seen_tx, mut zombie_page_seen_rx) = mpsc::unbounded_channel::<()>();
+    let (zombie_page_release_tx, zombie_page_release_rx) = oneshot::channel::<()>();
+    let zombie_page_release_rx = Arc::new(Mutex::new(Some(zombie_page_release_rx)));
+    let zombie_fetch = {
+        let page_release = Arc::clone(&zombie_page_release_rx);
+        let page_url = page_url.clone();
+        let bytes = zombie_png.clone();
+        move |url: String, _headers: Vec<(String, String)>| {
+            let page_seen = zombie_page_seen_tx.clone();
+            let page_release = Arc::clone(&page_release);
+            let page_url = page_url.clone();
+            let bytes = bytes.clone();
+            async move {
+                if url == page_url {
+                    let _ = page_seen.send(());
+                    let release = page_release.lock().expect("release usable").take();
+                    if let Some(release) = release {
+                        let _ = release.await;
+                    }
+                }
+                Ok::<Vec<u8>, String>(bytes)
+            }
+        }
+    };
+    let zombie_job = RecordingJob::default();
+    let zombie_task = tokio::spawn(async move {
+        download_chapter(
+            zombie_chapter,
+            3,
+            zombie_fetch,
+            &zombie_job,
+            Retry::none(),
+            page_slots(),
+        )
+        .await
+    });
+    zombie_page_seen_rx
+        .recv()
+        .await
+        .expect("zombie reached its page fetch");
+    // The zombie is suspended mid-fetch, holding only its own attempt
+    // directory inside the shared chapter container snapshot.
+    let zombie_attempts = attempt_dirs(&staging);
+    assert_eq!(
+        zombie_attempts.len(),
+        1,
+        "zombie has no attempt staging of its own: {zombie_attempts:?}"
+    );
+    let zombie_attempt = zombie_attempts[0].clone();
+
+    let mut successor_chapter = request(root.path());
+    successor_chapter.resume_staging = Some(staging.clone());
+    let cover_url = successor_chapter.cover_url.clone().expect("cover URL");
+    let (successor_cover_seen_tx, mut successor_cover_seen_rx) = mpsc::unbounded_channel::<()>();
+    let (successor_cover_release_tx, successor_cover_release_rx) = oneshot::channel::<()>();
+    let successor_cover_release_rx = Arc::new(Mutex::new(Some(successor_cover_release_rx)));
+    let successor_fetch = {
+        let cover_release = Arc::clone(&successor_cover_release_rx);
+        let cover_url = cover_url.clone();
+        let bytes = successor_png.clone();
+        move |url: String, _headers: Vec<(String, String)>| {
+            let cover_seen = successor_cover_seen_tx.clone();
+            let cover_release = Arc::clone(&cover_release);
+            let cover_url = cover_url.clone();
+            let bytes = bytes.clone();
+            async move {
+                if url == cover_url {
+                    let _ = cover_seen.send(());
+                    let release = cover_release.lock().expect("release usable").take();
+                    if let Some(release) = release {
+                        let _ = release.await;
+                    }
+                    Ok::<Vec<u8>, String>(PNG.to_vec())
+                } else {
+                    Ok::<Vec<u8>, String>(bytes)
+                }
+            }
+        }
+    };
+    let successor_job = RecordingJob::default();
+    let successor_task = tokio::spawn(async move {
+        download_chapter(
+            successor_chapter,
+            3,
+            successor_fetch,
+            &successor_job,
+            Retry::none(),
+            page_slots(),
+        )
+        .await
+    });
+    successor_cover_seen_rx
+        .recv()
+        .await
+        .expect("successor reached its cover fetch");
+
+    // Both attempts started from the same pre-claim snapshot candidate, but
+    // the successor binds its own writable directory after its claim: the
+    // zombie's attempt path is renamed away and the successor's page sits in
+    // a different directory the zombie cannot write into.
+    let attempts = attempt_dirs(&staging);
+    assert_eq!(
+        attempts.len(),
+        1,
+        "attempt directories after successor bind: {attempts:?}"
+    );
+    assert_ne!(
+        attempts[0], zombie_attempt,
+        "successor writes into the zombie's attempt directory"
+    );
+    assert!(
+        !zombie_attempt.exists(),
+        "zombie attempt path was not renamed away: {zombie_attempt:?}"
+    );
+    assert_eq!(
+        fs::read(attempts[0].join("001.png")).expect("read successor staged page"),
+        successor_png,
+        "successor page is not isolated in its own attempt staging"
+    );
+
+    // Releasing the zombie now fails its page write instead of interleaving
+    // zombie bytes into the successor's staging.
+    zombie_page_release_tx
+        .send(())
+        .expect("release zombie page fetch");
+    let zombie_failure = zombie_task
+        .await
+        .expect("zombie task")
+        .expect_err("zombie page write must not reach the successor staging");
+    assert_eq!(zombie_failure.failed_pages, [page_url]);
+
+    successor_cover_release_tx
+        .send(())
+        .expect("release successor cover fetch");
+    let successor_result = successor_task
+        .await
+        .expect("successor task")
+        .expect("successor publishes from its own staging");
+
+    assert_eq!(
+        cbz_page_bytes(&successor_result.path, "001.png"),
+        successor_png,
+        "successor archive was corrupted by the zombie's page writes"
+    );
+    assert_eq!(
+        archive_names(&series),
+        ["Chapter 012.5.cbz"],
+        "zombie interleaved a second archive: {:?}",
+        archive_names(&series)
+    );
+}
+
+#[tokio::test]
 async fn a_resume_skips_staged_pages_and_publishes_without_refetching() {
     let root = tempfile::tempdir().expect("temporary directory");
     let mut chapter = request(root.path());
@@ -812,6 +1316,7 @@ async fn a_resume_skips_staged_pages_and_publishes_without_refetching() {
     fs::create_dir_all(&staging).expect("create staging directory");
     fs::write(staging.join("001.png"), PNG).expect("write staged page");
     seed_owner(&staging);
+    seed_manifest(&staging, &chapter.page_urls);
     fs::write(staging.join("ComicInfo.xml"), b"stale metadata").expect("write stale metadata");
     chapter.resume_staging = Some(staging.clone());
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -845,6 +1350,109 @@ async fn a_resume_skips_staged_pages_and_publishes_without_refetching() {
     );
     assert!(result.path.is_file());
     assert!(!staging.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_cover_rebuild_does_not_change_the_published_cover() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let mut chapter = request(root.path());
+    let series = series_dir(root.path());
+    let staging = series.join(".staging");
+    fs::create_dir_all(&staging).expect("create staging directory");
+    fs::write(staging.join("001.png"), PNG).expect("write staged page");
+    seed_owner(&staging);
+    seed_manifest(&staging, &chapter.page_urls);
+    let mut published_cover_bytes = PNG.to_vec();
+    published_cover_bytes.extend_from_slice(b"published cover");
+    let mut rebuilt_cover_bytes = PNG.to_vec();
+    rebuilt_cover_bytes.extend_from_slice(b"rebuilt cover");
+    let published_cover = series.join("cover.png");
+    fs::write(&published_cover, &published_cover_bytes).expect("write published cover");
+    // Publishing hard-links the staged cover to the published file, so a
+    // rebuild from retained staging shares one inode with that file.
+    fs::hard_link(&published_cover, staging.join("cover.png")).expect("link staged cover");
+    chapter.resume_staging = Some(staging.clone());
+    let cover_url = chapter.cover_url.clone().expect("cover URL");
+
+    let rebuilt = rebuilt_cover_bytes.clone();
+    let cover_url_for_fetch = cover_url.clone();
+    let fetch = move |url: String, _headers: Vec<(String, String)>| {
+        let rebuilt = rebuilt.clone();
+        let cover_url = cover_url_for_fetch.clone();
+        async move {
+            if url == cover_url {
+                Ok(rebuilt)
+            } else {
+                Ok::<Vec<u8>, String>(PNG.to_vec())
+            }
+        }
+    };
+    // Claiming a name for the rebuilt cover needs write access to the series
+    // directory; staging itself stays writable, so the rebuild fails only
+    // after the staged cover has been written.
+    fs::set_permissions(&series, fs::Permissions::from_mode(0o555))
+        .expect("make the series directory read-only");
+    let failure = download_chapter(
+        chapter.clone(),
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect_err("a read-only series directory fails the rebuilt cover publish");
+    let _ = fs::set_permissions(&series, fs::Permissions::from_mode(0o755));
+    assert_eq!(
+        failure.staging.as_deref(),
+        Some(staging.as_path()),
+        "staging was not retained: {failure:?}"
+    );
+    assert_eq!(
+        fs::read(&published_cover).expect("read published cover"),
+        published_cover_bytes,
+        "published bytes changed"
+    );
+
+    let rebuilt = rebuilt_cover_bytes.clone();
+    let cover_url_for_fetch = cover_url.clone();
+    let fetch = move |url: String, _headers: Vec<(String, String)>| {
+        let rebuilt = rebuilt.clone();
+        let cover_url = cover_url_for_fetch.clone();
+        async move {
+            if url == cover_url {
+                Ok(rebuilt)
+            } else {
+                Ok::<Vec<u8>, String>(PNG.to_vec())
+            }
+        }
+    };
+    let result = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("the rebuilt cover publishes once the series directory is writable");
+
+    assert_ne!(result.cover, published_cover);
+    assert_eq!(
+        fs::read(&result.cover).expect("read rebuilt cover"),
+        rebuilt_cover_bytes,
+        "rebuilt cover was not published correctly"
+    );
+    assert_eq!(
+        fs::read(&published_cover).expect("read published cover"),
+        published_cover_bytes,
+        "published bytes changed"
+    );
+    assert!(!staging.exists(), "staging survived the successful rebuild");
 }
 
 #[tokio::test]
@@ -890,6 +1498,236 @@ async fn a_manifest_write_failure_fails_before_downloading_more_pages() {
     );
     assert!(failure.staging.is_some_and(|path| path.is_dir()));
     assert!(!series.join("Chapter 012.5.cbz").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_fails_when_a_stale_page_cannot_be_removed_and_keeps_the_old_manifest() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let mut chapter = request(root.path());
+    chapter.page_urls = vec!["https://series.test/new.bin".to_owned()];
+    let series = series_dir(root.path());
+    let staging = series.join(".staging");
+    fs::create_dir_all(&staging).expect("create staging directory");
+    seed_owner(&staging);
+    let old_manifest = "https://series.test/old.bin\n";
+    fs::write(staging.join(".pages"), old_manifest).expect("write stale manifest");
+    // The stale page is a read-only directory holding a file: removing it
+    // fails, while the staging directory itself stays writable, so only the
+    // discard step (never the manifest write) is forced to fail.
+    let stale_page = staging.join("001.png");
+    fs::create_dir(&stale_page).expect("create stale page directory");
+    fs::write(stale_page.join("inner"), b"stale").expect("write stale page contents");
+    fs::set_permissions(&stale_page, fs::Permissions::from_mode(0o555))
+        .expect("make the stale page unremovable");
+    chapter.resume_staging = Some(staging.clone());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let fetch = move |url: String, _headers: Vec<(String, String)>| {
+        let recorded = Arc::clone(&recorded);
+        async move {
+            recorded.lock().expect("recording is usable").push(url);
+            Ok::<Vec<u8>, String>(PNG.to_vec())
+        }
+    };
+
+    let failure = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect_err("resume fails when a stale page cannot be removed");
+
+    // The manifest moved into the attempt directory first; the stale entry
+    // whose move was refused stays at its seeded path in the chapter root.
+    let attempt = the_attempt_dir(&staging);
+    let _ = fs::set_permissions(&stale_page, fs::Permissions::from_mode(0o755));
+    assert!(
+        failure.message.contains("001.png"),
+        "failure does not name the stale page: {}",
+        failure.message
+    );
+    assert!(
+        calls.lock().expect("recording is usable").is_empty(),
+        "pages were downloaded over a surviving stale page"
+    );
+    assert_eq!(
+        fs::read_to_string(attempt.join(".pages")).expect("read manifest after failed resume"),
+        old_manifest,
+        "new URLs were recorded over a surviving stale page"
+    );
+    assert!(
+        stale_page.exists(),
+        "stale page vanished despite the failure"
+    );
+    assert!(!series.join("Chapter 012.5.cbz").exists());
+}
+
+#[tokio::test]
+async fn resume_without_a_manifest_discards_stale_pages_instead_of_trusting_them() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let mut chapter = request(root.path());
+    let page_url = chapter.page_urls[0].clone();
+    let series = series_dir(root.path());
+    let staging = series.join(".staging");
+    fs::create_dir_all(&staging).expect("create staging directory");
+    seed_owner(&staging);
+    // A valid-looking page with no manifest naming it: it must not be
+    // trusted by ordinal, because nothing proves it belongs to this list.
+    let stale_jpeg: &[u8] = b"\xff\xd8\xffstale page bytes";
+    fs::write(staging.join("001.jpg"), stale_jpeg).expect("write stale page");
+    chapter.resume_staging = Some(staging.clone());
+    let (calls, fetch) = recording_png_fetch();
+
+    let result = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("resume discards the untrusted page and refetches");
+
+    assert_eq!(result.pages, 1);
+    assert!(
+        calls
+            .lock()
+            .expect("recording is usable")
+            .contains(&page_url),
+        "page without a manifest was trusted instead of refetched"
+    );
+    let file = fs::File::open(&result.path).expect("open CBZ");
+    let mut archive = ZipArchive::new(file).expect("read CBZ");
+    assert!(
+        archive.by_name("001.jpg").is_err(),
+        "stale page reached the archive"
+    );
+    let mut page = archive.by_name("001.png").expect("first page");
+    let mut bytes = Vec::new();
+    page.read_to_end(&mut bytes).expect("read first page");
+    assert_eq!(bytes, PNG);
+}
+
+#[tokio::test]
+async fn a_resume_with_changed_urls_never_mixes_stale_pages_into_the_archive() {
+    // Attempt A staged two pages. Attempt B needs three different pages.
+    // Whether A's manifest is missing, truncated, unreadable, or simply
+    // names A's list, nothing proves the staged pages belong to B, so the
+    // archive must hold only pages fetched for B, never A pages by ordinal.
+    let page_urls_b = vec![
+        "https://series.test/b-one.bin".to_owned(),
+        "https://series.test/b-two.bin".to_owned(),
+        "https://series.test/b-three.bin".to_owned(),
+    ];
+    let mut stale_one = PNG.to_vec();
+    stale_one.extend_from_slice(b"attempt-a-page-one");
+    let mut stale_two = PNG.to_vec();
+    stale_two.extend_from_slice(b"attempt-a-page-two");
+    let manifest_a = "https://series.test/a-one.bin\nhttps://series.test/a-two.bin\n";
+    let variants: [(&str, Option<Vec<u8>>); 4] = [
+        ("missing manifest", None),
+        (
+            "truncated manifest",
+            Some(b"https://series.test/a-one.bin\n".to_vec()),
+        ),
+        ("unreadable manifest", Some(b"\xff\xfe truncated".to_vec())),
+        ("changed manifest", Some(manifest_a.as_bytes().to_vec())),
+    ];
+    for (label, manifest) in variants {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let mut chapter = request(root.path());
+        chapter.page_urls.clone_from(&page_urls_b);
+        let series = series_dir(root.path());
+        let staging = series.join(".staging");
+        fs::create_dir_all(&staging).expect("create staging directory");
+        seed_owner(&staging);
+        if let Some(manifest) = manifest {
+            fs::write(staging.join(".pages"), manifest).expect("seed staging manifest");
+        }
+        fs::write(staging.join("001.png"), &stale_one).expect("write first stale page");
+        fs::write(staging.join("002.png"), &stale_two).expect("write second stale page");
+        chapter.resume_staging = Some(staging.clone());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        let fetch = move |url: String, _headers: Vec<(String, String)>| {
+            let recorded = Arc::clone(&recorded);
+            async move {
+                recorded
+                    .lock()
+                    .expect("recording is usable")
+                    .push(url.clone());
+                let mut bytes = PNG.to_vec();
+                bytes.extend_from_slice(url.as_bytes());
+                Ok::<Vec<u8>, String>(bytes)
+            }
+        };
+
+        let result = download_chapter(
+            chapter,
+            3,
+            fetch,
+            &RecordingJob::default(),
+            Retry::none(),
+            page_slots(),
+        )
+        .await
+        .unwrap_or_else(|failure| {
+            panic!("{label}: resume rebuilds every page: {}", failure.message)
+        });
+
+        assert_eq!(result.pages, 3, "{label}: wrong page count");
+        let mut page_calls: Vec<String> = calls
+            .lock()
+            .expect("recording is usable")
+            .iter()
+            .filter(|url| page_urls_b.contains(url))
+            .cloned()
+            .collect();
+        page_calls.sort();
+        let mut expected_calls = page_urls_b.clone();
+        expected_calls.sort();
+        assert_eq!(
+            page_calls, expected_calls,
+            "{label}: not every B page fetched"
+        );
+        let file = fs::File::open(&result.path).expect("open CBZ");
+        let mut archive = ZipArchive::new(file).expect("read CBZ");
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).expect("read archive entry");
+            let name = entry.name().expect("archive entry name").into_owned();
+            if name == "ComicInfo.xml" {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).expect("read archive page");
+            entries.push((name, bytes));
+        }
+        entries.sort();
+        let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["001.png", "002.png", "003.png"],
+            "{label}: archive holds the wrong pages"
+        );
+        for ((name, bytes), url) in entries.iter().zip(&page_urls_b) {
+            let mut expected = PNG.to_vec();
+            expected.extend_from_slice(url.as_bytes());
+            assert_eq!(
+                bytes, &expected,
+                "{label}: {name} is not the fetched page for {url}"
+            );
+        }
+        assert!(!staging.exists(), "{label}: staging survived the rebuild");
+    }
 }
 
 #[tokio::test]
@@ -941,6 +1779,7 @@ async fn a_truncated_partial_page_is_refetched_before_publication() {
     fs::write(staging.join("001.part"), &PNG[..8]).expect("write truncated partial page");
     fs::write(staging.join("002.png"), PNG).expect("write complete page");
     seed_owner(&staging);
+    seed_manifest(&staging, &chapter.page_urls);
     chapter.resume_staging = Some(staging.clone());
 
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -999,7 +1838,7 @@ impl JobHandle for FailingFailJob {
         _staging: &Path,
         _total: usize,
         _downloaded: usize,
-    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
         std::future::ready(Ok(()))
     }
 
@@ -1041,7 +1880,7 @@ async fn kept_staging_after_a_page_failure(root: &Path) -> (ChapterRequest, Path
     .await
     .expect_err("second page failure keeps staging");
     let staging = failure.staging.expect("staging is kept");
-    (chapter, staging)
+    (chapter, the_attempt_dir(&staging))
 }
 
 #[expect(
@@ -1165,30 +2004,41 @@ async fn download_chapter_rejects_an_empty_page_list() {
     assert!(!series_dir(root.path()).join("Chapter 012.5.cbz").exists());
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_write_failure_retries_the_whole_page_attempt() {
-    use std::os::unix::fs::PermissionsExt;
-
     let root = tempfile::tempdir().expect("temporary directory");
     let (mut chapter, staging) = kept_staging_after_a_page_failure(root.path()).await;
-    // Force the write stage to fail once: make staging read-only inside the
-    // first fetch of the missing page, restore it for the retry.
+    // Force the write stage to fail once: block the missing page's partial
+    // file with a directory inside its first fetch, and clear the block
+    // for the retry. Creating a file over a directory fails whatever the
+    // process privileges, where read-only permissions would not.
     chapter.resume_staging = Some(staging.clone());
     let second_url = chapter.page_urls[1].clone();
     let page_calls = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&page_calls);
-    let target = staging.clone();
+    // The resumed attempt binds a fresh attempt directory inside the chapter
+    // container after its claim, so block the partial path in every attempt
+    // directory there.
+    let container = staging
+        .parent()
+        .expect("attempt staging has a chapter container")
+        .to_path_buf();
     let failing_url = second_url.clone();
     let fetch = move |url: String, _headers: Vec<(String, String)>| {
         let seen = Arc::clone(&seen);
-        let target = target.clone();
+        let container = container.clone();
         let failing_url = failing_url.clone();
         async move {
             if url == failing_url {
                 let attempt = seen.fetch_add(1, Ordering::SeqCst);
-                let mode = if attempt == 0 { 0o555 } else { 0o755 };
-                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode));
+                for dir in attempt_dirs(&container) {
+                    let partial = dir.join("002.part");
+                    if attempt == 0 {
+                        let _ = fs::create_dir(&partial);
+                    } else {
+                        let _ = fs::remove_dir(&partial);
+                    }
+                }
             }
             Ok::<Vec<u8>, String>(PNG.to_vec())
         }
@@ -1205,7 +2055,6 @@ async fn a_write_failure_retries_the_whole_page_attempt() {
     .await
     .expect("the write retry publishes");
 
-    let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o755));
     assert_eq!(result.pages, 2);
     assert_eq!(page_calls.load(Ordering::SeqCst), 2, "page was not retried");
 }

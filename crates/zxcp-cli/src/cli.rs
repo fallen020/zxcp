@@ -356,7 +356,7 @@ async fn completions_to_stream(
             return 1;
         }
     };
-    match stdout.write_all(&bytes) {
+    match stdout.write_all(&bytes).and_then(|()| stdout.flush()) {
         Ok(()) => 0,
         Err(error) => {
             let _ = writeln!(stderr, "zxcp: cannot write completions: {error}");
@@ -390,12 +390,14 @@ pub(crate) async fn run_impl(cli: Cli) -> i32 {
             return Failure::Error.report(&mut stdout, &mut stderr, &error.to_string(), json);
         }
     };
-    let mut cli = cli;
-    cli.data_dir = Some(data_dir.clone());
-    run_with_impl(cli, jvm_factory(data_dir)).await
+    run_with_impl(cli, jvm_factory(data_dir.clone()), Some(data_dir)).await
 }
 
-pub(crate) async fn run_with_impl(cli: Cli, factory: SpawnTransport) -> i32 {
+pub(crate) async fn run_with_impl(
+    cli: Cli,
+    factory: SpawnTransport,
+    resolved_dir: Option<PathBuf>,
+) -> i32 {
     // The stdout and stderr handles are held across the command await, and
     // each handle locks internally only during a single write. Holding a
     // lock guard instead would block tracing writes from other worker
@@ -408,6 +410,7 @@ pub(crate) async fn run_with_impl(cli: Cli, factory: SpawnTransport) -> i32 {
         &mut stdout,
         &mut stderr,
         terminal_confirmation(),
+        resolved_dir,
     )
     .await
 }
@@ -421,21 +424,30 @@ fn flush_blocking(
     stderr: &mut (dyn Write + Send),
     json: bool,
 ) -> i32 {
-    let stderr_failed = stderr.write_all(&stderr_bytes).is_err();
+    let stderr_failed = stderr.write_all(&stderr_bytes).is_err() || stderr.flush().is_err();
     match stdout.write_all(&stdout_bytes) {
-        Ok(()) => {
-            // In human mode stderr carries errors, so losing it fails a
-            // successful result; in JSON mode it only carries the human
-            // echo beside the stdout result.
-            if code == 0 && stderr_failed && !json {
-                1
-            } else {
-                code
+        Ok(()) => match stdout.flush() {
+            Ok(()) => {
+                // In human mode stderr carries errors, so losing it fails a
+                // successful result; in JSON mode it only carries the human
+                // echo beside the stdout result.
+                if code == 0 && stderr_failed && !json {
+                    1
+                } else {
+                    code
+                }
             }
-        }
+            Err(error) => {
+                if code == 0 {
+                    Failure::Error.report_write_failure(stderr, &error.to_string(), json)
+                } else {
+                    code
+                }
+            }
+        },
         Err(error) => {
             if code == 0 {
-                Failure::Error.report(stdout, stderr, &error.to_string(), json)
+                Failure::Error.report_write_failure(stderr, &error.to_string(), json)
             } else {
                 code
             }
@@ -469,6 +481,7 @@ pub(crate) async fn run_with_streams_impl(
     stdout: &mut (dyn Write + Send),
     stderr: &mut (dyn Write + Send),
     confirmation: Confirmation,
+    resolved_dir: Option<PathBuf>,
 ) -> i32 {
     let json = cli.json;
     let yes = cli.yes;
@@ -477,17 +490,29 @@ pub(crate) async fn run_with_streams_impl(
     if let Command::Completions { shell } = &cli.command {
         return completions_to_stream(*shell, stdout, stderr).await;
     }
-    let requested_dir = match resolved_data_dir(&cli).await {
-        Ok(directory) => directory,
-        Err((failure, message)) => {
-            return failure.report(stdout, stderr, &message, json);
+    // A caller that already resolved and prepared the directory (`run_impl`)
+    // passes it in, so the config file is read and validated exactly once
+    // per command. Direct callers pass `None` and resolve + prepare here.
+    let data_dir = match resolved_dir {
+        Some(directory) => directory,
+        None => {
+            let requested_dir = match resolved_data_dir(&cli).await {
+                Ok(directory) => directory,
+                Err((failure, message)) => {
+                    return failure.report(stdout, stderr, &message, json);
+                }
+            };
+            let prepare_dir = requested_dir.clone();
+            match tokio::task::spawn_blocking(move || prepare_data_dir(&prepare_dir)).await {
+                Ok(Ok(directory)) => directory,
+                Ok(Err(error)) => {
+                    return Failure::Error.report(stdout, stderr, &error.to_string(), json);
+                }
+                Err(error) => {
+                    return Failure::Error.report(stdout, stderr, &error.to_string(), json);
+                }
+            }
         }
-    };
-    let prepare_dir = requested_dir.clone();
-    let data_dir = match tokio::task::spawn_blocking(move || prepare_data_dir(&prepare_dir)).await {
-        Ok(Ok(directory)) => directory,
-        Ok(Err(error)) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
-        Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
     };
     let confirmation = if quiet && !yes {
         no_confirmation()
@@ -497,7 +522,7 @@ pub(crate) async fn run_with_streams_impl(
     let confirmation = Arc::new(confirmation);
     let mut muted_stderr = MutedWrite::new(stderr, quiet);
     let mut muted_stdout = MutedWrite::new(stdout, quiet && !json);
-    let code = {
+    let mut code = {
         let stdout: &mut (dyn Write + Send) = &mut muted_stdout;
         let stderr: &mut (dyn Write + Send) = &mut muted_stderr;
         match cli.command {
@@ -727,9 +752,24 @@ pub(crate) async fn run_with_streams_impl(
             }
         }
     };
-    if quiet && !json && code != 0 {
+    // Buffered streams must reach their targets before success is
+    // returned; a stdout flush failure is reported on stderr only.
+    // In JSON mode a lost stderr flush keeps the result, mirroring
+    // the blocking-output path above.
+    let stdout_flush = muted_stdout.flush();
+    let stderr_flush_failed = muted_stderr.flush().is_err();
+    if code == 0 {
+        if let Err(error) = stdout_flush {
+            code = Failure::Error.report_write_failure(&mut muted_stderr, &error.to_string(), json);
+        } else if stderr_flush_failed && !json {
+            code = 1;
+        }
+    }
+    if quiet && code != 0 {
         // Context buffered on stdout first, then the stderr text that
-        // usually ends with the failure itself.
+        // usually ends with the failure itself. In JSON mode the stdout
+        // buffer stays empty; the stderr buffer carries the fallback for
+        // a result that could not reach stdout, so it must not be dropped.
         let stderr_buffer = std::mem::take(&mut muted_stderr.buffer);
         let stdout_buffer = std::mem::take(&mut muted_stdout.buffer);
         let _ = muted_stderr.inner.write_all(&stdout_buffer);
@@ -753,7 +793,7 @@ mod tests {
     };
     use zxcp_bridge::{BoxedTransport, SpawnTransport};
 
-    use super::{Cli, Command, run_with_impl};
+    use super::{Cli, Command, JreCommand, run_impl, run_with_impl};
 
     fn handshake_cli() -> Cli {
         Cli {
@@ -830,7 +870,7 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("data directory");
         let mut cli = handshake_cli();
         cli.data_dir = Some(dir.path().to_path_buf());
-        let command = run_with_impl(cli, factory);
+        let command = run_with_impl(cli, factory, None);
         tokio::pin!(command);
 
         tokio::select! {
@@ -864,6 +904,37 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn run_impl_reads_and_validates_the_config_once() {
+        use std::sync::atomic::Ordering;
+
+        let config_dir = tempfile::TempDir::new().expect("config directory");
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let config = config_dir.path().join("config.json");
+        std::fs::write(
+            &config,
+            serde_json::json!({ "data_dir": data_dir.path() }).to_string(),
+        )
+        .expect("write config");
+        crate::config::CONFIG_READS.store(0, Ordering::SeqCst);
+
+        let mut cli = handshake_cli();
+        cli.config = Some(config);
+        cli.command = Command::Jre {
+            command: JreCommand::List,
+        };
+        let code = tokio::time::timeout(Duration::from_secs(30), run_impl(cli))
+            .await
+            .expect("run_impl timed out");
+
+        assert_eq!(code, 0);
+        assert_eq!(
+            crate::config::CONFIG_READS.load(Ordering::SeqCst),
+            1,
+            "the config file was not read exactly once for one command"
+        );
+    }
+
     struct FailingWriter;
 
     impl std::io::Write for FailingWriter {
@@ -873,6 +944,42 @@ mod tests {
 
         fn flush(&mut self) -> std::io::Result<()> {
             Err(std::io::Error::other("stdout is closed"))
+        }
+    }
+
+    struct FailFirstWriter {
+        attempts: usize,
+        written: Vec<u8>,
+    }
+
+    impl std::io::Write for FailFirstWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.attempts += 1;
+            if self.attempts == 1 {
+                return Err(std::io::Error::other("stdout is closed"));
+            }
+            self.written.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Accepts writes like a buffered stream, then fails when flushed.
+    struct FlushFailingWriter {
+        written: Vec<u8>,
+    }
+
+    impl std::io::Write for FlushFailingWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("flush failed"))
         }
     }
 
@@ -911,6 +1018,34 @@ mod tests {
         assert!(message.contains("worker boom"), "message: {message}");
     }
 
+    #[test]
+    fn a_blocking_stdout_failure_reports_on_stderr_without_a_second_stdout_write() {
+        let mut stdout = FailFirstWriter {
+            attempts: 0,
+            written: Vec::new(),
+        };
+        let mut stderr = Vec::new();
+
+        let code = super::flush_blocking(
+            (0, b"{\"ok\":true}\n".to_vec(), Vec::new()),
+            &mut stdout,
+            &mut stderr,
+            true,
+        );
+
+        assert_eq!(code, 1);
+        assert_eq!(stdout.attempts, 1, "a second result was written to stdout");
+        assert!(
+            stdout.written.is_empty(),
+            "stdout received the error after failing"
+        );
+        assert!(
+            String::from_utf8_lossy(&stderr).contains("stdout is closed"),
+            "stderr: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+
     #[tokio::test]
     async fn completions_to_a_failing_stdout_return_one_without_panicking() {
         let mut stderr = Vec::new();
@@ -922,5 +1057,126 @@ mod tests {
             errors.contains("cannot write completions"),
             "stderr: {errors}"
         );
+    }
+
+    #[tokio::test]
+    async fn completions_flush_failure_returns_one() {
+        let mut stdout = FlushFailingWriter {
+            written: Vec::new(),
+        };
+        let mut stderr = Vec::new();
+        let code = super::completions_to_stream(Shell::Bash, &mut stdout, &mut stderr).await;
+
+        assert_eq!(code, 1);
+        assert!(!stdout.written.is_empty(), "completions were buffered");
+        let errors = String::from_utf8_lossy(&stderr);
+        assert!(
+            errors.contains("cannot write completions"),
+            "stderr: {errors}"
+        );
+        assert!(errors.contains("flush failed"), "stderr: {errors}");
+    }
+
+    #[tokio::test]
+    async fn completions_to_a_working_stdout_return_zero() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = super::completions_to_stream(Shell::Bash, &mut stdout, &mut stderr).await;
+
+        assert_eq!(code, 0);
+        assert!(!stdout.is_empty(), "completions were written");
+    }
+
+    #[test]
+    fn blocking_output_flush_failure_turns_success_into_error() {
+        let mut stdout = FlushFailingWriter {
+            written: Vec::new(),
+        };
+        let mut stderr = Vec::new();
+        let code = super::flush_blocking(
+            (0, b"result\n".to_vec(), Vec::new()),
+            &mut stdout,
+            &mut stderr,
+            false,
+        );
+
+        assert_eq!(code, 1);
+        assert_eq!(stdout.written, b"result\n");
+        let errors = String::from_utf8_lossy(&stderr);
+        assert!(errors.contains("flush failed"), "stderr: {errors}");
+    }
+
+    #[test]
+    fn blocking_stderr_flush_failure_turns_human_success_into_error() {
+        let mut stdout = Vec::new();
+        let mut stderr = FlushFailingWriter {
+            written: Vec::new(),
+        };
+        let code = super::flush_blocking(
+            (0, b"result\n".to_vec(), b"note\n".to_vec()),
+            &mut stdout,
+            &mut stderr,
+            false,
+        );
+
+        assert_eq!(code, 1);
+        assert_eq!(stdout, b"result\n");
+    }
+
+    #[test]
+    fn successful_flush_keeps_blocking_output_successful() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = super::flush_blocking(
+            (0, b"result\n".to_vec(), b"note\n".to_vec()),
+            &mut stdout,
+            &mut stderr,
+            false,
+        );
+
+        assert_eq!(code, 0);
+        assert_eq!(stdout, b"result\n");
+        assert_eq!(stderr, b"note\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handshake_output_flush_failure_turns_success_into_error() {
+        let (seen_tx, _seen_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let factory = gated_factory(
+            Arc::new(Mutex::new(Some(seen_tx))),
+            Arc::new(Mutex::new(Some(release_rx))),
+        );
+        let _ = release_tx.send(());
+        let dir = tempfile::TempDir::new().expect("data directory");
+        let mut cli = handshake_cli();
+        cli.data_dir = Some(dir.path().to_path_buf());
+        let mut stdout = FlushFailingWriter {
+            written: Vec::new(),
+        };
+        let mut stderr = Vec::new();
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(10),
+            super::run_with_streams_impl(
+                cli,
+                factory,
+                &mut stdout,
+                &mut stderr,
+                crate::confirmation::no_confirmation(),
+                None,
+            ),
+        )
+        .await
+        .expect("handshake completes");
+
+        assert_eq!(code, 1);
+        assert!(
+            String::from_utf8_lossy(&stdout.written).contains("protocol version"),
+            "stdout: {}",
+            String::from_utf8_lossy(&stdout.written)
+        );
+        let errors = String::from_utf8_lossy(&stderr);
+        assert!(errors.contains("flush failed"), "stderr: {errors}");
     }
 }

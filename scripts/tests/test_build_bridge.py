@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import sys
 import tempfile
 import unittest
@@ -163,12 +164,16 @@ class BuildBridgeTests(unittest.TestCase):
         runner = FakeRunner(java_exit=None)
         with tempfile.TemporaryDirectory() as directory:
             project = make_project(directory)
-            with self.assertRaises(BuildBridgeError) as raised:
+            with (
+                mock.patch.dict(os.environ, {"JAVA_HOME": "/opt/example-jdk"}),
+                self.assertRaises(BuildBridgeError) as raised,
+            ):
                 build_bridge.run_build(project, windows=False, runner=runner)
         self.assertIn("Java 21", str(raised.exception))
         self.assertEqual(len(runner.steps), 1)
-        self.assertTrue(runner.steps[0].cmd[0].endswith("java"))
-        self.assertEqual(runner.steps[0].cmd[1], "-version")
+        expected_name = "java.exe" if os.name == "nt" else "java"
+        expected = str(Path("/opt/example-jdk") / "bin" / expected_name)
+        self.assertEqual(runner.steps[0].cmd, (expected, "-version"))
 
     def test_too_old_java_reports_found_version(self) -> None:
         """Java below 21 fails and names the version that was found."""
@@ -248,13 +253,54 @@ class BuildBridgeTests(unittest.TestCase):
             [comspec, "/c", "gradlew.bat", "bridgeJar"],
         )
 
-    def test_gradle_failure_exit_code_propagates(self) -> None:
-        """The function returns Gradle's nonzero exit code."""
-        runner = FakeRunner(gradle_exit=7, create_jar=False)
+    @unittest.skipIf(os.name == "nt", "POSIX shell script fixtures")
+    def test_verbose_java_probe_output_reaches_classifier(self) -> None:
+        """Verbose mode keeps java -version stderr so a good JDK 21 passes."""
         with tempfile.TemporaryDirectory() as directory:
             project = make_project(directory)
-            result = build_bridge.run_build(project, windows=False, runner=runner)
-        self.assertEqual(result, 7)
+            java_home = project / "jdk"
+            java_bin = java_home / "bin" / "java"
+            java_bin.parent.mkdir(parents=True)
+            java_bin.write_text(
+                "#!/bin/sh\nprintf '%s\\n' 'openjdk version \"21.0.5\" 2025-10-21' >&2\n",
+                encoding="utf-8",
+            )
+            java_bin.chmod(0o755)
+            wrapper = project / "gradlew"
+            wrapper.write_text(
+                "#!/bin/sh\n"
+                "mkdir -p build/libs\n"
+                "printf jar > build/libs/bridge.jar\n"
+                "printf '%s\\n' gradle-streamed\n",
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o755)
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"JAVA_HOME": str(java_home)}),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                result = build_bridge.run_build(
+                    project,
+                    windows=False,
+                    runner=zxcp_ci.SubprocessRunner(verbose=True),
+                    reporter=zxcp_ci.PlainReporter(out=io.StringIO(), err=io.StringIO()),
+                )
+            self.assertEqual(result, 0)
+            self.assertIn('openjdk version "21.0.5"', err.getvalue())
+            self.assertIn("gradle-streamed", out.getvalue())
+
+    def test_gradle_failure_clamps_to_one_and_shows_raw_code(self) -> None:
+        """Gradle failure returns one; its raw code stays in the error line."""
+        runner = FakeRunner(gradle_exit=7, create_jar=False)
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            project = make_project(directory)
+            with contextlib.redirect_stderr(stderr):
+                result = build_bridge.run_build(project, windows=False, runner=runner)
+        self.assertEqual(result, 1)
+        self.assertIn("Gradle exited with code 7", stderr.getvalue())
 
     def test_successful_gradle_without_jar_is_an_error(self) -> None:
         """The function raises when Gradle exits zero without the JAR."""
@@ -291,6 +337,58 @@ class BuildBridgeTests(unittest.TestCase):
         self.assertEqual(events[-1]["event"], "summary")
         self.assertIn("Built", err.getvalue())
 
+    def test_bad_java_version_fails_step_end_and_summarises(self) -> None:
+        """Java 17 fails the Java step end and summary, never a passing end."""
+        runner = FakeRunner(java_output='openjdk version "17.0.9" 2023-10-17')
+        out, err = io.StringIO(), io.StringIO()
+        reporter = zxcp_ci.JsonReporter(out=out, err=err)
+        with tempfile.TemporaryDirectory() as directory:
+            project = make_project(directory)
+            with self.assertRaises(BuildBridgeError):
+                build_bridge.run_build(project, windows=False, runner=runner, reporter=reporter)
+        events = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual([event["event"] for event in events], ["start", "end", "summary"])
+        self.assertEqual(events[1]["id"], "bridge:java-check")
+        self.assertEqual(events[1]["status"], "env")
+        self.assertEqual(events[-1]["exit"], 3)
+        self.assertEqual([step.id for step in runner.steps], ["bridge:java-check"])
+
+    def test_missing_jar_fails_gradle_step_end_and_summarises(self) -> None:
+        """A Gradle run without the JAR fails its step end and summary, never pass."""
+        runner = FakeRunner(create_jar=False)
+        out, err = io.StringIO(), io.StringIO()
+        reporter = zxcp_ci.JsonReporter(out=out, err=err)
+        with tempfile.TemporaryDirectory() as directory:
+            project = make_project(directory)
+            with self.assertRaises(BuildBridgeError):
+                build_bridge.run_build(project, windows=False, runner=runner, reporter=reporter)
+        events = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(
+            [event["event"] for event in events], ["start", "end", "start", "end", "summary"]
+        )
+        self.assertEqual(events[1]["status"], "pass")
+        self.assertEqual(events[3]["id"], "bridge:gradle")
+        self.assertEqual(events[3]["status"], "env")
+        self.assertEqual(events[-1]["exit"], 3)
+
+    def test_good_java_and_jar_keep_passing_event_order(self) -> None:
+        """A good JDK and JAR keep start/pass events then a passing summary."""
+        runner = FakeRunner()
+        out, err = io.StringIO(), io.StringIO()
+        reporter = zxcp_ci.JsonReporter(out=out, err=err)
+        with tempfile.TemporaryDirectory() as directory:
+            project = make_project(directory)
+            result = build_bridge.run_build(
+                project, windows=False, runner=runner, reporter=reporter
+            )
+        self.assertEqual(result, 0)
+        events = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(
+            [event["event"] for event in events], ["start", "end", "start", "end", "summary"]
+        )
+        self.assertEqual([events[1]["status"], events[3]["status"]], ["pass", "pass"])
+        self.assertEqual(events[-1]["exit"], 0)
+
     def test_built_line_prints_before_verdict(self) -> None:
         """The Built line precedes the summary verdict in plain output."""
         runner = FakeRunner()
@@ -321,16 +419,18 @@ class BuildBridgeTests(unittest.TestCase):
         self.assertEqual(result, 3)
         self.assertIn("Java 21", stderr.getvalue())
 
-    def test_main_clamps_gradle_failure_but_shows_raw(self) -> None:
-        """Gradle exit 7 shows raw in output and clamps the process to 1."""
-        stderr = io.StringIO()
-        with (
-            mock.patch.object(build_bridge, "run_build", return_value=7),
-            contextlib.redirect_stderr(stderr),
-        ):
-            result = build_bridge.main([])
-        self.assertEqual(result, 1)
-        self.assertIn("Gradle exited with code 7", stderr.getvalue())
+    def test_main_returns_run_build_process_code(self) -> None:
+        """The entry point passes through run_build's process code unchanged."""
+        for code in (0, 1, 130):
+            with self.subTest(code=code):
+                stderr = io.StringIO()
+                with (
+                    mock.patch.object(build_bridge, "run_build", return_value=code),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    result = build_bridge.main([])
+                self.assertEqual(result, code)
+                self.assertNotIn("Gradle exited with code", stderr.getvalue())
 
 
 class SigintWrapperTests(unittest.TestCase):
@@ -344,6 +444,71 @@ class SigintWrapperTests(unittest.TestCase):
             result = build_bridge.run_build(project, windows=False, runner=runner)
         self.assertEqual(result, 130)
 
+    def test_wrapper_exit_130_without_cancellation_is_a_failure(self) -> None:
+        """A wrapper exiting 130 on its own is a fail, not a cancellation."""
+        runner = FakeRunner(gradle_exit=130, create_jar=False)
+        out, err = io.StringIO(), io.StringIO()
+        reporter = zxcp_ci.JsonReporter(out=out, err=err)
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            project = make_project(directory)
+            with contextlib.redirect_stderr(stderr):
+                result = build_bridge.run_build(
+                    project, windows=False, runner=runner, reporter=reporter
+                )
+        self.assertEqual(result, 1)
+        events = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(events[3]["id"], "bridge:gradle")
+        self.assertEqual(events[3]["status"], "fail")
+        self.assertEqual(events[3]["exit"], 130)
+        self.assertEqual(events[-1]["exit"], 1)
+        self.assertEqual(events[-1]["counts"]["fail"], 1)
+        self.assertEqual(events[-1]["counts"]["cancelled"], 0)
+        self.assertIn("Gradle exited with code 130", stderr.getvalue())
+
+    def test_wrapper_exit_130_with_cancellation_is_cancelled(self) -> None:
+        """A 130 recorded as cancelled stays cancelled and exits 130."""
+        runner = FakeRunner(gradle_status="cancelled", gradle_exit=130, create_jar=False)
+        out, err = io.StringIO(), io.StringIO()
+        reporter = zxcp_ci.JsonReporter(out=out, err=err)
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            project = make_project(directory)
+            with contextlib.redirect_stderr(stderr):
+                result = build_bridge.run_build(
+                    project, windows=False, runner=runner, reporter=reporter
+                )
+        self.assertEqual(result, 130)
+        events = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(events[3]["id"], "bridge:gradle")
+        self.assertEqual(events[3]["status"], "cancelled")
+        self.assertEqual(events[-1]["exit"], 130)
+        self.assertEqual(events[-1]["counts"]["cancelled"], 1)
+        self.assertNotIn("Gradle exited with code 130", stderr.getvalue())
+
+    def test_ctrl_c_between_java_and_gradle_is_summarised(self) -> None:
+        """Ctrl-C after the Java check and before Gradle returns 130 with a summary."""
+        runner = FakeRunner()
+        out, err = io.StringIO(), io.StringIO()
+        reporter = zxcp_ci.JsonReporter(out=out, err=err)
+        with tempfile.TemporaryDirectory() as directory:
+            project = make_project(directory)
+            with mock.patch.object(build_bridge, "require_wrapper", side_effect=KeyboardInterrupt):
+                result = build_bridge.run_build(
+                    project, windows=False, runner=runner, reporter=reporter
+                )
+        self.assertEqual(result, 130)
+        self.assertEqual([step.id for step in runner.steps], ["bridge:java-check"])
+        events = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(
+            [event["event"] for event in events], ["start", "end", "start", "end", "summary"]
+        )
+        self.assertEqual(events[1]["id"], "bridge:java-check")
+        self.assertEqual(events[1]["status"], "pass")
+        self.assertEqual(events[3]["id"], "bridge:gradle")
+        self.assertEqual(events[3]["status"], "cancelled")
+        self.assertEqual(events[-1]["exit"], 130)
+
     @unittest.skipIf(os.name == "nt", "POSIX shell script fixture")
     def test_sigint_during_java_probe_kills_child(self) -> None:
         """SIGINT during the Java probe kills it and exits 130, no orphan."""
@@ -353,12 +518,19 @@ class SigintWrapperTests(unittest.TestCase):
         scripts_dir = Path(__file__).resolve().parent.parent
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
-            marker = home / "java-finished.txt"
+            marker = home / "java finished.txt"
+            started = home / "java started.txt"
             ready = home / "ready.txt"
             java_home = home / "jdk"
             java_bin = java_home / "bin" / "java"
             java_bin.parent.mkdir(parents=True)
-            java_bin.write_text(f"#!/bin/sh\nsleep 1.5\n: > {marker}\n", encoding="utf-8")
+            java_bin.write_text(
+                "#!/bin/sh\n"
+                f": > {shlex.quote(str(started))}\n"
+                "sleep 1.5\n"
+                f": > {shlex.quote(str(marker))}\n",
+                encoding="utf-8",
+            )
             java_bin.chmod(0o755)
             driver_code = (
                 "import os, sys\n"
@@ -387,7 +559,12 @@ class SigintWrapperTests(unittest.TestCase):
                 while not ready.exists() and time.monotonic() < deadline:
                     time.sleep(0.05)
                 self.assertTrue(ready.exists())
-                time.sleep(0.2)
+                deadline = time.monotonic() + 10
+                while (
+                    not started.exists() and driver.poll() is None and time.monotonic() < deadline
+                ):
+                    time.sleep(0.05)
+                self.assertTrue(started.exists())
                 driver.send_signal(2)  # SIGINT
                 output, _ = driver.communicate(timeout=10)
             finally:

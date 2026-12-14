@@ -350,6 +350,69 @@ async fn command_probe_times_out_on_a_hung_candidate() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn command_probe_timeout_kills_the_wrapper_grandchild() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new().expect("script directory");
+    let pid_path = directory.path().join("grandchild.pid");
+    let script = directory.path().join("java");
+    // A wrapper that forks the sleeper and waits, never exec-ing: killing
+    // the wrapper alone orphans the grandchild.
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nsleep 30 &\nprintf '%s' \"$!\" > '{}'\nwait\n",
+            pid_path.display()
+        ),
+    )
+    .expect("write fake java wrapper");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake java wrapper executable");
+
+    let probe = zxcp_bridge::CommandProbe::new(std::time::Duration::from_secs(2));
+    let error = probe
+        .version(&script)
+        .await
+        .expect_err("hung wrapper probe times out");
+    assert!(matches!(error, JavaError::Timeout { .. }), "error: {error}");
+
+    // Bounded poll: the grandchild must be dead, not merely orphaned. On
+    // failure, kill it before panicking so the test does not leak it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let pid = std::fs::read_to_string(&pid_path)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        if let Some(pid) = pid {
+            match tokio::process::Command::new("kill")
+                .arg("-0")
+                .arg(pid.to_string())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await
+            {
+                Ok(status) if !status.success() => break,
+                Ok(_) => {}
+                Err(error) => panic!("could not probe grandchild pid {pid}: {error}"),
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            if let Some(pid) = pid {
+                let _ = tokio::process::Command::new("kill")
+                    .arg("-KILL")
+                    .arg(pid.to_string())
+                    .status()
+                    .await;
+            }
+            panic!("wrapper grandchild survived the probe timeout");
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn command_probe_keeps_the_error_detail_of_a_failed_candidate() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -357,7 +420,7 @@ async fn command_probe_keeps_the_error_detail_of_a_failed_candidate() {
     let script = directory.path().join("java");
     std::fs::write(
         &script,
-        "#!/bin/sh\necho 'error: boom detail' >&2\nexit 1\n",
+        "#!/bin/sh\necho 'stdout detail'\necho 'error: boom detail' >&2\nexit 1\n",
     )
     .expect("write fake java");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
@@ -369,7 +432,41 @@ async fn command_probe_keeps_the_error_detail_of_a_failed_candidate() {
         .expect_err("failed candidate reports its output");
 
     assert!(
-        matches!(&error, JavaError::ProbeFailed { message, .. } if message.contains("boom detail")),
+        matches!(&error, JavaError::ProbeFailed { message, .. }
+            if message.contains("boom detail") && message.contains("stdout detail")),
+        "error: {error}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_probe_keeps_stderr_when_stdout_is_large() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new().expect("script directory");
+    let script = directory.path().join("java");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\n\
+         head -c 600 /dev/zero | tr '\\0' 'y'\n\
+         printf 'stdout-tail-marker\\n'\n\
+         printf 'error: stderr-marker-line\\n' >&2\n\
+         exit 1\n",
+    )
+    .expect("write fake java");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake java executable");
+
+    let error = zxcp_bridge::CommandProbe::default()
+        .version(&script)
+        .await
+        .expect_err("failed candidate reports its output");
+
+    assert!(
+        matches!(&error, JavaError::ProbeFailed { message, .. }
+            if message.contains("stderr-marker-line")
+                && message.contains("stdout-tail-marker")
+                && message.chars().count() <= 512 + "exit status: 1: ".len()),
         "error: {error}"
     );
 }

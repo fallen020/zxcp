@@ -65,7 +65,8 @@ pub struct InstallOutcome {
 /// Downloads an indexed extension to a private staging path.
 ///
 /// No installed row and no published artifact exist until [`finish`] succeeds. A repeat request
-/// for the same package and version is returned as [`Preparation::AlreadyInstalled`].
+/// for the same package and version is returned as [`Preparation::AlreadyInstalled`] while its
+/// JAR is present; when the JAR file is missing the artifact is downloaded again.
 ///
 /// # Errors
 ///
@@ -130,6 +131,7 @@ fn prepare_inner(
     if let Some(existing) = store.find_installed(package)?
         && existing.version_code == indexed.extension.version_code
         && existing.extension_lib == indexed.extension.extension_lib
+        && Path::new(&existing.jar_path).is_file()
     {
         return Ok(Preparation::AlreadyInstalled(existing));
     }
@@ -178,9 +180,17 @@ fn recover(data_dir: &Path, store: &Store) -> Result<()> {
     if !store.begin_immediate_if_free()? {
         return Ok(());
     }
-    sweep_old_backups(&extensions_dir);
-    let result = reconcile_markers_locked(&publish_markers(&extensions_dir), store)
-        .and_then(|discards| sweep_orphans(&extensions_dir, store).map(|()| discards));
+    let result = reconcile_markers_locked(&publish_markers(&extensions_dir), store).and_then(
+        |mut discards| {
+            reconcile_removal_markers_locked(&removal_markers(&extensions_dir), store).and_then(
+                |removal_discards| {
+                    discards.extend(removal_discards);
+                    sweep_old_backups(&extensions_dir, &discards);
+                    sweep_orphans(&extensions_dir, store).map(|()| discards)
+                },
+            )
+        },
+    );
     match result {
         Ok(discards) => {
             store.finish_immediate(true)?;
@@ -193,11 +203,18 @@ fn recover(data_dir: &Path, store: &Store) -> Result<()> {
     }
 }
 
-fn sweep_old_backups(extensions_dir: &Path) {
+fn sweep_old_backups(extensions_dir: &Path, discards: &[(PathBuf, Option<PathBuf>)]) {
+    // Backups of reconciled markers are discarded only after the transaction
+    // commits, so the sweep must leave them for that discard.
+    let keep: HashSet<PathBuf> = discards
+        .iter()
+        .filter_map(|(_, backup)| backup.as_ref())
+        .map(|backup| canonical_or_self(backup))
+        .collect();
     if let Ok(entries) = fs::read_dir(extensions_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.contains(".jar.backup-") {
+            if !name.contains(".jar.backup-") || keep.contains(&canonical_or_self(&entry.path())) {
                 continue;
             }
             let old_enough = entry
@@ -336,27 +353,65 @@ pub fn select_signer(pinned: &str, digests: &[String]) -> Result<String> {
 /// # Errors
 ///
 /// Returns [`Error::InstallIo`] when the move fails, [`Error::Database`] when a statement fails,
-/// or an error from [`Store::insert_installed`] for an unusable fingerprint.
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "the public entry point keeps its ownership signature stable for callers"
-)]
+/// [`Error::RepositoryNotFound`] or [`Error::FingerprintChanged`] when the repository is gone or
+/// its pin changed since preparation, or an error from [`Store::insert_installed`] for an
+/// unusable fingerprint.
 pub fn finish(
     database: &Path,
     pending: PendingInstall,
     fingerprint: &str,
 ) -> Result<InstallOutcome> {
-    let result = publish(database, &pending, fingerprint);
+    finish_publishing(database, pending, fingerprint, None)
+}
+
+/// Like [`finish`], but refuses when the currently published record differs
+/// from `expected`, the record the update staged over. The comparison happens
+/// inside the publication lock, before any marker, artifact or row write, so
+/// an update cannot overwrite a version committed after staging. An exact
+/// version-code and library match still publishes as a no-op while its JAR is present.
+///
+/// # Errors
+///
+/// Returns the same errors as [`finish`], plus [`Error::InstallIo`] when the
+/// published record no longer matches `expected`.
+pub fn finish_with_expected(
+    database: &Path,
+    pending: PendingInstall,
+    fingerprint: &str,
+    expected: &InstalledExtension,
+) -> Result<InstallOutcome> {
+    finish_publishing(database, pending, fingerprint, Some(expected))
+}
+
+fn finish_publishing(
+    database: &Path,
+    pending: PendingInstall,
+    fingerprint: &str,
+    expected: Option<&InstalledExtension>,
+) -> Result<InstallOutcome> {
+    let result = publish(database, &pending, fingerprint, expected, &|| {}, &|| {});
     if result.is_err() {
         discard(&pending);
     }
     result
 }
 
-fn publish(database: &Path, pending: &PendingInstall, fingerprint: &str) -> Result<InstallOutcome> {
+fn publish(
+    database: &Path,
+    pending: &PendingInstall,
+    fingerprint: &str,
+    expected: Option<&InstalledExtension>,
+    before_rollback: &dyn Fn(),
+    before_recheck: &dyn Fn(),
+) -> Result<InstallOutcome> {
     let store = Store::open(database)?;
     store.begin_immediate()?;
-    match publish_locked(&store, pending, fingerprint) {
+    if let Err(error) = store.begin_savepoint() {
+        store.finish_immediate(false)?;
+        return Err(error);
+    }
+    before_recheck();
+    match publish_locked(&store, pending, fingerprint, expected) {
         Ok(locked) => {
             store.finish_immediate(true)?;
             if locked.already_installed {
@@ -378,37 +433,68 @@ fn publish(database: &Path, pending: &PendingInstall, fingerprint: &str) -> Resu
             Ok(locked.outcome)
         }
         Err(failure) => {
-            // If the rollback itself fails, leave the marker and backup in place
-            // for recovery instead of cleaning up around a still-open transaction.
-            store.finish_immediate(false)?;
             if failure.leave_intent {
+                store.finish_immediate(false)?;
                 return Err(failure.error);
             }
-            let rollback_previous = failure.previous_backup.as_ref().map(|(row, _)| row);
-            let rollback_backup = failure
-                .previous_backup
-                .as_ref()
-                .map(|(_, backup)| backup.as_path());
-            if failure.phase == PublishPhase::Row {
-                rollback_to_previous(
-                    &store,
-                    rollback_previous,
-                    rollback_backup,
-                    &pending.final_path,
-                    &pending.extension.package,
-                )?;
-            } else if failure.phase == PublishPhase::Artifact
-                && let Some((_, backup)) = &failure.previous_backup
-            {
-                restore_backup(backup, &pending.final_path)?;
-            }
-            remove_path(&failure.marker_path)?;
-            if let Some((_, backup)) = &failure.previous_backup {
-                discard_path(backup);
+            // The write lock stays held until the filesystem rollback is
+            // done: rolling back to the savepoint undoes the failed
+            // publish's row writes, the rollback below restores the
+            // previous row and artifact inside the same transaction, and
+            // only then does the commit release the lock. If the rollback
+            // fails, the whole transaction rolls back instead and the
+            // marker and backup stay in place for recovery.
+            before_rollback();
+            match rollback_failed_publish(&store, &failure, pending) {
+                Ok(()) => store.finish_immediate(true)?,
+                Err(error) => {
+                    store.finish_immediate(false)?;
+                    return Err(error);
+                }
             }
             Err(failure.error)
         }
     }
+}
+
+/// Restores the pre-publish row and artifact after a failed publish.
+///
+/// Runs inside the publish transaction: rolling back to the savepoint
+/// undoes the failed publish's row writes, then the previous row and
+/// artifact are restored with bare statements, so no nested transaction
+/// or lock acquisition happens on this path.
+fn rollback_failed_publish(
+    store: &Store,
+    failure: &PublishFailure,
+    pending: &PendingInstall,
+) -> Result<()> {
+    store.rollback_to_savepoint()?;
+    let rollback_previous = failure.previous_backup.as_ref().map(|(row, _)| row);
+    let rollback_backup = failure
+        .previous_backup
+        .as_ref()
+        .map(|(_, backup)| backup.as_path());
+    if failure.phase == PublishPhase::Row {
+        rollback_to_previous(
+            store,
+            rollback_previous,
+            rollback_backup,
+            &pending.final_path,
+            &pending.extension.package,
+        )?;
+    } else if failure.phase == PublishPhase::Artifact {
+        match &failure.previous_backup {
+            Some((_, backup)) if backup.is_file() => {
+                restore_backup(backup, &pending.final_path)?;
+            }
+            _ => remove_path(&pending.final_path)?,
+        }
+    }
+    remove_path(&failure.marker_path)?;
+    if let Some((_, backup)) = &failure.previous_backup {
+        discard_path(backup);
+    }
+    Ok(())
 }
 
 struct LockedPublish {
@@ -441,6 +527,7 @@ fn publish_locked(
     store: &Store,
     pending: &PendingInstall,
     fingerprint: &str,
+    expected: Option<&InstalledExtension>,
 ) -> std::result::Result<LockedPublish, Box<PublishFailure>> {
     let marker_path = publish_marker_path(&pending.final_path);
     let fail = |error, phase, previous_backup: Option<(InstalledExtension, PathBuf)>| {
@@ -452,12 +539,38 @@ fn publish_locked(
             marker_path: marker_path.clone(),
         })
     };
+    let current_repository = store
+        .find_repository(&pending.repository.index_url)
+        .map_err(|error| fail(error, PublishPhase::Marker, None))?;
+    let current_repository = match current_repository {
+        None => {
+            return Err(fail(
+                Error::RepositoryNotFound {
+                    url: pending.repository.index_url.clone(),
+                },
+                PublishPhase::Marker,
+                None,
+            ));
+        }
+        Some(repository) if repository.signing_key != pending.repository.signing_key => {
+            return Err(fail(
+                Error::FingerprintChanged {
+                    pinned: pending.repository.signing_key.clone(),
+                    actual: repository.signing_key,
+                },
+                PublishPhase::Marker,
+                None,
+            ));
+        }
+        Some(repository) => repository,
+    };
     let existing = store
         .find_installed(&pending.extension.package)
         .map_err(|error| fail(error, PublishPhase::Marker, None))?;
     if let Some(existing) = &existing
         && existing.version_code == pending.extension.version_code
         && existing.extension_lib == pending.extension.extension_lib
+        && Path::new(&existing.jar_path).is_file()
     {
         return Ok(LockedPublish {
             outcome: outcome(existing, true),
@@ -465,6 +578,20 @@ fn publish_locked(
             previous_backup: None,
             marker_path,
         });
+    }
+    if let Some(expected) = expected
+        && existing.as_ref() != Some(expected)
+    {
+        return Err(fail(
+            Error::InstallIo {
+                detail: format!(
+                    "installed extension {} changed during the update; retry the update",
+                    pending.extension.package
+                ),
+            },
+            PublishPhase::Marker,
+            None,
+        ));
     }
     let previous = existing;
     let previous_backup = previous.as_ref().map(|row| {
@@ -480,6 +607,7 @@ fn publish_locked(
         jar_path: pending.final_path.to_string_lossy().into_owned(),
         signer_fingerprint: fingerprint.to_owned(),
         extension_lib: pending.extension.extension_lib.clone(),
+        origin_index_url: Some(current_repository.index_url.clone()),
     };
     let mut backup_path: Option<PathBuf> = None;
     if let Some((_, backup)) = &previous_backup
@@ -595,9 +723,17 @@ struct PublishIntent {
 }
 
 fn publish_marker_path(final_path: &Path) -> PathBuf {
-    let mut name = final_path.as_os_str().to_owned();
-    name.push(".publish");
-    final_path.with_file_name(name)
+    marker_path_next_to(final_path, ".publish")
+}
+
+/// Builds the marker path next to `path` from its file name alone, so a
+/// relative jar path is not repeated under its own parent directory.
+fn marker_path_next_to(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map_or_else(std::ffi::OsString::new, |name| name.to_owned());
+    name.push(suffix);
+    path.with_file_name(name)
 }
 
 fn write_publish_marker(marker_path: &Path, intent: &PublishIntent) -> Result<()> {
@@ -608,6 +744,7 @@ fn write_publish_marker(marker_path: &Path, intent: &PublishIntent) -> Result<()
         jar_path: String::new(),
         signer_fingerprint: String::new(),
         extension_lib: String::new(),
+        origin_index_url: None,
     };
     let previous = intent.previous.as_ref().unwrap_or(&empty);
     let backup_text = intent
@@ -628,6 +765,8 @@ fn write_publish_marker(marker_path: &Path, intent: &PublishIntent) -> Result<()
         &previous.jar_path,
         &previous.signer_fingerprint,
         &previous.extension_lib,
+        intent.intended.origin_index_url.as_deref().unwrap_or(""),
+        previous.origin_index_url.as_deref().unwrap_or(""),
     ];
     if values.iter().any(|value| value.contains(['\n', '\r'])) {
         return Err(Error::InstallIo {
@@ -638,13 +777,14 @@ fn write_publish_marker(marker_path: &Path, intent: &PublishIntent) -> Result<()
         create_dir(parent)?;
     }
     let text = format!(
-        "package={}\nversion_code={}\nversion_name={}\njar_path={}\nsigner_fingerprint={}\nextension_lib={}\nbackup_path={}\nprevious_present={}\nprevious_version_code={}\nprevious_version_name={}\nprevious_jar_path={}\nprevious_signer_fingerprint={}\nprevious_extension_lib={}\nrepository_index_url={}\nrepository_signing_key={}\n",
+        "package={}\nversion_code={}\nversion_name={}\njar_path={}\nsigner_fingerprint={}\nextension_lib={}\norigin_index_url={}\nbackup_path={}\nprevious_present={}\nprevious_version_code={}\nprevious_version_name={}\nprevious_jar_path={}\nprevious_signer_fingerprint={}\nprevious_extension_lib={}\nprevious_origin_index_url={}\nrepository_index_url={}\nrepository_signing_key={}\n",
         intent.intended.package,
         intent.intended.version_code,
         intent.intended.version_name,
         intent.intended.jar_path,
         intent.intended.signer_fingerprint,
         intent.intended.extension_lib,
+        intent.intended.origin_index_url.as_deref().unwrap_or(""),
         backup_text,
         intent.previous.is_some(),
         previous.version_code,
@@ -652,6 +792,7 @@ fn write_publish_marker(marker_path: &Path, intent: &PublishIntent) -> Result<()
         previous.jar_path,
         previous.signer_fingerprint,
         previous.extension_lib,
+        previous.origin_index_url.as_deref().unwrap_or(""),
         intent.index_url,
         intent.expected_pin,
     );
@@ -679,6 +820,10 @@ fn read_publish_marker(marker_path: &Path) -> Option<PublishIntent> {
         jar_path: value("jar_path")?.to_owned(),
         signer_fingerprint: value("signer_fingerprint")?.to_owned(),
         extension_lib: value("extension_lib")?.to_owned(),
+        origin_index_url: match value("origin_index_url") {
+            Some("") | None => None,
+            Some(origin) => Some(origin.to_owned()),
+        },
     };
     let previous = if value("previous_present") == Some("true") {
         Some(InstalledExtension {
@@ -688,6 +833,10 @@ fn read_publish_marker(marker_path: &Path) -> Option<PublishIntent> {
             jar_path: value("previous_jar_path")?.to_owned(),
             signer_fingerprint: value("previous_signer_fingerprint")?.to_owned(),
             extension_lib: value("previous_extension_lib")?.to_owned(),
+            origin_index_url: match value("previous_origin_index_url") {
+                Some("") | None => None,
+                Some(origin) => Some(origin.to_owned()),
+            },
         })
     } else {
         None
@@ -777,6 +926,12 @@ fn reconcile_intent(store: &Store, intent: &PublishIntent) -> Result<()> {
         }
         return Ok(());
     }
+    // A marker owns only the transition it recorded: the intended row, or the
+    // previous row it would roll back to. Any other current row means a newer
+    // installation superseded this marker, so discard it without touching state.
+    if current.as_ref() != intent.previous.as_ref() {
+        return Ok(());
+    }
     let backup_exists = intent
         .backup_path
         .as_ref()
@@ -798,12 +953,12 @@ fn reconcile_intent(store: &Store, intent: &PublishIntent) -> Result<()> {
 }
 
 fn confirm_intent_pin(store: &Store, intent: &PublishIntent) -> Result<bool> {
-    if intent.expected_pin == intent.intended.signer_fingerprint {
-        return Ok(true);
-    }
     let Some(repository) = store.find_repository(&intent.index_url)? else {
         return Ok(false);
     };
+    if intent.expected_pin == intent.intended.signer_fingerprint {
+        return Ok(repository.signing_key == intent.expected_pin);
+    }
     if repository.signing_key == intent.intended.signer_fingerprint {
         return Ok(true);
     }
@@ -821,19 +976,378 @@ fn confirm_intent_pin(store: &Store, intent: &PublishIntent) -> Result<bool> {
     }
 }
 
-/// Deletes every stored artifact of one package under the data directory.
+/// Removes the installed extension matching `expected`, its artifacts, and its row.
 ///
-/// The current artifact named by `installed` and every `{artifact}-{version}.jar` file of
-/// the same package are removed. Paths must resolve inside the data directory. A failed
-/// deletion returns an error before any other state changes, so the caller can keep the
-/// installed row and retry the removal.
+/// The installed row is re-read and must still match `expected` in version
+/// code and JAR path, so a replacement that committed since `expected` was
+/// captured is refused instead of deleted. The recheck, the rename of every
+/// artifact aside to a unique backup name, and the row deletion run under
+/// one immediate transaction, the publication lock, so a replacement cannot
+/// commit between the check and the delete. Artifacts are unlinked only
+/// after that transaction commits; a failure before the commit renames them
+/// back, so a failed database write never leaves the row pointing at a
+/// missing artifact. A leftover removal marker is reconciled by the next
+/// recovery.
 ///
 /// # Errors
 ///
-/// Returns [`Error::InstallIo`] when the data directory cannot be resolved, an artifact
-/// resolves outside it, or a deletion fails for a reason other than the file already
-/// being gone.
-pub fn remove_package_artifacts(data_dir: &Path, installed: &InstalledExtension) -> Result<()> {
+/// Returns [`Error::NotFound`] when no row remains, [`Error::InstallIo`]
+/// when the installed extension changed, artifact collection fails, or a
+/// rename fails, and [`Error::Database`] for a failed query.
+pub fn remove(
+    data_dir: &Path,
+    database: &Path,
+    expected: &InstalledExtension,
+) -> Result<InstalledExtension> {
+    remove_inner(data_dir, database, expected, &|| {})
+}
+
+fn remove_inner(
+    data_dir: &Path,
+    database: &Path,
+    expected: &InstalledExtension,
+    before_artifacts: &dyn Fn(),
+) -> Result<InstalledExtension> {
+    let store = Store::open(database)?;
+    store.begin_immediate()?;
+    if let Err(error) = store.begin_savepoint() {
+        store.finish_immediate(false)?;
+        return Err(error);
+    }
+    match remove_locked(&store, data_dir, expected, before_artifacts) {
+        Ok(locked) => {
+            store.finish_immediate(true)?;
+            // The row delete is committed; cleanup failures here must not
+            // report a failed removal. A leftover marker is reconciled by
+            // the next recovery, and a leftover backup is swept by age.
+            if let Some(marker) = &locked.marker_path {
+                let _ = remove_path(marker);
+            }
+            for backup in &locked.backups {
+                discard_path(backup);
+            }
+            Ok(locked.removed)
+        }
+        Err(failure) => {
+            // The write lock stays held until the filesystem rollback is
+            // done: rolling back to the savepoint undoes the failed row
+            // delete, the renames are put back inside the same transaction,
+            // and only then does the commit release the lock. If the
+            // rollback fails, the whole transaction rolls back instead and
+            // the marker and backups stay in place for recovery.
+            match restore_failed_removal(&store, &failure) {
+                Ok(()) => store.finish_immediate(true)?,
+                Err(error) => {
+                    store.finish_immediate(false)?;
+                    return Err(error);
+                }
+            }
+            Err(failure.error)
+        }
+    }
+}
+
+struct LockedRemoval {
+    removed: InstalledExtension,
+    marker_path: Option<PathBuf>,
+    backups: Vec<PathBuf>,
+}
+
+struct RemovalFailure {
+    error: Error,
+    marker_path: Option<PathBuf>,
+    pairs: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Renames artifacts back to their original paths after a failed removal.
+///
+/// Runs inside the removal transaction: rolling back to the savepoint undoes
+/// the failed row delete, then each renamed backup is moved back, so no
+/// nested transaction or lock acquisition happens on this path.
+fn restore_failed_removal(store: &Store, failure: &RemovalFailure) -> Result<()> {
+    store.rollback_to_savepoint()?;
+    // The current artifact is pairs[0]: restore it first, so a failing stale
+    // restore cannot leave the surviving row pointing at a missing JAR.
+    for (original, backup) in &failure.pairs {
+        rename_backup_back(backup, original)?;
+    }
+    if let Some(marker) = &failure.marker_path {
+        remove_path(marker)?;
+    }
+    for (_, backup) in &failure.pairs {
+        discard_path(backup);
+    }
+    Ok(())
+}
+
+/// Moves a renamed-aside artifact back, unless the original path is present
+/// again (the rename never happened, or a replacement superseded it).
+fn rename_backup_back(backup: &Path, original: &Path) -> Result<()> {
+    if backup.exists() && !original.exists() {
+        fs::rename(backup, original).map_err(|error| io_error(&error))?;
+        sync_parent_dir(original).map_err(|error| io_error(&error))?;
+    }
+    Ok(())
+}
+
+/// Rechecks, renames artifacts aside, and deletes the row inside the
+/// caller's immediate transaction. Uses bare statements only, so no nested
+/// transaction or lock acquisition happens on this path.
+fn remove_locked(
+    store: &Store,
+    data_dir: &Path,
+    expected: &InstalledExtension,
+    before_artifacts: &dyn Fn(),
+) -> std::result::Result<LockedRemoval, Box<RemovalFailure>> {
+    let fail = |error: Error,
+                marker_path: Option<PathBuf>,
+                pairs: Vec<(PathBuf, PathBuf)>|
+     -> Box<RemovalFailure> {
+        Box::new(RemovalFailure {
+            error,
+            marker_path,
+            pairs,
+        })
+    };
+    let current = store
+        .find_installed(&expected.package)
+        .map_err(|error| fail(error, None, Vec::new()))?
+        .ok_or_else(|| {
+            fail(
+                Error::NotFound {
+                    package: expected.package.clone(),
+                },
+                None,
+                Vec::new(),
+            )
+        })?;
+    if current.version_code != expected.version_code || current.jar_path != expected.jar_path {
+        return Err(fail(
+            Error::InstallIo {
+                detail: "installed extension changed during confirmation".to_owned(),
+            },
+            None,
+            Vec::new(),
+        ));
+    }
+    before_artifacts();
+    let targets = collect_package_artifacts(data_dir, &current)
+        .map_err(|error| fail(error, None, Vec::new()))?;
+    if targets.is_empty() {
+        store
+            .remove_installed(&current.package)
+            .map_err(|error| fail(error, None, Vec::new()))?;
+        return Ok(LockedRemoval {
+            removed: current,
+            marker_path: None,
+            backups: Vec::new(),
+        });
+    }
+    let pairs: Vec<(PathBuf, PathBuf)> = targets
+        .iter()
+        .map(|target| {
+            (
+                target.clone(),
+                target.with_extension(format!("jar.backup-{}", unique_id())),
+            )
+        })
+        .collect();
+    let marker_path = removal_marker_path(&pairs[0].0);
+    let intent = RemovalIntent {
+        expected: current.clone(),
+        pairs: pairs.clone(),
+    };
+    write_removal_marker(&marker_path, &intent)
+        .map_err(|error| fail(error, Some(marker_path.clone()), pairs.clone()))?;
+    // Stale artifacts move aside first and the current artifact (pairs[0])
+    // last, so a failing stale rename leaves the file the row points at
+    // untouched.
+    for index in (0..pairs.len()).rev() {
+        let renamed = {
+            let (original, backup) = &pairs[index];
+            fs::rename(original, backup)
+                .map_err(|error| io_error(&error))
+                .and_then(|()| sync_parent_dir(backup).map_err(|error| io_error(&error)))
+        };
+        if let Err(error) = renamed {
+            return Err(fail(error, Some(marker_path), pairs));
+        }
+    }
+    store
+        .remove_installed(&current.package)
+        .map_err(|error| fail(error, Some(marker_path.clone()), pairs.clone()))?;
+    Ok(LockedRemoval {
+        removed: current,
+        backups: pairs.iter().map(|(_, backup)| backup.clone()).collect(),
+        marker_path: Some(marker_path),
+    })
+}
+
+struct RemovalIntent {
+    expected: InstalledExtension,
+    pairs: Vec<(PathBuf, PathBuf)>,
+}
+
+fn removal_marker_path(artifact: &Path) -> PathBuf {
+    marker_path_next_to(artifact, ".remove")
+}
+
+fn write_removal_marker(marker_path: &Path, intent: &RemovalIntent) -> Result<()> {
+    let pair_text: Vec<(String, String)> = intent
+        .pairs
+        .iter()
+        .map(|(original, backup)| {
+            (
+                original.to_string_lossy().into_owned(),
+                backup.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    let mut values: Vec<&str> = vec![
+        &intent.expected.package,
+        &intent.expected.version_name,
+        &intent.expected.jar_path,
+        &intent.expected.signer_fingerprint,
+        &intent.expected.extension_lib,
+        intent.expected.origin_index_url.as_deref().unwrap_or(""),
+    ];
+    for (original, backup) in &pair_text {
+        values.push(original);
+        values.push(backup);
+    }
+    if values.iter().any(|value| value.contains(['\n', '\r'])) {
+        return Err(Error::InstallIo {
+            detail: "removal marker value contains a newline".to_owned(),
+        });
+    }
+    let mut lines = format!(
+        "package={}\nversion_code={}\nversion_name={}\njar_path={}\nsigner_fingerprint={}\nextension_lib={}\norigin_index_url={}\nartifact_count={}\n",
+        intent.expected.package,
+        intent.expected.version_code,
+        intent.expected.version_name,
+        intent.expected.jar_path,
+        intent.expected.signer_fingerprint,
+        intent.expected.extension_lib,
+        intent.expected.origin_index_url.as_deref().unwrap_or(""),
+        intent.pairs.len(),
+    );
+    for (index, (original, backup)) in pair_text.iter().enumerate() {
+        lines.push_str(&format!(
+            "artifact_{index}_original={original}\nartifact_{index}_backup={backup}\n"
+        ));
+    }
+    if let Some(parent) = marker_path.parent() {
+        create_dir(parent)?;
+    }
+    fs::write(marker_path, lines).map_err(|error| io_error(&error))?;
+    sync_file(marker_path).map_err(|error| io_error(&error))?;
+    sync_parent_dir(marker_path).map_err(|error| io_error(&error))
+}
+
+fn read_removal_marker(marker_path: &Path) -> Option<RemovalIntent> {
+    let text = fs::read_to_string(marker_path).ok()?;
+    let fields: Vec<(&str, &str)> = text
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    let value = |key: &str| {
+        fields
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| *value)
+    };
+    let count: usize = value("artifact_count")?.parse().ok()?;
+    let mut pairs = Vec::with_capacity(count);
+    for index in 0..count {
+        let original = value(&format!("artifact_{index}_original"))?;
+        let backup = value(&format!("artifact_{index}_backup"))?;
+        pairs.push((PathBuf::from(original), PathBuf::from(backup)));
+    }
+    Some(RemovalIntent {
+        expected: InstalledExtension {
+            package: value("package")?.to_owned(),
+            version_code: value("version_code")?.parse().ok()?,
+            version_name: value("version_name")?.to_owned(),
+            jar_path: value("jar_path")?.to_owned(),
+            signer_fingerprint: value("signer_fingerprint")?.to_owned(),
+            extension_lib: value("extension_lib")?.to_owned(),
+            origin_index_url: match value("origin_index_url") {
+                Some("") | None => None,
+                Some(origin) => Some(origin.to_owned()),
+            },
+        },
+        pairs,
+    })
+}
+
+fn removal_markers(extensions_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(extensions_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with(".remove"))
+        })
+        .collect()
+}
+
+/// Reconciles each removal marker and returns the marker and backup files to
+/// discard after the surrounding transaction commits. Discarding inside the
+/// transaction would destroy the evidence recovery needs if the commit
+/// itself fails.
+fn reconcile_removal_markers_locked(
+    markers: &[PathBuf],
+    store: &Store,
+) -> Result<Vec<(PathBuf, Option<PathBuf>)>> {
+    let mut discards = Vec::new();
+    for marker_path in markers {
+        let Some(intent) = read_removal_marker(marker_path) else {
+            discards.push((marker_path.clone(), None));
+            continue;
+        };
+        reconcile_removal_intent(store, &intent)?;
+        discards.push((marker_path.clone(), None));
+        for (_, backup) in &intent.pairs {
+            discards.push((marker_path.clone(), Some(backup.clone())));
+        }
+    }
+    Ok(discards)
+}
+
+fn reconcile_removal_intent(store: &Store, intent: &RemovalIntent) -> Result<()> {
+    let current = store.find_installed(&intent.expected.package)?;
+    if current.as_ref() != Some(&intent.expected) {
+        // The row is gone (the removal committed) or a different row now
+        // owns the package (a newer installation superseded this marker):
+        // either way the backups are finished by the discard step, and no
+        // artifact is restored over a replacement.
+        return Ok(());
+    }
+    // The removal never committed, so the row still claims these artifacts:
+    // put every renamed backup back at its original path, the current
+    // artifact (pairs[0]) first, so a failing stale restore cannot leave
+    // the row pointing at a missing JAR.
+    for (original, backup) in &intent.pairs {
+        rename_backup_back(backup, original)?;
+    }
+    Ok(())
+}
+
+/// Collects every stored artifact of one package under the data directory.
+///
+/// The current artifact named by `installed` and every
+/// `{artifact}-{version}.jar` file of the same package, resolved inside the
+/// data directory. Inspection failures propagate instead of being ignored,
+/// and any target that is not a regular file is refused, so callers can
+/// validate the whole set before mutating anything. An artifact that is
+/// already gone (`NotFound`) is simply not collected.
+fn collect_package_artifacts(
+    data_dir: &Path,
+    installed: &InstalledExtension,
+) -> Result<Vec<PathBuf>> {
     let root = fs::canonicalize(data_dir).map_err(|error| io_error(&error))?;
     let mut targets: Vec<PathBuf> = Vec::new();
     if !installed.jar_path.is_empty() {
@@ -843,42 +1357,66 @@ pub fn remove_package_artifacts(data_dir: &Path, installed: &InstalledExtension)
         } else {
             root.join(candidate)
         };
-        if let Ok(resolved) = fs::canonicalize(&candidate) {
-            if !resolved.starts_with(&root) {
-                return Err(Error::InstallIo {
-                    detail: format!(
-                        "JAR {} for {} is outside the data directory {}",
-                        resolved.display(),
-                        installed.package,
-                        root.display()
-                    ),
-                });
+        match fs::canonicalize(&candidate) {
+            Ok(resolved) => {
+                if !resolved.starts_with(&root) {
+                    return Err(Error::InstallIo {
+                        detail: format!(
+                            "JAR {} for {} is outside the data directory {}",
+                            resolved.display(),
+                            installed.package,
+                            root.display()
+                        ),
+                    });
+                }
+                require_regular_file(&resolved, installed)?;
+                targets.push(resolved);
             }
-            targets.push(resolved);
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(&error)),
         }
     }
     let prefix = format!("{}-", artifact_name(&installed.package));
     let extensions_dir = root.join("extensions");
-    if let Ok(entries) = fs::read_dir(&extensions_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with(&prefix) || !name.ends_with(".jar") {
-                continue;
-            }
-            if let Ok(resolved) = fs::canonicalize(entry.path())
-                && resolved.starts_with(&root)
-                && !targets.contains(&resolved)
-            {
-                targets.push(resolved);
+    match fs::read_dir(&extensions_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|error| io_error(&error))?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with(&prefix) || !name.ends_with(".jar") {
+                    continue;
+                }
+                match fs::canonicalize(entry.path()) {
+                    Ok(resolved) if resolved.starts_with(&root) => {
+                        if !targets.contains(&resolved) {
+                            require_regular_file(&resolved, installed)?;
+                            targets.push(resolved);
+                        }
+                    }
+                    // An entry resolving outside the data directory is not
+                    // this package's stored artifact to touch.
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io_error(&error)),
+                }
             }
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(&error)),
     }
-    for target in targets {
-        match fs::remove_file(&target) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_error(&error)),
-        }
+    Ok(targets)
+}
+
+fn require_regular_file(path: &Path, installed: &InstalledExtension) -> Result<()> {
+    let metadata = fs::metadata(path).map_err(|error| io_error(&error))?;
+    if !metadata.is_file() {
+        return Err(Error::InstallIo {
+            detail: format!(
+                "artifact {} for {} is not a regular file",
+                path.display(),
+                installed.package
+            ),
+        });
     }
     Ok(())
 }
@@ -973,6 +1511,7 @@ mod tests {
             jar_path: jar_path.to_string_lossy().into_owned(),
             signer_fingerprint: signer.to_owned(),
             extension_lib: "1.6".to_owned(),
+            origin_index_url: None,
         }
     }
 
@@ -984,14 +1523,12 @@ mod tests {
         fs::create_dir_all(&extensions).expect("create extensions directory");
         let jar = extensions.join("old.jar");
         fs::write(&jar, b"old artifact").expect("write previous artifact");
-        let alias = dir.path().with_file_name(format!(
-            "{}-alias",
-            dir.path()
-                .file_name()
-                .expect("temp dir name")
-                .to_string_lossy()
-        ));
+        let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(dir.path(), &alias).expect("create alias");
+        assert!(
+            alias.starts_with(dir.path()),
+            "symlink fixture escapes the temp directory"
+        );
         let aliased_jar = alias.join("extensions/old.jar");
         let database = dir.path().join("zxcp.sqlite3");
         {
@@ -1027,7 +1564,6 @@ mod tests {
                 .version_name,
             "1.6.1"
         );
-        let _ = fs::remove_file(&alias);
     }
 
     #[test]
@@ -1287,6 +1823,48 @@ mod tests {
     }
 
     #[test]
+    fn an_artifact_phase_rollback_without_a_backup_removes_the_new_jar() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let extensions = dir.path().join("extensions");
+        fs::create_dir_all(&extensions).expect("create extensions directory");
+        let final_path = extensions.join("alpha-106001.jar");
+        // The artifact was already renamed into place when the sync failed.
+        fs::write(&final_path, b"new artifact").expect("write renamed artifact");
+        let pending = manual_update(dir.path(), &final_path);
+        let failure = PublishFailure {
+            error: Error::InstallIo {
+                detail: "sync failed".to_owned(),
+            },
+            phase: PublishPhase::Artifact,
+            leave_intent: false,
+            previous_backup: None,
+            marker_path: publish_marker_path(&final_path),
+        };
+        let database = dir.path().join("zxcp.sqlite3");
+        let store = Store::open(&database).expect("open database");
+        store.begin_immediate().expect("begin publish transaction");
+        store.begin_savepoint().expect("begin publish savepoint");
+        store
+            .insert_installed(&row("1.6.1", FINGERPRINT, &final_path))
+            .expect("insert new row inside the savepoint");
+
+        rollback_failed_publish(&store, &failure, &pending).expect("roll back the publish");
+        store.finish_immediate(true).expect("commit the rollback");
+
+        assert!(
+            !final_path.exists(),
+            "the new JAR must not stay published after a failed fresh install"
+        );
+        assert!(
+            store
+                .find_installed("dev.example.alpha")
+                .expect("read installed row")
+                .is_none(),
+            "the new row must be absent after the rollback"
+        );
+    }
+
+    #[test]
     fn restoring_a_backup_keeps_the_backup_for_the_caller_to_discard() {
         let dir = tempfile::tempdir().expect("temporary directory");
         let backup = dir.path().join("alpha.jar.backup-1");
@@ -1348,6 +1926,141 @@ mod tests {
             "completed rollback bytes were deleted by the next recovery"
         );
         assert!(!marker.exists(), "marker survived recovery");
+    }
+
+    #[test]
+    fn a_stale_marker_does_not_roll_back_a_newer_committed_installation() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let extensions = dir.path().join("extensions");
+        fs::create_dir_all(&extensions).expect("create extensions directory");
+        let database = dir.path().join("zxcp.sqlite3");
+        let final_path = extensions.join("alpha.jar");
+        fs::write(&final_path, b"v3 artifact").expect("write current artifact");
+        let mut previous = row("1.6.1", FINGERPRINT, &final_path);
+        previous.version_code = 106_000;
+        let mut intended = row("1.6.2", FINGERPRINT, &final_path);
+        intended.version_code = 106_001;
+        let mut current = row("1.6.3", FINGERPRINT, &final_path);
+        current.version_code = 106_002;
+        {
+            let mut store = Store::open(&database).expect("open database");
+            store
+                .add_repository_with_extensions(&repository(FINGERPRINT), &[], &[])
+                .expect("store repository");
+            store
+                .insert_installed(&current)
+                .expect("insert current row");
+        }
+        let backup = extensions.join("alpha.jar.backup-3333");
+        fs::write(&backup, b"v1 artifact").expect("write stale backup artifact");
+        let marker = write_intent(
+            &final_path,
+            &intended,
+            Some(&backup),
+            &previous,
+            FINGERPRINT,
+        );
+        let store = Store::open(&database).expect("open database");
+
+        recover(dir.path(), &store).expect("reconcile publish marker");
+
+        assert_eq!(
+            store.find_installed("dev.example.alpha").expect("find row"),
+            Some(current),
+            "stale v2 marker rolled the v3 installation back to v1"
+        );
+        assert_eq!(
+            fs::read(&final_path).expect("read current artifact"),
+            b"v3 artifact",
+            "stale v2 marker overwrote the v3 artifact with v1 bytes"
+        );
+        assert!(!marker.exists(), "stale marker survived recovery");
+        assert!(!backup.exists(), "stale marker backup survived recovery");
+    }
+
+    #[test]
+    fn marker_paths_stay_next_to_absolute_jars() {
+        let jar = Path::new("/data/extensions/alpha.jar");
+
+        assert_eq!(
+            publish_marker_path(jar),
+            Path::new("/data/extensions/alpha.jar.publish")
+        );
+        assert_eq!(
+            removal_marker_path(jar),
+            Path::new("/data/extensions/alpha.jar.remove")
+        );
+        assert_eq!(
+            publish_marker_path(Path::new("alpha.jar")),
+            Path::new("alpha.jar.publish")
+        );
+    }
+
+    #[test]
+    fn a_relative_publish_marker_lands_next_to_the_jar_and_reconciles() {
+        // A tempdir under the test's working directory makes the data
+        // directory relative without changing the process directory.
+        let dir = tempfile::tempdir_in(".").expect("temporary directory");
+        let data_dir = PathBuf::from(
+            dir.path()
+                .file_name()
+                .expect("temporary directory name")
+                .to_owned(),
+        );
+        let extensions = data_dir.join("extensions");
+        fs::create_dir_all(&extensions).expect("create extensions directory");
+        let final_path = extensions.join("alpha.jar");
+        fs::write(&final_path, b"new artifact").expect("write published artifact");
+        let backup = extensions.join("alpha.jar.backup-4242");
+        fs::write(&backup, b"old artifact").expect("write backup artifact");
+        let previous = row("1.6.1", FINGERPRINT, &final_path);
+        let intended = row("1.6.2", FINGERPRINT, &final_path);
+        let database = dir.path().join("zxcp.sqlite3");
+        {
+            let mut store = Store::open(&database).expect("open database");
+            store
+                .add_repository_with_extensions(&repository(FINGERPRINT), &[], &[])
+                .expect("store repository");
+            store
+                .insert_installed(&previous)
+                .expect("insert previous row");
+        }
+        let marker = publish_marker_path(&final_path);
+        let intent = PublishIntent {
+            intended,
+            backup_path: Some(backup.clone()),
+            previous: Some(previous.clone()),
+            index_url: repository(FINGERPRINT).index_url,
+            expected_pin: FINGERPRINT.to_owned(),
+        };
+        write_publish_marker(&marker, &intent).expect("write publish marker");
+
+        assert_eq!(marker, extensions.join("alpha.jar.publish"));
+        assert!(
+            extensions.join("alpha.jar.publish").is_file(),
+            "marker is not next to the relative JAR"
+        );
+        let doubled = extensions.join(format!("{}.publish", final_path.display()));
+        assert!(!doubled.exists(), "marker landed under the doubled path");
+        assert_eq!(
+            removal_marker_path(&final_path),
+            extensions.join("alpha.jar.remove")
+        );
+
+        let store = Store::open(&database).expect("open database");
+        recover(&data_dir, &store).expect("reconcile publish marker");
+
+        assert_eq!(
+            store.find_installed("dev.example.alpha").expect("find row"),
+            Some(previous)
+        );
+        assert_eq!(
+            fs::read(&final_path).expect("read recovered artifact"),
+            b"old artifact",
+            "recovery did not roll back from the marker next to the JAR"
+        );
+        assert!(!marker.exists(), "publish marker survived recovery");
+        assert!(!backup.exists(), "publish backup survived recovery");
     }
 
     fn seeded_previous(dir: &Path, final_path: &Path) -> (PathBuf, InstalledExtension) {
@@ -1453,6 +2166,59 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn recovery_reconciles_a_pending_marker_before_sweeping_its_aged_backup() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let final_path = dir.path().join("extensions/alpha.jar");
+        let (database, previous) = seeded_previous(dir.path(), &final_path);
+        let pending = manual_update(dir.path(), &final_path);
+        let backup = final_path.with_extension("jar.backup-6464");
+        fs::copy(&final_path, &backup).expect("copy previous artifact to backup");
+        let intended = row("1.6.2", FINGERPRINT, &final_path);
+        let marker = write_intent(
+            &final_path,
+            &intended,
+            Some(&backup),
+            &previous,
+            FINGERPRINT,
+        );
+        fs::rename(&pending.staging_path, &final_path).expect("publish new bytes");
+        let orphan = dir.path().join("extensions/orphan.jar.backup-777");
+        fs::write(&orphan, b"orphaned artifact").expect("write orphaned aged backup");
+        for aged_path in [&backup, &orphan] {
+            let aged = std::process::Command::new("touch")
+                .arg("-t")
+                .arg("202001010000.00")
+                .arg(aged_path)
+                .status()
+                .expect("run touch");
+            assert!(aged.success(), "touch failed to age the backup");
+        }
+
+        let restarted = prepare(dir.path(), &database, "dev.example.alpha").expect("restart");
+
+        assert!(matches!(restarted, Preparation::AlreadyInstalled(row) if row == previous));
+        assert_eq!(
+            fs::read(&final_path).expect("read recovered bytes"),
+            b"old artifact",
+            "aged backup was swept before the pending marker reconciled"
+        );
+        assert!(!marker.exists(), "publish marker survived recovery");
+        assert!(!backup.exists(), "backup survived recovery");
+        assert!(
+            !orphan.exists(),
+            "aged backup with no marker survived recovery"
+        );
+        assert_eq!(
+            Store::open(&database)
+                .expect("reopen database")
+                .find_installed("dev.example.alpha")
+                .expect("find row"),
+            Some(previous)
+        );
+    }
+
     #[test]
     fn an_interrupted_update_after_the_row_write_confirms_the_pin_on_recovery() {
         let dir = tempfile::tempdir().expect("temporary directory");
@@ -1494,6 +2260,113 @@ mod tests {
             OTHER_FINGERPRINT,
             "trust pin was not confirmed during recovery"
         );
+    }
+
+    fn seeded_pinned_intent() -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        InstalledExtension,
+        InstalledExtension,
+    ) {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let final_path = dir.path().join("extensions/alpha.jar");
+        let (database, previous) = seeded_previous(dir.path(), &final_path);
+        let pending = manual_update(dir.path(), &final_path);
+        let backup = final_path.with_extension("jar.backup-6161");
+        fs::copy(&final_path, &backup).expect("copy previous artifact to backup");
+        let intended = row("1.6.2", FINGERPRINT, &final_path);
+        let marker = write_intent(
+            &final_path,
+            &intended,
+            Some(&backup),
+            &previous,
+            FINGERPRINT,
+        );
+        fs::rename(&pending.staging_path, &final_path).expect("publish new bytes");
+        Store::open(&database)
+            .expect("reopen database")
+            .insert_installed(&intended)
+            .expect("insert intended row");
+        (
+            dir, database, final_path, marker, backup, previous, intended,
+        )
+    }
+
+    #[test]
+    fn recovery_rolls_back_a_pinned_intent_after_the_repository_is_repinned() {
+        let (dir, database, final_path, marker, backup, previous, _intended) =
+            seeded_pinned_intent();
+        let index_url = repository(FINGERPRINT).index_url;
+        Store::open(&database)
+            .expect("reopen database")
+            .confirm_signing_key_if_expected(&index_url, FINGERPRINT, CHANGED_FINGERPRINT)
+            .expect("re-pin repository");
+
+        let store = Store::open(&database).expect("open database");
+        recover(dir.path(), &store).expect("reconcile publish marker");
+
+        assert_eq!(
+            store.find_installed("dev.example.alpha").expect("find row"),
+            Some(previous),
+            "re-pinned intent was kept instead of the previous row"
+        );
+        assert_eq!(
+            fs::read(&final_path).expect("read recovered bytes"),
+            b"old artifact",
+            "new bytes stayed published after a re-pin"
+        );
+        assert!(!marker.exists(), "publish marker survived recovery");
+        assert!(!backup.exists(), "backup survived recovery");
+    }
+
+    #[test]
+    fn recovery_rolls_back_a_pinned_intent_after_the_repository_is_removed() {
+        let (dir, database, final_path, marker, backup, previous, _intended) =
+            seeded_pinned_intent();
+        let index_url = repository(FINGERPRINT).index_url;
+        Store::open(&database)
+            .expect("reopen database")
+            .remove_repository_by_index_url(&index_url)
+            .expect("remove repository");
+
+        let store = Store::open(&database).expect("open database");
+        recover(dir.path(), &store).expect("reconcile publish marker");
+
+        assert_eq!(
+            store.find_installed("dev.example.alpha").expect("find row"),
+            Some(previous),
+            "intent from a removed repository was kept instead of the previous row"
+        );
+        assert_eq!(
+            fs::read(&final_path).expect("read recovered bytes"),
+            b"old artifact",
+            "new bytes stayed published after removal"
+        );
+        assert!(!marker.exists(), "publish marker survived recovery");
+        assert!(!backup.exists(), "backup survived recovery");
+    }
+
+    #[test]
+    fn recovery_keeps_a_pinned_intent_when_the_pin_is_unchanged() {
+        let (dir, database, final_path, marker, backup, _previous, intended) =
+            seeded_pinned_intent();
+
+        let store = Store::open(&database).expect("open database");
+        recover(dir.path(), &store).expect("reconcile publish marker");
+
+        assert_eq!(
+            store.find_installed("dev.example.alpha").expect("find row"),
+            Some(intended)
+        );
+        assert_eq!(
+            fs::read(&final_path).expect("read published bytes"),
+            b"new artifact"
+        );
+        assert!(!marker.exists(), "publish marker survived recovery");
+        assert!(!backup.exists(), "backup survived recovery");
     }
 
     #[test]
@@ -1616,6 +2489,255 @@ mod tests {
             Some(new_path.to_string_lossy().as_ref()),
             "queued job still points at the replaced artifact"
         );
+    }
+
+    #[test]
+    fn an_update_keeps_a_claimed_job_whose_rewrite_would_collide() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let extensions = dir.path().join("extensions");
+        fs::create_dir_all(&extensions).expect("create extensions directory");
+        let previous_path = extensions.join("alpha-1.jar");
+        fs::write(&previous_path, b"old artifact").expect("write previous artifact");
+        let new_path = extensions.join("alpha-2.jar");
+        let database = dir.path().join("zxcp.sqlite3");
+        let mut previous = row("1.6.1", FINGERPRINT, &previous_path);
+        previous.version_code = 106_000;
+        let (claimed_id, queued_id) = {
+            let mut store = Store::open(&database).expect("open database");
+            store
+                .add_repository_with_extensions(&repository(FINGERPRINT), &[], &[])
+                .expect("store repository");
+            store
+                .insert_installed(&previous)
+                .expect("insert previous row");
+            let claimed_id = store
+                .insert_job_with_source(
+                    "https://series.test/a/1",
+                    "https://series.test/a",
+                    "Alpha Source",
+                    Some("101"),
+                    Some(&previous_path.to_string_lossy()),
+                )
+                .expect("queue claimed job");
+            store
+                .insert_job_with_source(
+                    "https://series.test/a/1",
+                    "https://series.test/a",
+                    "Alpha Source",
+                    Some("101"),
+                    Some(&new_path.to_string_lossy()),
+                )
+                .expect("queue the job occupying the new identity");
+            let queued_id = store
+                .insert_job_with_source(
+                    "https://series.test/a/2",
+                    "https://series.test/a",
+                    "Alpha Source",
+                    Some("101"),
+                    Some(&previous_path.to_string_lossy()),
+                )
+                .expect("queue unclaimed job");
+            (claimed_id, queued_id)
+        };
+        let token = {
+            let store = Store::open(&database).expect("open database");
+            store
+                .mark_job_downloading(claimed_id, "/tmp/staging-claimed")
+                .expect("claim job")
+        };
+        let pending = manual_update(dir.path(), &new_path);
+
+        finish(&database, pending, FINGERPRINT).expect("publish update");
+
+        let store = Store::open(&database).expect("reopen database");
+        let claimed = store
+            .find_job(claimed_id)
+            .expect("read claimed job")
+            .expect("claimed job survives publication");
+        assert_eq!(claimed.state, "downloading");
+        assert_eq!(
+            claimed.jar_path.as_deref(),
+            Some(previous_path.to_string_lossy().as_ref())
+        );
+        store
+            .refresh_job_claim(claimed_id, &token)
+            .expect("claim stays intact for its owner");
+        store
+            .finish_job_claimed(claimed_id, &token, "/tmp/staging-claimed", 1, 1)
+            .expect("owner finishes the claimed job");
+        let queued = store
+            .find_job(queued_id)
+            .expect("read queued job")
+            .expect("queued job survives publication");
+        assert_eq!(
+            queued.jar_path.as_deref(),
+            Some(new_path.to_string_lossy().as_ref()),
+            "queued job without a collision still points at the new artifact"
+        );
+    }
+
+    #[test]
+    fn an_update_rewrites_live_jobs_and_deletes_only_unclaimed_duplicates() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let extensions = dir.path().join("extensions");
+        fs::create_dir_all(&extensions).expect("create extensions directory");
+        let previous_path = extensions.join("alpha-1.jar");
+        fs::write(&previous_path, b"old artifact").expect("write previous artifact");
+        let new_path = extensions.join("alpha-2.jar");
+        let database = dir.path().join("zxcp.sqlite3");
+        let mut previous = row("1.6.1", FINGERPRINT, &previous_path);
+        previous.version_code = 106_000;
+        let (
+            queued_duplicate,
+            queued_survivor,
+            downloading_job,
+            downloading_token,
+            error_job,
+            error_duplicate,
+            error_survivor,
+        ) = {
+            let mut store = Store::open(&database).expect("open database");
+            store
+                .add_repository_with_extensions(&repository(FINGERPRINT), &[], &[])
+                .expect("store repository");
+            store
+                .insert_installed(&previous)
+                .expect("insert previous row");
+            let queue = |store: &Store, chapter: &str, jar_path: &Path| {
+                store.insert_job_with_source(
+                    chapter,
+                    "https://series.test/a",
+                    "Alpha Source",
+                    Some("101"),
+                    Some(&jar_path.to_string_lossy()),
+                )
+            };
+            let queued_duplicate = queue(&store, "https://series.test/a/1", &previous_path)
+                .expect("queue duplicate job");
+            let queued_survivor = queue(&store, "https://series.test/a/1", &new_path)
+                .expect("queue job occupying the new identity");
+            let downloading_job = queue(&store, "https://series.test/a/2", &previous_path)
+                .expect("queue downloading job");
+            let error_job =
+                queue(&store, "https://series.test/a/3", &previous_path).expect("queue error job");
+            let error_duplicate = queue(&store, "https://series.test/a/4", &previous_path)
+                .expect("queue duplicate error job");
+            let error_survivor =
+                queue(&store, "https://series.test/a/4", &new_path).expect("queue error survivor");
+            let downloading_token = store
+                .mark_job_downloading(downloading_job, "/tmp/staging-downloading")
+                .expect("claim downloading job");
+            let error_token = store
+                .mark_job_downloading(error_job, "/tmp/staging-error")
+                .expect("claim error job");
+            store
+                .fail_job_claimed(error_job, &error_token, "/tmp/staging-error", 0, 0, "boom")
+                .expect("fail error job");
+            let duplicate_token = store
+                .mark_job_downloading(error_duplicate, "/tmp/staging-error-duplicate")
+                .expect("claim duplicate error job");
+            store
+                .fail_job_claimed(
+                    error_duplicate,
+                    &duplicate_token,
+                    "/tmp/staging-error-duplicate",
+                    0,
+                    0,
+                    "boom",
+                )
+                .expect("fail duplicate error job");
+            (
+                queued_duplicate,
+                queued_survivor,
+                downloading_job,
+                downloading_token,
+                error_job,
+                error_duplicate,
+                error_survivor,
+            )
+        };
+        let pending = manual_update(dir.path(), &new_path);
+
+        finish(&database, pending, FINGERPRINT).expect("publish update");
+
+        assert!(
+            !previous_path.exists(),
+            "previous jar was not removed by the update"
+        );
+        let store = Store::open(&database).expect("reopen database");
+        assert!(
+            store
+                .find_job(queued_duplicate)
+                .expect("read queued duplicate")
+                .is_none(),
+            "queued duplicate on the new identity was kept"
+        );
+        let survivor = store
+            .find_job(queued_survivor)
+            .expect("read queued survivor")
+            .expect("queued survivor survives publication");
+        assert_eq!(survivor.state, "queued");
+        assert_eq!(
+            survivor.jar_path.as_deref(),
+            Some(new_path.to_string_lossy().as_ref())
+        );
+        store
+            .mark_job_downloading(queued_survivor, "/tmp/staging-queued-survivor")
+            .expect("surviving queued job stays runnable");
+        let downloading = store
+            .find_job(downloading_job)
+            .expect("read downloading job")
+            .expect("downloading job survives publication");
+        assert_eq!(downloading.state, "downloading");
+        assert_eq!(
+            downloading.jar_path.as_deref(),
+            Some(new_path.to_string_lossy().as_ref()),
+            "downloading job without a collision points at the new artifact"
+        );
+        store
+            .refresh_job_claim(downloading_job, &downloading_token)
+            .expect("downloading claim stays intact for its owner");
+        store
+            .finish_job_claimed(
+                downloading_job,
+                &downloading_token,
+                "/tmp/staging-downloading",
+                1,
+                1,
+            )
+            .expect("owner finishes the downloading job after publication");
+        let error = store
+            .find_job(error_job)
+            .expect("read error job")
+            .expect("error job survives publication");
+        assert_eq!(error.state, "error");
+        assert_eq!(
+            error.jar_path.as_deref(),
+            Some(new_path.to_string_lossy().as_ref()),
+            "error job without a collision points at the new artifact"
+        );
+        store
+            .mark_job_downloading(error_job, "/tmp/staging-error-retry")
+            .expect("rewritten error job stays reclaimable");
+        assert!(
+            store
+                .find_job(error_duplicate)
+                .expect("read duplicate error job")
+                .is_none(),
+            "error duplicate on the new identity was kept"
+        );
+        let survivor = store
+            .find_job(error_survivor)
+            .expect("read error survivor")
+            .expect("error survivor survives publication");
+        assert_eq!(survivor.state, "queued");
+        assert_eq!(
+            survivor.jar_path.as_deref(),
+            Some(new_path.to_string_lossy().as_ref())
+        );
+        store
+            .mark_job_downloading(error_survivor, "/tmp/staging-error-survivor")
+            .expect("surviving job for the error duplicate stays runnable");
     }
 
     #[test]
@@ -1742,12 +2864,351 @@ mod tests {
             fs::write(path, b"artifact").expect("write artifact");
         }
         let installed = row("1.6.2", FINGERPRINT, &current);
+        let database = dir.path().join("zxcp.sqlite3");
+        Store::open(&database)
+            .expect("open database")
+            .insert_installed(&installed)
+            .expect("store installed row");
 
-        remove_package_artifacts(dir.path(), &installed).expect("remove artifacts");
+        remove(dir.path(), &database, &installed).expect("remove artifacts");
 
         assert!(!current.exists(), "current artifact survived removal");
         assert!(!stale.exists(), "stale version survived removal");
         assert!(unrelated.exists(), "unrelated artifact was removed");
+    }
+
+    #[test]
+    fn a_failed_publish_holds_the_lock_until_its_rollback_finishes() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let final_path = dir.path().join("extensions/alpha.jar");
+        let (database, previous) = seeded_previous(dir.path(), &final_path);
+        let staging_dir = dir.path().join("extensions/staging");
+        fs::create_dir_all(&staging_dir).expect("create staging directory");
+        let pending_for = |version_code: i64, version_name: &str, bytes: &[u8]| {
+            let staging_path = staging_dir.join(format!("update-{version_code}.jar"));
+            fs::write(&staging_path, bytes).expect("write staged artifact");
+            PendingInstall {
+                extension: ExtensionRecord {
+                    package: "dev.example.alpha".to_owned(),
+                    name: "Alpha Comics".to_owned(),
+                    version_code,
+                    version_name: version_name.to_owned(),
+                    extension_lib: "1.6".to_owned(),
+                    jar_url: None,
+                },
+                repository: repository(FINGERPRINT),
+                staging_path,
+                final_path: final_path.clone(),
+            }
+        };
+        let pending_v2 = pending_for(106_002, "1.6.2", b"v2 artifact");
+        let pending_v3 = pending_for(106_003, "1.6.3", b"v3 artifact");
+
+        // The probe runs inside the failing publisher, at the point where its
+        // rollback is about to start. It hands control to this thread, which
+        // tries to commit a v3 publish in that window, then releases it.
+        let (at_rollback, at_rollback_rx) = std::sync::mpsc::channel::<()>();
+        let (resume, resume_rx) = std::sync::mpsc::channel::<()>();
+        let probe = move || {
+            let _ = at_rollback.send(());
+            let _ = resume_rx.recv();
+        };
+        let publisher_database = database.clone();
+        let publisher = std::thread::spawn(move || {
+            publish(&publisher_database, &pending_v2, "", None, &probe, &|| {})
+        });
+
+        at_rollback_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("publisher reached its rollback");
+        let racing = rusqlite::Connection::open(&database).expect("open racing connection");
+        racing
+            .busy_timeout(std::time::Duration::ZERO)
+            .expect("set racing busy timeout");
+        let committed_in_window = racing.execute_batch("BEGIN IMMEDIATE;").is_ok();
+        if committed_in_window {
+            fs::write(&final_path, b"v3 artifact").expect("write racing artifact");
+            racing
+                .execute(
+                    "INSERT OR REPLACE INTO installed_extensions
+                        (package, version_code, version_name, jar_path, signer_fingerprint, extension_lib)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![
+                        previous.package,
+                        106_003_i64,
+                        "1.6.3",
+                        final_path.to_string_lossy().into_owned(),
+                        FINGERPRINT,
+                        "1.6",
+                    ],
+                )
+                .expect("commit racing row");
+            racing
+                .execute_batch("COMMIT;")
+                .expect("finish racing publish");
+        }
+        resume.send(()).expect("release the publisher rollback");
+
+        let publish_result = publisher.join().expect("publisher thread finishes");
+        assert!(publish_result.is_err(), "v2 publish unexpectedly succeeded");
+        let store = Store::open(&database).expect("reopen database");
+        assert_eq!(
+            store.find_installed("dev.example.alpha").expect("find row"),
+            Some(previous.clone()),
+            "rollback did not restore the previous row"
+        );
+        assert_eq!(
+            fs::read(&final_path).expect("read restored artifact"),
+            b"old artifact",
+            "rollback did not restore the previous artifact"
+        );
+        assert!(
+            !committed_in_window,
+            "a v3 publish committed while the v2 rollback was pending: \
+             the write lock was released before filesystem rollback"
+        );
+
+        finish(&database, pending_v3, FINGERPRINT).expect("publish v3 after the rollback");
+        let mut expected_v3 = row("1.6.3", FINGERPRINT, &final_path);
+        expected_v3.version_code = 106_003;
+        expected_v3.origin_index_url = Some("http://127.0.0.1:1/index.pb".to_owned());
+        assert_eq!(
+            store.find_installed("dev.example.alpha").expect("find row"),
+            Some(expected_v3),
+            "v3 publish after the rollback was not recorded"
+        );
+        assert_eq!(
+            fs::read(&final_path).expect("read v3 artifact"),
+            b"v3 artifact",
+            "v3 publish after the rollback did not keep its artifact"
+        );
+    }
+
+    #[test]
+    fn the_expected_version_recheck_runs_under_the_publish_lock() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let name = artifact_name("dev.example.alpha");
+        let extensions = dir.path().join("extensions");
+        let v1_path = extensions.join(format!("{name}-106001.jar"));
+        let (database, previous) = seeded_previous(dir.path(), &v1_path);
+        let v2_path = extensions.join(format!("{name}-106002.jar"));
+        let v3_path = extensions.join(format!("{name}-106003.jar"));
+        let staging_dir = extensions.join("staging");
+        fs::create_dir_all(&staging_dir).expect("create staging directory");
+        let pending_for =
+            |version_code: i64, version_name: &str, bytes: &[u8], final_path: &Path| {
+                let staging_path = staging_dir.join(format!("update-{version_code}.jar"));
+                fs::write(&staging_path, bytes).expect("write staged artifact");
+                PendingInstall {
+                    extension: ExtensionRecord {
+                        package: "dev.example.alpha".to_owned(),
+                        name: "Alpha Comics".to_owned(),
+                        version_code,
+                        version_name: version_name.to_owned(),
+                        extension_lib: "1.6".to_owned(),
+                        jar_url: None,
+                    },
+                    repository: repository(FINGERPRINT),
+                    staging_path,
+                    final_path: final_path.to_path_buf(),
+                }
+            };
+        let pending_v2 = pending_for(106_002, "1.6.2", b"v2 artifact", &v2_path);
+        let pending_v3 = pending_for(106_003, "1.6.3", b"v3 artifact", &v3_path);
+
+        // The probe runs inside the publisher, after the write lock and
+        // savepoint are held and before the expected-version recheck. It
+        // hands control to this thread, which tries to commit a v3 publish
+        // in that window, then releases it.
+        let (at_recheck, at_recheck_rx) = std::sync::mpsc::channel::<()>();
+        let (resume, resume_rx) = std::sync::mpsc::channel::<()>();
+        let probe = move || {
+            let _ = at_recheck.send(());
+            let _ = resume_rx.recv();
+        };
+        let publisher_database = database.clone();
+        let publisher_expected = previous.clone();
+        let publisher = std::thread::spawn(move || {
+            publish(
+                &publisher_database,
+                &pending_v2,
+                FINGERPRINT,
+                Some(&publisher_expected),
+                &|| {},
+                &probe,
+            )
+        });
+
+        at_recheck_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("publisher reached its recheck");
+        let racing = rusqlite::Connection::open(&database).expect("open racing connection");
+        racing
+            .busy_timeout(std::time::Duration::ZERO)
+            .expect("set racing busy timeout");
+        let committed_in_window = racing.execute_batch("BEGIN IMMEDIATE;").is_ok();
+        if committed_in_window {
+            fs::write(&v3_path, b"v3 artifact").expect("write racing artifact");
+            racing
+                .execute(
+                    "INSERT OR REPLACE INTO installed_extensions
+                        (package, version_code, version_name, jar_path, signer_fingerprint, extension_lib)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![
+                        previous.package,
+                        106_003_i64,
+                        "1.6.3",
+                        v3_path.to_string_lossy().into_owned(),
+                        FINGERPRINT,
+                        "1.6",
+                    ],
+                )
+                .expect("commit racing row");
+            racing
+                .execute_batch("COMMIT;")
+                .expect("finish racing publish");
+        }
+        resume.send(()).expect("release the publisher");
+
+        let outcome = publisher
+            .join()
+            .expect("publisher thread finishes")
+            .expect("publish over the unchanged v1 row succeeds");
+        assert_eq!(outcome.version_code, 106_002);
+        assert!(
+            !committed_in_window,
+            "a v3 publish committed while the v2 recheck was pending: \
+             the recheck ran without the publish lock"
+        );
+        let store = Store::open(&database).expect("reopen database");
+        let mut expected_v2 = row("1.6.2", FINGERPRINT, &v2_path);
+        expected_v2.version_code = 106_002;
+        expected_v2.origin_index_url = Some("http://127.0.0.1:1/index.pb".to_owned());
+        assert_eq!(
+            store.find_installed("dev.example.alpha").expect("find row"),
+            Some(expected_v2)
+        );
+        assert_eq!(
+            fs::read(&v2_path).expect("read v2 artifact"),
+            b"v2 artifact"
+        );
+        assert!(!v1_path.exists(), "previous artifact survived the publish");
+
+        finish(&database, pending_v3, FINGERPRINT).expect("publish v3 after the recheck");
+        let mut expected_v3 = row("1.6.3", FINGERPRINT, &v3_path);
+        expected_v3.version_code = 106_003;
+        expected_v3.origin_index_url = Some("http://127.0.0.1:1/index.pb".to_owned());
+        assert_eq!(
+            store.find_installed("dev.example.alpha").expect("find row"),
+            Some(expected_v3)
+        );
+        assert_eq!(
+            fs::read(&v3_path).expect("read v3 artifact"),
+            b"v3 artifact"
+        );
+    }
+
+    #[test]
+    fn removal_holds_the_lock_so_a_racing_publish_cannot_commit() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let name = artifact_name("dev.example.alpha");
+        let extensions = dir.path().join("extensions");
+        let v1_path = extensions.join(format!("{name}-106001.jar"));
+        let (database, previous) = seeded_previous(dir.path(), &v1_path);
+        let v2_path = extensions.join(format!("{name}-106002.jar"));
+
+        // The probe runs inside the remover, after its identity recheck and
+        // before artifact deletion. It hands control to this thread, which
+        // tries to commit a v2 publish in that window, then releases it.
+        let (at_artifacts, at_artifacts_rx) = std::sync::mpsc::channel::<()>();
+        let (resume, resume_rx) = std::sync::mpsc::channel::<()>();
+        let probe = move || {
+            let _ = at_artifacts.send(());
+            let _ = resume_rx.recv();
+        };
+        let remover_database = database.clone();
+        let remover_dir = dir.path().to_path_buf();
+        let remover_expected = previous.clone();
+        let remover = std::thread::spawn(move || {
+            remove_inner(&remover_dir, &remover_database, &remover_expected, &probe)
+        });
+
+        at_artifacts_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("remover reached artifact deletion");
+        let racing = rusqlite::Connection::open(&database).expect("open racing connection");
+        racing
+            .busy_timeout(std::time::Duration::ZERO)
+            .expect("set racing busy timeout");
+        let committed_in_window = racing.execute_batch("BEGIN IMMEDIATE;").is_ok();
+        if committed_in_window {
+            fs::write(&v2_path, b"v2 artifact").expect("write racing artifact");
+            racing
+                .execute(
+                    "INSERT OR REPLACE INTO installed_extensions
+                        (package, version_code, version_name, jar_path, signer_fingerprint, extension_lib)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![
+                        previous.package,
+                        106_002_i64,
+                        "1.6.2",
+                        v2_path.to_string_lossy().into_owned(),
+                        FINGERPRINT,
+                        "1.6",
+                    ],
+                )
+                .expect("commit racing row");
+            racing
+                .execute_batch("COMMIT;")
+                .expect("finish racing publish");
+        }
+        resume.send(()).expect("release the remover");
+
+        let removed = remover
+            .join()
+            .expect("remover thread finishes")
+            .expect("removal of the checked version succeeds");
+        assert_eq!(removed, previous, "removal returned the wrong row");
+        assert!(!v1_path.exists(), "checked artifact survived removal");
+        assert!(
+            !committed_in_window,
+            "a v2 publish committed while removal was pending: \
+             removal held no publication lock across check and deletion"
+        );
+
+        // The racing publish now runs for real, after the removal, and survives.
+        let staging_dir = extensions.join("staging");
+        fs::create_dir_all(&staging_dir).expect("create staging directory");
+        let staging_path = staging_dir.join("update-106002.jar");
+        fs::write(&staging_path, b"v2 artifact").expect("write staged artifact");
+        let pending_v2 = PendingInstall {
+            extension: ExtensionRecord {
+                package: "dev.example.alpha".to_owned(),
+                name: "Alpha Comics".to_owned(),
+                version_code: 106_002,
+                version_name: "1.6.2".to_owned(),
+                extension_lib: "1.6".to_owned(),
+                jar_url: None,
+            },
+            repository: repository(FINGERPRINT),
+            staging_path,
+            final_path: v2_path.clone(),
+        };
+        finish(&database, pending_v2, FINGERPRINT).expect("publish v2 after the removal");
+        let store = Store::open(&database).expect("reopen database");
+        let mut expected_v2 = row("1.6.2", FINGERPRINT, &v2_path);
+        expected_v2.version_code = 106_002;
+        expected_v2.origin_index_url = Some("http://127.0.0.1:1/index.pb".to_owned());
+        assert_eq!(
+            store.find_installed("dev.example.alpha").expect("find row"),
+            Some(expected_v2),
+            "v2 publish after the removal was not recorded"
+        );
+        assert_eq!(
+            fs::read(&v2_path).expect("read v2 artifact"),
+            b"v2 artifact",
+            "v2 publish after the removal did not keep its artifact"
+        );
     }
 
     #[test]
@@ -1760,10 +3221,211 @@ mod tests {
         let current = extensions.join("alpha.jar");
         fs::create_dir_all(&current).expect("create artifact directory");
         let installed = row("1.6.2", FINGERPRINT, &current);
+        let database = dir.path().join("zxcp.sqlite3");
+        Store::open(&database)
+            .expect("open database")
+            .insert_installed(&installed)
+            .expect("store installed row");
 
-        let result = remove_package_artifacts(dir.path(), &installed);
+        let result = remove(dir.path(), &database, &installed);
 
         assert!(result.is_err(), "deletion unexpectedly succeeded");
         assert!(current.exists(), "artifact vanished despite the failure");
+        assert!(
+            Store::open(&database)
+                .expect("reopen database")
+                .find_installed(&installed.package)
+                .expect("find row")
+                .is_some(),
+            "installed row vanished despite the failure"
+        );
+    }
+
+    #[test]
+    fn a_failed_row_delete_restores_the_renamed_artifacts() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let name = artifact_name("dev.example.alpha");
+        let extensions = dir.path().join("extensions");
+        let v1_path = extensions.join(format!("{name}-106001.jar"));
+        let (database, previous) = seeded_previous(dir.path(), &v1_path);
+        let connection = rusqlite::Connection::open(&database).expect("open database");
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fail_remove_delete BEFORE DELETE ON installed_extensions \
+                 BEGIN SELECT RAISE(ABORT, 'delete blocked'); END;",
+            )
+            .expect("install delete trigger");
+
+        let result = remove_inner(dir.path(), &database, &previous, &|| {});
+
+        assert!(result.is_err(), "removal unexpectedly succeeded");
+        let store = Store::open(&database).expect("reopen database");
+        assert_eq!(
+            store.find_installed("dev.example.alpha").expect("find row"),
+            Some(previous),
+            "failed removal did not keep the installed row"
+        );
+        assert_eq!(
+            fs::read(&v1_path).expect("read restored artifact"),
+            b"old artifact",
+            "failed row delete left the row pointing at a missing artifact"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&extensions)
+            .expect("read extensions")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".remove"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "removal marker survived: {leftovers:?}"
+        );
+    }
+
+    fn crash_mid_removal(
+        dir: &tempfile::TempDir,
+        row_committed: bool,
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        let name = artifact_name("dev.example.alpha");
+        let extensions = dir.path().join("extensions");
+        let v1_path = extensions.join(format!("{name}-106001.jar"));
+        let (database, previous) = seeded_previous(dir.path(), &v1_path);
+        let backup = v1_path.with_extension("jar.backup-42");
+        fs::rename(&v1_path, &backup).expect("rename artifact aside");
+        let marker = removal_marker_path(&v1_path);
+        write_removal_marker(
+            &marker,
+            &RemovalIntent {
+                expected: previous.clone(),
+                pairs: vec![(v1_path.clone(), backup.clone())],
+            },
+        )
+        .expect("write removal marker");
+        if row_committed {
+            let store = Store::open(&database).expect("open database");
+            store
+                .remove_installed(&previous.package)
+                .expect("commit the row delete");
+        }
+        (database, v1_path, backup)
+    }
+
+    #[test]
+    fn recovery_restores_artifacts_after_a_crash_before_the_removal_commits() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let (database, v1_path, backup) = crash_mid_removal(&dir, false);
+        let marker = removal_marker_path(&v1_path);
+        let store = Store::open(&database).expect("reopen database");
+
+        recover(dir.path(), &store).expect("run recovery");
+
+        assert_eq!(
+            fs::read(&v1_path).expect("read restored artifact"),
+            b"old artifact",
+            "recovery did not restore the renamed artifact"
+        );
+        assert!(!backup.exists(), "renamed backup survived recovery");
+        assert!(!marker.exists(), "removal marker survived recovery");
+        assert!(
+            store
+                .find_installed("dev.example.alpha")
+                .expect("find row")
+                .is_some(),
+            "recovery dropped the installed row"
+        );
+    }
+
+    #[test]
+    fn recovery_finishes_the_unlink_after_a_crash_once_the_removal_committed() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let (database, v1_path, backup) = crash_mid_removal(&dir, true);
+        let marker = removal_marker_path(&v1_path);
+        let store = Store::open(&database).expect("reopen database");
+
+        recover(dir.path(), &store).expect("run recovery");
+
+        assert!(
+            !backup.exists(),
+            "committed removal backup was not unlinked"
+        );
+        assert!(!marker.exists(), "removal marker survived recovery");
+        assert!(
+            !v1_path.exists(),
+            "committed removal artifact was resurrected"
+        );
+        assert!(
+            store
+                .find_installed("dev.example.alpha")
+                .expect("find row")
+                .is_none(),
+            "recovery resurrected the removed row"
+        );
+    }
+
+    #[test]
+    fn recovery_restores_the_current_artifact_before_a_failing_stale_one() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let name = artifact_name("dev.example.alpha");
+        let extensions = dir.path().join("extensions");
+        let v1_path = extensions.join(format!("{name}-106001.jar"));
+        let (database, previous) = seeded_previous(dir.path(), &v1_path);
+        let backup = v1_path.with_extension("jar.backup-42");
+        fs::rename(&v1_path, &backup).expect("rename artifact aside");
+        // The stale pair's backup cannot be renamed back (cross-device), so
+        // restoring it always fails; the current artifact must still come back.
+        let stale_path = extensions.join(format!("{name}-106000.jar"));
+        let marker = removal_marker_path(&v1_path);
+        write_removal_marker(
+            &marker,
+            &RemovalIntent {
+                expected: previous.clone(),
+                pairs: vec![
+                    (v1_path.clone(), backup.clone()),
+                    (stale_path, PathBuf::from("/dev/null")),
+                ],
+            },
+        )
+        .expect("write removal marker");
+        let store = Store::open(&database).expect("reopen database");
+
+        let result = recover(dir.path(), &store);
+
+        assert!(result.is_err(), "recovery unexpectedly succeeded");
+        assert_eq!(
+            fs::read(&v1_path).expect("read restored artifact"),
+            b"old artifact",
+            "stale restore failure left the row pointing at a missing artifact"
+        );
+        assert!(!backup.exists(), "renamed backup survived recovery");
+        assert!(marker.exists(), "removal marker was dropped before a retry");
+        assert_eq!(
+            store.find_installed("dev.example.alpha").expect("find row"),
+            Some(previous),
+            "recovery dropped the installed row"
+        );
+    }
+
+    #[test]
+    fn artifact_inspection_failure_propagates_without_touching_files() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        // A regular file where the extensions directory belongs makes both the
+        // exact-path canonicalization and the directory scan fail.
+        let extensions = dir.path().join("extensions");
+        fs::write(&extensions, b"not a directory").expect("write extensions file");
+        let installed = row("1.6.2", FINGERPRINT, &extensions.join("alpha.jar"));
+        let database = dir.path().join("zxcp.sqlite3");
+        Store::open(&database)
+            .expect("open database")
+            .insert_installed(&installed)
+            .expect("store installed row");
+
+        let result = remove(dir.path(), &database, &installed);
+
+        assert!(result.is_err(), "inspection failure was silently ignored");
+        assert_eq!(
+            fs::read(&extensions).expect("read extensions file"),
+            b"not a directory",
+            "inspection failure mutated state"
+        );
     }
 }

@@ -28,7 +28,9 @@ pub(crate) fn recognized_image_extension(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0xff, 0x0a]) {
         return Some("jxl");
     }
-    if bytes.len() >= 8 && &bytes[4..8] == b"JXL " {
+    if bytes.starts_with(&[
+        0, 0, 0, 0x0c, b'J', b'X', b'L', b' ', 0x0d, 0x0a, 0x87, 0x0a,
+    ]) {
         return Some("jxl");
     }
     if bytes.starts_with(&[
@@ -126,8 +128,25 @@ mod tests {
 
     #[test]
     fn sniffs_jxl_from_its_bmff_container_signature_box() {
-        let container = b"\x00\x00\x00\x0cJXL \x00\x00\x00\x14ftypjxl \x00\x00\x00\x00jxl ";
+        let container =
+            b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a\x00\x00\x00\x14ftypjxl \x00\x00\x00\x00jxl ";
         assert_eq!(recognized_image_extension(container), Some("jxl"));
+    }
+
+    #[test]
+    fn rejects_truncated_jxl_container_signature() {
+        assert_eq!(recognized_image_extension(b"\x00\x00\x00\x0cJXL "), None);
+        assert_eq!(
+            recognized_image_extension(b"\x00\x00\x00\x0cJXL \x0d\x0a\x87"),
+            None
+        );
+        assert_eq!(
+            recognized_image_extension(b"\x00\x00\x00\x0cJXL \x00\x00\x00\x14"),
+            None
+        );
+        assert_eq!(recognized_image_extension(b"\x00\x00\x00\x0cJXL"), None);
+        assert_eq!(recognized_image_extension(b"\x00\x00\x00"), None);
+        assert_eq!(recognized_image_extension(&[]), None);
     }
 
     #[test]

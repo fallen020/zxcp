@@ -21,7 +21,7 @@ Linux, macOS, and Windows.
 
 ## Requirements
 
-- **Java 21** is needed for commands that use the source runtime, including `zxcp handshake`, `zxcp search`, `zxcp manga`, and `zxcp download`. You can install a managed runtime with `zxcp jre install`. Java resolution order is `ZXCP_JAVA`, then `JAVA_HOME`, then a managed runtime, then `PATH`.
+- **Java 21** is needed for commands that use the source runtime, including `zxcp handshake`, `zxcp search`, `zxcp manga`, and `zxcp download`. You can install a managed runtime with `zxcp jre install`. Java resolution order is `ZXCP_JAVA`, then `JAVA_HOME`, then a managed runtime, then `PATH`. When ZXCP stops a Java process it also stops processes the Java launcher started; a launcher that starts a detached process of its own is outside that bound.
 - **Building from source** needs [Rust](https://www.rust-lang.org/tools/install) 1.89 or newer, a [Java 21 JDK](https://adoptium.net/), and [Python](https://www.python.org/downloads/) 3.11 or newer.
 
 ## Build from source

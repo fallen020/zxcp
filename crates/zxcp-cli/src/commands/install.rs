@@ -13,7 +13,9 @@ use crate::{
     cli::ExtCommand,
     config::DATABASE_FILE,
     confirmation::{Confirmation, confirm_prompt, identity_confirmed},
-    output::{Failure, failure_for_bridge_error, failure_for_ext_error, report_ext_error},
+    output::{
+        Failure, escape_terminal, failure_for_bridge_error, failure_for_ext_error, report_ext_error,
+    },
 };
 
 pub(crate) async fn run_ext_info(
@@ -185,10 +187,19 @@ fn select_source<'a>(
     selector: Option<&str>,
 ) -> Result<&'a SourceInfo, (String, Failure)> {
     let matches: Vec<&SourceInfo> = match selector {
-        Some(value) => sources
-            .iter()
-            .filter(|source| source.id == value || source.name.eq_ignore_ascii_case(value))
-            .collect(),
+        Some(value) => {
+            let by_id: Vec<&SourceInfo> =
+                sources.iter().filter(|source| source.id == value).collect();
+            if by_id.is_empty() {
+                let folded = value.to_lowercase();
+                sources
+                    .iter()
+                    .filter(|source| source.name.to_lowercase() == folded)
+                    .collect()
+            } else {
+                by_id
+            }
+        }
         None => sources.iter().collect(),
     };
     match matches.as_slice() {
@@ -258,17 +269,29 @@ fn emit_filters(
     write_detail(&data, &human, json, stdout, stderr)
 }
 
+fn escaped_join(values: &[String], separator: &str) -> String {
+    values
+        .iter()
+        .map(|value| escape_terminal(value))
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
 fn filter_lines(definitions: &[FilterDefinition], indent: &str, lines: &mut Vec<String>) {
     for definition in definitions {
         match definition {
             FilterDefinition::Header { name } => {
-                lines.push(format!("{indent}HEADER name={name}"));
+                lines.push(format!("{indent}HEADER name={}", escape_terminal(name)));
             }
             FilterDefinition::Separator { name } => {
-                lines.push(format!("{indent}SEPARATOR name={name}"));
+                lines.push(format!("{indent}SEPARATOR name={}", escape_terminal(name)));
             }
             FilterDefinition::Text { name, value } => {
-                lines.push(format!("{indent}TEXT name={name} default={value}"));
+                lines.push(format!(
+                    "{indent}TEXT name={} default={}",
+                    escape_terminal(name),
+                    escape_terminal(value)
+                ));
             }
             FilterDefinition::Select {
                 name,
@@ -276,15 +299,22 @@ fn filter_lines(definitions: &[FilterDefinition], indent: &str, lines: &mut Vec<
                 value,
             } => {
                 lines.push(format!(
-                    "{indent}SELECT name={name} values={} default={value}",
-                    values.join("|")
+                    "{indent}SELECT name={} values={} default={value}",
+                    escape_terminal(name),
+                    escaped_join(values, "|"),
                 ));
             }
             FilterDefinition::CheckBox { name, value } => {
-                lines.push(format!("{indent}CHECKBOX name={name} default={value}"));
+                lines.push(format!(
+                    "{indent}CHECKBOX name={} default={value}",
+                    escape_terminal(name)
+                ));
             }
             FilterDefinition::TriState { name, value } => {
-                lines.push(format!("{indent}TRISTATE name={name} default={value}"));
+                lines.push(format!(
+                    "{indent}TRISTATE name={} default={value}",
+                    escape_terminal(name)
+                ));
             }
             FilterDefinition::Sort {
                 name,
@@ -292,18 +322,22 @@ fn filter_lines(definitions: &[FilterDefinition], indent: &str, lines: &mut Vec<
                 value,
             } => {
                 lines.push(format!(
-                    "{indent}SORT name={name} values={} default={} ascending={}",
-                    values.join("|"),
+                    "{indent}SORT name={} values={} default={} ascending={}",
+                    escape_terminal(name),
+                    escaped_join(values, "|"),
                     value.index,
                     value.ascending
                 ));
             }
             FilterDefinition::Group { name, filters } => {
-                lines.push(format!("{indent}GROUP name={name}"));
+                lines.push(format!("{indent}GROUP name={}", escape_terminal(name)));
                 filter_lines(filters, &format!("{indent}  "), lines);
             }
             FilterDefinition::Unsupported { name } => {
-                lines.push(format!("{indent}UNSUPPORTED name={name}"));
+                lines.push(format!(
+                    "{indent}UNSUPPORTED name={}",
+                    escape_terminal(name)
+                ));
             }
         }
     }
@@ -339,15 +373,15 @@ fn emit_preferences(
 }
 
 fn preference_line(preference: &PreferenceInfo) -> String {
-    let mut parts = vec![format!("kind={}", preference.kind)];
+    let mut parts = vec![format!("kind={}", escape_terminal(&preference.kind))];
     if let Some(key) = &preference.key {
-        parts.push(format!("key={key}"));
+        parts.push(format!("key={}", escape_terminal(key)));
     }
     if let Some(title) = &preference.title {
-        parts.push(format!("title={title}"));
+        parts.push(format!("title={}", escape_terminal(title)));
     }
     if let Some(summary) = &preference.summary {
-        parts.push(format!("summary={summary}"));
+        parts.push(format!("summary={}", escape_terminal(summary)));
     }
     parts.push(format!("enabled={}", preference.enabled));
     parts.push(format!("visible={}", preference.visible));
@@ -355,19 +389,19 @@ fn preference_line(preference: &PreferenceInfo) -> String {
         parts.push(format!("checked={checked}"));
     }
     if let Some(text) = &preference.text {
-        parts.push(format!("text={text}"));
+        parts.push(format!("text={}", escape_terminal(text)));
     }
     if let Some(value) = &preference.value {
-        parts.push(format!("value={value}"));
+        parts.push(format!("value={}", escape_terminal(&value.to_string())));
     }
     if let Some(values) = &preference.values {
-        parts.push(format!("values={}", values.join(",")));
+        parts.push(format!("values={}", escaped_join(values, ",")));
     }
     if let Some(entries) = &preference.entries {
-        parts.push(format!("entries={}", entries.join("|")));
+        parts.push(format!("entries={}", escaped_join(entries, "|")));
     }
     if let Some(entry_values) = &preference.entry_values {
-        parts.push(format!("entryValues={}", entry_values.join("|")));
+        parts.push(format!("entryValues={}", escaped_join(entry_values, "|")));
     }
     format!("PREFERENCE {}", parts.join(" "))
 }
@@ -419,7 +453,9 @@ fn emit_sources(
         .map(|source| {
             format!(
                 "ID={} NAME={} LANGUAGE={}",
-                source.id, source.name, source.language
+                escape_terminal(&source.id),
+                escape_terminal(&source.name),
+                escape_terminal(&source.language)
             )
         })
         .collect();
@@ -610,26 +646,8 @@ pub(crate) async fn run_ext_remove(
     }
     let remove_database = database.clone();
     let remove_dir = data_dir.to_path_buf();
-    let requested = package.to_owned();
     let removed = tokio::task::spawn_blocking(move || {
-        let store = Store::open(&remove_database)?;
-        let current = store.find_installed(&requested)?;
-        let Some(current) = current else {
-            return Err(zxcp_ext::Error::NotFound {
-                package: requested.clone(),
-            });
-        };
-        if current.version_code != installed.version_code || current.jar_path != installed.jar_path
-        {
-            return Err(zxcp_ext::Error::InstallIo {
-                detail: "installed extension changed during confirmation".to_owned(),
-            });
-        }
-        // Files first: a failed deletion leaves the row in place so the removal can
-        // be retried instead of orphaning the artifact with no way back.
-        ext_install::remove_package_artifacts(&remove_dir, &installed)?;
-        store.remove_installed(&requested)?;
-        Ok::<_, zxcp_ext::Error>(installed)
+        ext_install::remove(&remove_dir, &remove_database, &installed)
     })
     .await;
     let installed = match removed {
@@ -744,22 +762,26 @@ fn browse_human(rows: &[BrowseExtension]) -> String {
         let sources: Vec<_> = row
             .sources
             .iter()
-            .map(|source| source.name.as_str())
+            .map(|source| escape_terminal(&source.name))
             .collect();
         let installed = if row.installed { "yes" } else { "no" };
         lines.push(format!(
             "NAME={} PACKAGE={} CODE={} VERSION={} LANGUAGE={} BADGE={} INSTALLED={} SOURCES={}",
-            row.name,
-            row.package,
+            escape_terminal(&row.name),
+            escape_terminal(&row.package),
             row.version_code,
-            row.version_name,
-            row.language,
-            row.badge,
+            escape_terminal(&row.version_name),
+            escape_terminal(&row.language),
+            escape_terminal(&row.badge),
             installed,
             sources.join(", ")
         ));
         if let Some(reason) = &row.unsupported_reason {
-            lines.push(format!("warning: {}: {reason}", row.package));
+            lines.push(format!(
+                "warning: {}: {}",
+                escape_terminal(&row.package),
+                escape_terminal(reason)
+            ));
         }
     }
     lines.join("\n")
@@ -786,5 +808,61 @@ fn emit_browse(
     match written {
         Ok(()) => 0,
         Err(error) => Failure::Error.report_write_failure(stderr, &error.to_string(), json),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zxcp_bridge::SourceInfo;
+
+    use super::select_source;
+    use crate::output::Failure;
+
+    fn source(id: &str, name: &str) -> SourceInfo {
+        SourceInfo {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            language: "en".to_owned(),
+        }
+    }
+
+    #[test]
+    fn an_exact_source_id_wins_over_another_sources_name() {
+        let sources = vec![source("42", "Other"), source("7", "42")];
+        let selected = select_source(&sources, Some("42")).expect("exact id selects one source");
+        assert_eq!(selected.id, "42");
+        assert_eq!(selected.name, "Other");
+    }
+
+    #[test]
+    fn an_accented_uppercase_selector_matches_the_folded_source_name() {
+        let sources = vec![source("42", "Other"), source("7", "münchen")];
+        let selected =
+            select_source(&sources, Some("MÜNCHEN")).expect("folded name selects one source");
+        assert_eq!(selected.id, "7");
+    }
+
+    #[test]
+    fn a_name_only_selector_still_matches_by_name() {
+        let sources = vec![source("42", "Other"), source("7", "Answer")];
+        let selected = select_source(&sources, Some("answer")).expect("name selects one source");
+        assert_eq!(selected.id, "7");
+    }
+
+    #[test]
+    fn a_source_matching_by_both_id_and_name_selects_once() {
+        let sources = vec![source("42", "42"), source("7", "Other")];
+        let selected = select_source(&sources, Some("42")).expect("one source matches");
+        assert_eq!(selected.id, "42");
+    }
+
+    #[test]
+    fn an_unmatched_selector_keeps_the_no_match_error() {
+        let sources = vec![source("42", "Other")];
+        let error = select_source(&sources, Some("missing")).expect_err("no source matches");
+        assert_eq!(
+            error,
+            ("no source matches missing".to_owned(), Failure::Usage)
+        );
     }
 }

@@ -36,6 +36,7 @@ const CHAPTER_URL: &str = "https://series.test/a/12.5";
 const SERIES_URL: &str = "https://series.test/a";
 const SOURCES: &str = r#"{"sources":[{"id":"123","name":"Alpha Source","language":"en"}]}"#;
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\npage one";
+const FIRST_CHAPTER_PNG: &[u8] = b"\x89PNG\r\n\x1a\nfirst chapter page";
 const JPEG: &[u8] = b"\xff\xd8\xff\xe0page two";
 const GIF: &[u8] = b"GIF89a\x00\x00cover bytes";
 
@@ -55,6 +56,7 @@ fn seed_installed(data_dir: &Path) {
             jar_path: jar.to_string_lossy().into_owned(),
             signer_fingerprint: FINGERPRINT.to_owned(),
             extension_lib: "1.6".to_owned(),
+            origin_index_url: None,
         })
         .expect("store installed extension");
     drop(store);
@@ -83,7 +85,7 @@ fn routes(with_thumbnail: bool) -> HashMap<String, Vec<u8>> {
     let mut routes = HashMap::new();
     routes.insert("/page1.bin".to_owned(), PNG.to_vec());
     routes.insert("/page2.bin".to_owned(), JPEG.to_vec());
-    routes.insert("/fallback.bin".to_owned(), PNG.to_vec());
+    routes.insert("/fallback.bin".to_owned(), FIRST_CHAPTER_PNG.to_vec());
     if with_thumbnail {
         routes.insert("/cover.jpg".to_owned(), GIF.to_vec());
     }
@@ -348,6 +350,87 @@ async fn a_bridge_disconnect_during_source_discovery_exits_five() {
     );
 }
 
+#[tokio::test]
+async fn a_qualified_selector_ignores_a_failing_unrelated_package_listing() {
+    let dir = test_dir("qualified-unrelated-fails");
+    seed_installed(dir.path());
+    let beta_jar = dir.path().join("beta.jar");
+    fs::write(&beta_jar, b"signed fixture bytes").expect("write beta artifact");
+    {
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_installed(&InstalledExtension {
+                package: "dev.example.beta".to_owned(),
+                version_code: 106_001,
+                version_name: "1.6.1".to_owned(),
+                jar_path: beta_jar.to_string_lossy().into_owned(),
+                signer_fingerprint: FINGERPRINT.to_owned(),
+                extension_lib: "1.6".to_owned(),
+                origin_index_url: None,
+            })
+            .expect("store beta extension");
+    }
+    let (base, server) = image_server(routes(true)).await;
+    let sources: Value = serde_json::from_str(SOURCES).expect("source result");
+    let info = details(&format!("{base}/cover.jpg"));
+    let chapter_pages = json!([
+        {"index":0,"url":format!("{base}/page1.bin"),"imageUrl":null}
+    ]);
+    let cover_pages = json!([
+        {"index":0,"url":format!("{base}/fallback.bin"),"imageUrl":null}
+    ]);
+    let listed = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&listed);
+    let factory = respond::responding_with(
+        Arc::new(move |method, message| match method {
+            "source.list" => {
+                let path = message["params"]["jarPath"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                recorded
+                    .lock()
+                    .expect("capture is usable")
+                    .push(path.clone());
+                if path.contains("extension.jar") {
+                    Some(Reply::Result(json!({ "sources": "broken" })))
+                } else {
+                    Some(Reply::Result(sources.clone()))
+                }
+            }
+            "getMangaUpdate" => Some(Reply::Result(info.clone())),
+            "getPageList" => {
+                let url = message["params"]["url"].as_str().unwrap_or_default();
+                if url == CHAPTER_URL {
+                    Some(Reply::Result(chapter_pages.clone()))
+                } else {
+                    Some(Reply::Result(cover_pages.clone()))
+                }
+            }
+            _ => None,
+        }),
+        None,
+    );
+    let output = dir.path().join("out");
+    let (code, stdout, stderr) = run(
+        download(
+            CHAPTER_URL,
+            Some("dev.example.beta:123"),
+            &output,
+            dir.path(),
+        ),
+        factory,
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(parse(&stdout)["source"], "Alpha Source");
+    let listed = listed.lock().expect("capture is usable");
+    assert_eq!(listed.len(), 1, "listed jars: {listed:?}");
+    assert!(listed[0].contains("beta.jar"), "listed jars: {listed:?}");
+}
+
 fn download(url: &str, source: Option<&str>, output: &Path, data_dir: &Path) -> Cli {
     download_with_width(url, source, output, data_dir, 3)
 }
@@ -540,7 +623,10 @@ async fn a_missing_thumbnail_falls_back_to_the_first_page_of_the_first_chapter()
     let data = parse(&stdout);
     let cover = series_dir(&output).join("cover.png");
     assert_eq!(data["cover"].as_str(), cover.to_str());
-    assert_eq!(fs::read(&cover).expect("fallback cover bytes"), PNG);
+    assert_eq!(
+        fs::read(&cover).expect("fallback cover bytes"),
+        FIRST_CHAPTER_PNG
+    );
 }
 
 #[tokio::test]
@@ -757,6 +843,40 @@ async fn a_rejected_page_list_is_a_chapter_failure() {
 
     assert_eq!(code, 1);
     assert_eq!(parse(&stdout)["code"], "error");
+}
+
+#[tokio::test]
+async fn remote_newlines_do_not_forge_extra_download_failure_human_lines() {
+    let dir = test_dir("failure-forged-fields");
+    seed_installed(dir.path());
+    let sources: Value = serde_json::from_str(SOURCES).expect("source result");
+    let factory = respond::responding_with(
+        Arc::new(move |method, _message| match method {
+            "source.list" => Some(Reply::Result(sources.clone())),
+            "getMangaUpdate" => Some(Reply::Result(details("https://series.test/cover.jpg"))),
+            "getPageList" => Some(Reply::Error {
+                code: -32000,
+                message: "bad\nFAILED=evil\u{1b}[31m".to_owned(),
+            }),
+            _ => None,
+        }),
+        None,
+    );
+    let mut cli = download(
+        CHAPTER_URL,
+        Some("123"),
+        &dir.path().join("out"),
+        dir.path(),
+    );
+    cli.json = false;
+    let (code, stdout, stderr) = run(cli, factory).await;
+
+    assert_eq!(code, 1, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(stdout.lines().count(), 1, "stdout: {stdout}");
+    assert!(stdout.contains(r"bad\nFAILED=evil"), "stdout: {stdout}");
+    assert!(!stdout.contains("\nFAILED=evil"), "stdout: {stdout}");
+    assert!(!stdout.contains('\u{1b}'), "stdout: {stdout}");
+    assert!(stdout.contains(r"\u{001b}"), "stdout: {stdout}");
 }
 
 #[tokio::test]

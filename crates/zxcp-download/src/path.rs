@@ -106,7 +106,9 @@ pub fn chapter_file_name(number: f32, width: usize) -> Result<String, Error> {
     // Clamp the requested padding so formatting never panics, drop padding
     // when still too long, and shorten the fraction last, so the returned
     // segment never exceeds 255 bytes.
-    let name = build(width.min(200), &suffix);
+    let widest_width = MAX_SEGMENT_BYTES
+        .saturating_sub("Chapter ".len() + sign.len() + suffix.len() + ".cbz".len());
+    let name = build(width.min(widest_width), &suffix);
     if name.len() <= MAX_SEGMENT_BYTES {
         return Ok(name);
     }
@@ -151,15 +153,31 @@ fn candidate_path(path: &Path, number: u32) -> PathBuf {
 /// Counter for unique staging names used by the copy fallback.
 static COPY_STAGE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    static STAGE_COPY_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_stage_copy_count() {
+    STAGE_COPY_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn stage_copy_count() -> u64 {
+    STAGE_COPY_COUNT.with(std::cell::Cell::get)
+}
+
 fn remove_quiet(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
 /// Publishes `source` at `desired` (or its next `-2`, `-3`, ... variant) by copying.
 ///
-/// The copy is staged under a unique temporary name in the destination
+/// The copy is staged once under a unique temporary name in the destination
 /// directory and synced there first, so a final name never appears with
-/// partial contents. The staged copy then claims the final name by hard
+/// partial contents, and reused across taken candidates instead of being
+/// re-copied per candidate. The staged copy then claims the final name by hard
 /// link; when the filesystem has no hard links, an empty create-new
 /// placeholder reserves the name and the rename over it swaps the
 /// complete staged copy in atomically. That last resort leaves a brief
@@ -173,12 +191,20 @@ fn remove_quiet(path: &Path) {
 ///
 /// Returns a message when no name can be claimed or the copy fails.
 fn publish_via_copy(source: &Path, desired: &Path) -> Result<PathBuf, String> {
+    let parent = desired.parent().unwrap_or_else(|| Path::new(""));
+    let stage = stage_copy(source, parent).map_err(|error| {
+        format!(
+            "cannot publish {}: copy fallback failed ({error})",
+            desired.display()
+        )
+    })?;
     for number in 1..=10_000u32 {
         let candidate = candidate_path(desired, number);
-        match claim_by_copy(source, &candidate) {
+        match claim_staged_copy(&stage, &candidate) {
             Ok(ClaimOutcome::Claimed) => return Ok(candidate),
             Ok(ClaimOutcome::Taken) => {}
             Err(error) => {
+                remove_quiet(&stage);
                 return Err(format!(
                     "cannot publish {}: copy fallback failed ({error})",
                     candidate.display()
@@ -186,6 +212,7 @@ fn publish_via_copy(source: &Path, desired: &Path) -> Result<PathBuf, String> {
             }
         }
     }
+    remove_quiet(&stage);
     Err(format!(
         "cannot publish {}: the base name and 9999 suffixed names (-2 to -10000) are all taken",
         desired.display()
@@ -197,20 +224,19 @@ enum ClaimOutcome {
     Taken,
 }
 
-/// Stages a complete copy of `source` under a unique sibling name, then claims `candidate` for it.
-fn claim_by_copy(source: &Path, candidate: &Path) -> Result<ClaimOutcome, std::io::Error> {
-    let parent = candidate.parent().unwrap_or_else(|| Path::new(""));
-    let stage = stage_copy(source, parent)?;
-    match std::fs::hard_link(&stage, candidate) {
+/// Claims `candidate` for an already staged copy.
+///
+/// The stage is kept on `Taken` so the caller can reuse it for the next
+/// candidate; it is removed or consumed on a claim, and the caller removes
+/// it on error.
+fn claim_staged_copy(stage: &Path, candidate: &Path) -> Result<ClaimOutcome, std::io::Error> {
+    match std::fs::hard_link(stage, candidate) {
         Ok(()) => {
-            remove_quiet(&stage);
+            remove_quiet(stage);
             sync_claimed(candidate)?;
             Ok(ClaimOutcome::Claimed)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            remove_quiet(&stage);
-            Ok(ClaimOutcome::Taken)
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(ClaimOutcome::Taken),
         Err(_) => {
             // No hard links on this filesystem: reserve the final name with
             // an empty create-new placeholder, then rename the complete
@@ -222,26 +248,21 @@ fn claim_by_copy(source: &Path, candidate: &Path) -> Result<ClaimOutcome, std::i
             {
                 Ok(placeholder) => {
                     drop(placeholder);
-                    match std::fs::rename(&stage, candidate) {
+                    match std::fs::rename(stage, candidate) {
                         Ok(()) => {
                             sync_claimed(candidate)?;
                             Ok(ClaimOutcome::Claimed)
                         }
                         Err(error) => {
-                            remove_quiet(&stage);
                             remove_quiet(candidate);
                             Err(error)
                         }
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    remove_quiet(&stage);
                     Ok(ClaimOutcome::Taken)
                 }
-                Err(error) => {
-                    remove_quiet(&stage);
-                    Err(error)
-                }
+                Err(error) => Err(error),
             }
         }
     }
@@ -249,6 +270,8 @@ fn claim_by_copy(source: &Path, candidate: &Path) -> Result<ClaimOutcome, std::i
 
 /// Copies `source` to a fresh unique staging file in `parent` and syncs it.
 fn stage_copy(source: &Path, parent: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(test)]
+    STAGE_COPY_COUNT.with(|count| count.set(count.get() + 1));
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
@@ -445,6 +468,37 @@ mod tests {
     }
 
     #[test]
+    fn chapter_file_name_honours_a_width_that_fits_the_limit() {
+        let name = chapter_file_name(1.0, 201).expect("name");
+        assert_eq!(name, format!("Chapter {}1.cbz", "0".repeat(200)));
+        assert_eq!(name.len(), 213);
+    }
+
+    #[test]
+    fn chapter_file_name_honours_the_widest_width_that_fits_the_limit() {
+        // "Chapter " (8 bytes) + 243 digits + ".cbz" (4 bytes) = 255 bytes.
+        let name = chapter_file_name(1.0, 243).expect("name");
+        assert_eq!(name, format!("Chapter {}1.cbz", "0".repeat(242)));
+        assert_eq!(name.len(), 255);
+        // A fraction suffix and a sign each take one byte of the budget.
+        assert_eq!(
+            chapter_file_name(12.5, 241).expect("name"),
+            format!("Chapter {}12.5.cbz", "0".repeat(239))
+        );
+        assert_eq!(
+            chapter_file_name(-1.0, 242).expect("name"),
+            format!("Chapter -{}1.cbz", "0".repeat(241))
+        );
+    }
+
+    #[test]
+    fn chapter_file_name_clamps_a_width_over_the_limit_to_what_fits() {
+        let name = chapter_file_name(1.0, 244).expect("name");
+        assert_eq!(name, format!("Chapter {}1.cbz", "0".repeat(242)));
+        assert_eq!(name.len(), 255);
+    }
+
+    #[test]
     fn publish_via_copy_never_replaces_an_existing_destination() {
         let root = tempfile::tempdir().expect("temporary directory");
         let source = root.path().join("assembled.cbz");
@@ -463,6 +517,47 @@ mod tests {
             std::fs::read(&claimed).expect("read claimed archive"),
             b"archive bytes"
         );
+    }
+
+    #[test]
+    fn publish_via_copy_reuses_one_staged_copy_across_occupied_candidates() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let source = root.path().join("staged-cover.jpg");
+        let staged_bytes = b"staged cover bytes";
+        std::fs::write(&source, staged_bytes).expect("write staged cover");
+        let desired = root.path().join("cover.jpg");
+        let second = root.path().join("cover-2.jpg");
+        std::fs::write(&desired, b"keep first").expect("write occupied base candidate");
+        std::fs::write(&second, b"keep second").expect("write occupied second candidate");
+
+        super::reset_stage_copy_count();
+        let claimed = super::publish_via_copy(&source, &desired).expect("claim the third name");
+
+        assert_eq!(claimed, root.path().join("cover-3.jpg"));
+        assert_eq!(
+            std::fs::read(&claimed).expect("read claimed cover"),
+            staged_bytes
+        );
+        assert_eq!(
+            std::fs::read(&desired).expect("read occupied base candidate"),
+            b"keep first"
+        );
+        assert_eq!(
+            std::fs::read(&second).expect("read occupied second candidate"),
+            b"keep second"
+        );
+        assert_eq!(
+            super::stage_copy_count(),
+            1,
+            "staged cover must be copied once, not once per occupied candidate"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(root.path())
+            .expect("read test dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".publish-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging leftovers: {leftovers:?}");
     }
 
     #[test]

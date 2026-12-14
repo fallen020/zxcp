@@ -17,7 +17,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader, ReadBuf},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::oneshot,
+    sync::{Notify, oneshot},
     task::JoinHandle,
 };
 
@@ -38,6 +38,14 @@ const TRUNCATED_SUFFIX: &[u8] = b" [truncated]";
 static REAP_TASKS: std::sync::LazyLock<std::sync::Mutex<Vec<JoinHandle<()>>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 
+/// Registered reaps that have not finished yet. This includes reaps a
+/// waiter claimed (removed from the registry) and is still awaiting, so
+/// concurrent waiters can see them instead of an empty registry.
+static REAPS_IN_PROGRESS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Signalled when the last in-progress reap finishes.
+static REAPS_FINISHED: std::sync::LazyLock<Notify> = std::sync::LazyLock::new(Notify::new);
+
 /// Child transports not yet dropped. A transport registers its reap task
 /// during drop and decrements this count only afterwards, so observing
 /// zero here means every registration that will ever happen is visible.
@@ -55,7 +63,25 @@ fn live_transports() -> usize {
     LIVE_TRANSPORTS.load(Ordering::SeqCst)
 }
 
+fn reaps_in_progress() -> usize {
+    REAPS_IN_PROGRESS.load(Ordering::SeqCst)
+}
+
+fn reap_task_finished() {
+    if REAPS_IN_PROGRESS.fetch_sub(1, Ordering::SeqCst) == 1 {
+        REAPS_FINISHED.notify_waiters();
+    }
+}
+
 fn register_reap(handle: JoinHandle<()>) {
+    REAPS_IN_PROGRESS.fetch_add(1, Ordering::SeqCst);
+    // Completion accounting runs in this forwarder rather than in the
+    // waiter that claims the handle, so dropping a waiter future cannot
+    // strand the in-progress count while the reap is still running.
+    let handle = tokio::spawn(async move {
+        let _ = handle.await;
+        reap_task_finished();
+    });
     if let Ok(mut tasks) = REAP_TASKS.lock() {
         tasks.push(handle);
     }
@@ -64,12 +90,20 @@ fn register_reap(handle: JoinHandle<()>) {
 /// Awaits reaping until no live transport can still register and the
 /// registry is empty: each child exits (or is killed) and its temporary
 /// JAR directory is removed before this returns. Registrations arriving
-/// during the wait are drained too. The wait is bounded by twice
-/// [`CHILD_SHUTDOWN_TIMEOUT`] (registration window plus one reap), after
-/// which it proceeds regardless. Callers must not spawn new transports
+/// during the wait are drained too, and a concurrent caller waits for
+/// reaps another caller has claimed instead of returning on the empty
+/// registry. The wait is bounded by twice [`CHILD_SHUTDOWN_TIMEOUT`]
+/// (registration window plus one reap), after which it proceeds
+/// regardless. Expiry also ends waits for claimed reaps and for a
+/// concurrent waiter's completion signal; unfinished reaps keep running
+/// detached and are not cancelled. Callers must not spawn new transports
 /// concurrently with this wait.
 pub async fn wait_for_reaps() {
-    let deadline = tokio::time::Instant::now() + CHILD_SHUTDOWN_TIMEOUT * 2;
+    wait_for_reaps_within(CHILD_SHUTDOWN_TIMEOUT * 2).await;
+}
+
+async fn wait_for_reaps_within(wait: Duration) {
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
         if live_transports() == 0 {
             let tasks: Vec<JoinHandle<()>> = match REAP_TASKS.lock() {
@@ -77,10 +111,36 @@ pub async fn wait_for_reaps() {
                 Err(poisoned) => std::mem::take(&mut poisoned.into_inner()),
             };
             if tasks.is_empty() {
-                break;
+                if reaps_in_progress() == 0 {
+                    break;
+                }
+                // Another waiter claimed the unfinished reaps and is
+                // awaiting them. Register for the completion signal
+                // before rechecking, so it cannot be missed between the
+                // check and the await.
+                let finished = REAPS_FINISHED.notified();
+                tokio::pin!(finished);
+                let _ = finished.as_mut().enable();
+                if reaps_in_progress() == 0 {
+                    continue;
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero()
+                    || tokio::time::timeout(remaining, finished.as_mut())
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+                continue;
             }
             for task in tasks {
-                let _ = task.await;
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() || tokio::time::timeout(remaining, task).await.is_err() {
+                    // Deadline expiry only stops waiting: dropping the
+                    // handles leaves the reap tasks running detached.
+                    return;
+                }
             }
             continue;
         }
@@ -254,6 +314,11 @@ fn spawn_child(
     data_dir: Option<&Path>,
 ) -> Result<(Child, ChildStdin, ChildStdout, JoinHandle<()>), BridgeError> {
     let mut command = Command::new(java);
+    // Own process group, so a wrapper that forks the real JVM can be
+    // killed as a tree (see kill_tree). Descendants that setsid
+    // themselves leave the group and are out of scope.
+    #[cfg(unix)]
+    command.process_group(0);
     command.arg("-jar").arg(jar_path);
     if let Some(data_dir) = data_dir {
         command.env("ZXCP_DATA_DIR", data_dir);
@@ -284,6 +349,126 @@ fn spawn_child(
     Ok((child, stdin, stdout, stderr_task))
 }
 
+/// Sends `SIGKILL` to the process group led by `pid` (the child was
+/// spawned with `process_group(0)`, so its pid is the group id).
+/// Returns `false` when the group is already gone or cannot be signalled,
+/// so callers fall back to killing the direct child.
+#[cfg(unix)]
+fn kill_process_group(pid: u32) -> bool {
+    let Ok(pgrp) = i32::try_from(pid) else {
+        return false;
+    };
+    nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(pgrp),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .is_ok()
+}
+
+/// The `taskkill` arguments that force-kill `pid` and its whole tree.
+#[cfg(windows)]
+fn taskkill_args(pid: u32) -> [String; 4] {
+    [
+        "/PID".to_owned(),
+        pid.to_string(),
+        "/T".to_owned(),
+        "/F".to_owned(),
+    ]
+}
+
+/// How long a Windows tree kill may run before falling back to a direct kill.
+#[cfg(windows)]
+const TASKKILL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Kills `child` together with its descendants where the platform allows.
+///
+/// Unix: the child was spawned in its own process group, so the group is
+/// signalled and a wrapper cannot orphan the real process. Descendants
+/// that setsid themselves leave the group and are out of scope, as is a
+/// tree that survives this process being killed before cleanup runs.
+/// Windows: `taskkill /T` enumerates the tree; it is best-effort, and any
+/// failure (including its 2 s bound) falls back to killing the direct
+/// child. Every path falls back to `start_kill` when the tree kill fails.
+pub(crate) async fn kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = child.id()
+            && kill_process_group(pid)
+        {
+            return;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(pid) = child.id() {
+            let ran = tokio::time::timeout(
+                TASKKILL_TIMEOUT,
+                tokio::process::Command::new("taskkill")
+                    .args(taskkill_args(pid))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status(),
+            )
+            .await;
+            if matches!(ran, Ok(Ok(status)) if status.success()) {
+                return;
+            }
+        }
+    }
+    let _ = child.start_kill();
+}
+
+/// Blocking `kill_tree` for the non-runtime reap fallback thread.
+pub(crate) fn kill_tree_blocking(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = child.id()
+            && kill_process_group(pid)
+        {
+            return;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(pid) = child.id()
+            && run_taskkill_blocking(pid)
+        {
+            return;
+        }
+    }
+    let _ = child.start_kill();
+}
+
+/// Runs `taskkill` for `pid`'s tree, bounded by [`TASKKILL_TIMEOUT`].
+#[cfg(windows)]
+fn run_taskkill_blocking(pid: u32) -> bool {
+    let spawned = std::process::Command::new("taskkill")
+        .args(taskkill_args(pid))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut task) = spawned else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + TASKKILL_TIMEOUT;
+    loop {
+        match task.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = task.kill();
+                    let _ = task.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Waits for `child` to exit, returning `true` only when the exit is
 /// confirmed by a completed wait. The whole wait runs against one
 /// deadline `2 * grace` from entry: the child first gets up to `grace`
@@ -304,14 +489,14 @@ async fn wait_for_child_exit(child: &mut Child, grace: Duration) -> bool {
                 if tokio::time::Instant::now() >= deadline {
                     return false;
                 }
-                let _ = child.start_kill();
+                kill_tree(child).await;
                 tokio::task::yield_now().await;
             }
             Err(_) => {
                 if tokio::time::Instant::now() >= deadline {
                     return false;
                 }
-                let _ = child.start_kill();
+                kill_tree(child).await;
             }
         }
     }
@@ -510,7 +695,7 @@ impl Drop for ChildTransport {
                                     if std::time::Instant::now() >= deadline {
                                         break false;
                                     }
-                                    let _ = child.start_kill();
+                                    kill_tree_blocking(&mut child);
                                     std::thread::yield_now();
                                 }
                             }
@@ -561,6 +746,12 @@ mod tests {
         REAP_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn taskkill_args_target_the_child_tree() {
+        assert_eq!(taskkill_args(4242).join(" "), "/PID 4242 /T /F");
     }
 
     #[test]
@@ -789,6 +980,259 @@ mod tests {
             !dir_path.exists(),
             "jar directory survived implicit client drop plus awaited reaps"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_transport_kills_the_wrapper_grandchild() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = reap_test_guard();
+        let directory = tempfile::TempDir::new().expect("jar directory");
+        let dir_path = directory.path().to_path_buf();
+        std::fs::write(dir_path.join("bridge.jar"), b"jar").expect("write jar file");
+        let pid_parent = tempfile::TempDir::new().expect("pid directory");
+        let pid_path = pid_parent.path().join("grandchild.pid");
+        // A wrapper that forks the sleeper and waits, never exec-ing:
+        // killing the wrapper alone orphans the grandchild.
+        std::fs::write(
+            pid_parent.path().join("java"),
+            format!(
+                "#!/bin/sh\nsleep 30 &\nprintf '%s' \"$!\" > '{}'\nwait\n",
+                pid_path.display()
+            ),
+        )
+        .expect("write fake java wrapper");
+        std::fs::set_permissions(
+            pid_parent.path().join("java"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .expect("make fake java wrapper executable");
+        let wrapper = pid_parent.path().join("java");
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let transport_dir = dir_path.clone();
+        let transport_wrapper = wrapper.clone();
+        runtime.block_on(async move {
+            let (child, stdin, stdout, stderr_task) =
+                spawn_child(&transport_wrapper, &transport_dir.join("bridge.jar"), None)
+                    .expect("spawn wrapper bridge");
+            let transport = ChildTransport::new(
+                child,
+                stdin,
+                stdout,
+                stderr_task,
+                transport_dir,
+                Duration::from_millis(200),
+            );
+            drop(transport);
+        });
+        runtime.block_on(wait_for_reaps());
+        assert!(!dir_path.exists(), "jar directory survived awaited reaps");
+        // Bounded poll: the grandchild must be dead, not merely orphaned
+        // when its wrapper was killed. On failure, kill it before
+        // panicking so the test does not leak it.
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let pid = std::fs::read_to_string(&pid_path)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u32>().ok());
+                if let Some(pid) = pid {
+                    match tokio::process::Command::new("kill")
+                        .arg("-0")
+                        .arg(pid.to_string())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .await
+                    {
+                        Ok(status) if !status.success() => break,
+                        Ok(_) => {}
+                        Err(error) => panic!("could not probe grandchild pid {pid}: {error}"),
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    if let Some(pid) = pid {
+                        let _ = tokio::process::Command::new("kill")
+                            .arg("-KILL")
+                            .arg(pid.to_string())
+                            .status()
+                            .await;
+                    }
+                    panic!("wrapper grandchild survived transport drop and reaps");
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        runtime.shutdown_timeout(Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_wait_for_reaps_waits_for_a_reap_claimed_by_another_waiter() {
+        let _guard = reap_test_guard();
+        let directory = tempfile::TempDir::new().expect("jar directory");
+        let dir_path = directory.path().to_path_buf();
+        std::fs::write(dir_path.join("bridge.jar"), b"jar").expect("write jar file");
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async move {
+            // A reap task blocked on a latch stands in for a child exit
+            // that is still being awaited; it removes the directory when
+            // released, as a finished reap does.
+            let (release_sender, release_receiver) = oneshot::channel::<()>();
+            let reap_dir = dir_path.clone();
+            register_reap(tokio::spawn(async move {
+                let _ = release_receiver.await;
+                let _ = std::fs::remove_dir_all(&reap_dir);
+            }));
+            let first_waiter = tokio::spawn(wait_for_reaps());
+            // Bounded wait until the first waiter has claimed the reap:
+            // the registry is empty while it awaits the claimed task.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !REAP_TASKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+            {
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("first waiter did not claim the registered reap");
+                }
+                tokio::task::yield_now().await;
+            }
+            let mut second_waiter = tokio::spawn(wait_for_reaps());
+            let returned_early =
+                tokio::time::timeout(Duration::from_millis(250), &mut second_waiter)
+                    .await
+                    .is_ok();
+            let _ = release_sender.send(());
+            assert!(
+                !returned_early,
+                "second wait_for_reaps returned while a claimed reap was still running"
+            );
+            tokio::time::timeout(Duration::from_secs(10), first_waiter)
+                .await
+                .expect("first waiter timed out")
+                .expect("first waiter panicked");
+            tokio::time::timeout(Duration::from_secs(10), second_waiter)
+                .await
+                .expect("second waiter timed out")
+                .expect("second waiter panicked");
+            assert!(!dir_path.exists(), "jar directory survived completed reaps");
+        });
+        runtime.shutdown_timeout(Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_reaps_within_returns_at_its_deadline_while_a_claimed_reap_is_blocked() {
+        let _guard = reap_test_guard();
+        let directory = tempfile::TempDir::new().expect("jar directory");
+        let dir_path = directory.path().to_path_buf();
+        std::fs::write(dir_path.join("bridge.jar"), b"jar").expect("write jar file");
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async move {
+            // A reap task blocked on a latch stands in for a reap that
+            // never finishes; it removes the directory when released, as
+            // a finished reap does.
+            let (release_sender, release_receiver) = oneshot::channel::<()>();
+            let reap_dir = dir_path.clone();
+            register_reap(tokio::spawn(async move {
+                let _ = release_receiver.await;
+                let _ = std::fs::remove_dir_all(&reap_dir);
+            }));
+            let first_waiter = tokio::spawn(wait_for_reaps_within(Duration::from_millis(500)));
+            // Bounded wait until the first waiter has claimed the reap:
+            // the registry is empty while it awaits the claimed task.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !REAP_TASKS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+            {
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("first waiter did not claim the registered reap");
+                }
+                tokio::task::yield_now().await;
+            }
+            let second_waiter = tokio::spawn(wait_for_reaps_within(Duration::from_millis(500)));
+            let started = std::time::Instant::now();
+            let returned_before_release =
+                tokio::time::timeout(Duration::from_secs(5), async move {
+                    let _ = first_waiter.await;
+                    let _ = second_waiter.await;
+                })
+                .await
+                .is_ok();
+            let elapsed = started.elapsed();
+            let blocked_before_release = dir_path.exists() && reaps_in_progress() > 0;
+            let _ = release_sender.send(());
+            // Bounded cleanup: the released reap finishes detached.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while reaps_in_progress() > 0 {
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("blocked reap did not finish after release");
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(!dir_path.exists(), "jar directory survived completed reaps");
+            assert!(
+                returned_before_release && blocked_before_release,
+                "waiters did not return at their deadline while the reap was blocked: \
+                 returned_before_release={returned_before_release} after {elapsed:?}, \
+                 blocked_before_release={blocked_before_release}"
+            );
+        });
+        runtime.shutdown_timeout(Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_reaps_within_waits_for_a_reap_that_completes_within_the_deadline() {
+        let _guard = reap_test_guard();
+        let directory = tempfile::TempDir::new().expect("jar directory");
+        let dir_path = directory.path().to_path_buf();
+        std::fs::write(dir_path.join("bridge.jar"), b"jar").expect("write jar file");
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async move {
+            let reap_dir = dir_path.clone();
+            register_reap(tokio::spawn(async move {
+                let _ = std::fs::remove_dir_all(&reap_dir);
+            }));
+            let started = std::time::Instant::now();
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                wait_for_reaps_within(Duration::from_secs(5)),
+            )
+            .await
+            .expect("wait_for_reaps_within timed out");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "fast reap wait took {elapsed:?}"
+            );
+            assert!(!dir_path.exists(), "jar directory survived completed reaps");
+        });
+        runtime.shutdown_timeout(Duration::from_secs(10));
     }
 
     #[cfg(unix)]

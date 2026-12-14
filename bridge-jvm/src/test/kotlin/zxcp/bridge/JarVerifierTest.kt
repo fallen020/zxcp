@@ -6,6 +6,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
@@ -140,8 +141,29 @@ class JarVerifierTest {
         }
     }
 
+    @Test
+    fun `verify jar frame serialises a backslash path as a json string`() {
+        val path = """C:\Users\me\extensions\fixture.jar"""
+        val frame =
+            Json.parseToJsonElement(verifyJarFrame(path)) as? JsonObject
+                ?: error("frame is not an object")
+        val params = frame["params"] as? JsonObject ?: error("frame has no params")
+        assertEquals(path, (params["jarPath"] as? JsonPrimitive)?.content)
+    }
+
+    private fun verifyJarFrame(path: String): String =
+        buildJsonObject {
+            put("jsonrpc", JsonPrimitive("2.0"))
+            put("id", JsonPrimitive(1))
+            put("method", JsonPrimitive("verifyJar"))
+            put(
+                "params",
+                buildJsonObject { put("jarPath", JsonPrimitive(path)) },
+            )
+        }.toString()
+
     private fun rpcDigests(path: String): List<String> {
-        val frame = """{"jsonrpc":"2.0","id":1,"method":"verifyJar","params":{"jarPath":"$path"}}"""
+        val frame = verifyJarFrame(path)
         val output = ByteArrayOutputStream()
         BridgeServer().serve(frame.byteInputStream(), output)
         val response =

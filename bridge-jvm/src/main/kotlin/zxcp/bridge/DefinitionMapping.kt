@@ -13,6 +13,7 @@ import eu.kanade.tachiyomi.source.model.Filter
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.putJsonArray
 
@@ -138,6 +139,7 @@ private fun defaultValueJson(value: Any?): kotlinx.serialization.json.JsonElemen
         is Long -> JsonPrimitive(value)
         is Float -> JsonPrimitive(value.toDouble())
         is Double -> JsonPrimitive(value)
+        is Set<*> -> buildJsonArray { value.filterIsInstance<String>().sorted().forEach { add(JsonPrimitive(it)) } }
         else -> JsonPrimitive(value.toString())
     }
 

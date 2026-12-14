@@ -6,7 +6,7 @@ import java.lang.reflect.Type
 import java.util.concurrent.ConcurrentHashMap
 
 /** Minimal service registry holding one singleton instance per type. */
-class InjektScope {
+class InjektScope : InjektFactory {
     private val singletons = ConcurrentHashMap<Type, Any>()
 
     /** Registers one singleton instance for the referenced type. */
@@ -19,7 +19,7 @@ class InjektScope {
 
     /** Returns the registered instance for a type. */
     @Suppress("UNCHECKED_CAST") // the registry only stores values under their registered type
-    fun <R> getInstance(type: Type): R {
+    override fun <R> getInstance(type: Type): R {
         val found = singletons[type] ?: throw IllegalStateException("no instance registered for $type")
         return found as R
     }

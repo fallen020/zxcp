@@ -1440,6 +1440,7 @@ name = "zxcp-bridge"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "nix",
  "serde",
  "serde_json",
  "sha2",

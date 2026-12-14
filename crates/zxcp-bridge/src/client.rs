@@ -3,7 +3,7 @@
 //! The strict JSON-RPC 2.0 subset spoken with the JVM bridge.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::Path,
     sync::{
         Arc,
@@ -48,9 +48,25 @@ type PendingSender = oneshot::Sender<Result<Value, BridgeError>>;
 /// Both are checked and updated under one lock so a request can never be
 /// inserted after the reader has drained the waiters.
 struct PendingState {
-    waiting: HashMap<u64, PendingSender>,
+    /// Waiters by request id, each with the token of the request that
+    /// registered it, so cleanup removes only its own waiter.
+    waiting: HashMap<u64, (u64, PendingSender)>,
+    /// Timed-out ids holding one expected late response each. The late
+    /// response is dropped, and a reuse of the id waits until it has been
+    /// dropped before its frame is sent, so the late response can never
+    /// complete the reuse. Entries leave when the late response arrives or
+    /// when the oldest exceeds [`MAX_RETIRED_RESPONSES`].
+    retired: HashMap<u64, usize>,
+    retired_order: VecDeque<u64>,
+    /// Reuse attempts waiting for a retired id to clear, by id and token.
+    retired_cleared: HashMap<u64, Vec<(u64, oneshot::Sender<()>)>>,
     terminal: Option<BridgeError>,
 }
+
+/// Bound on expected late responses kept for timed-out ids. The oldest entry
+/// is evicted once the bound is exceeded, so a bridge that never answers
+/// timed-out requests cannot grow the quarantine without limit.
+const MAX_RETIRED_RESPONSES: usize = 128;
 
 type Pending = Arc<std::sync::Mutex<PendingState>>;
 type PendingGuard<'a> = std::sync::MutexGuard<'a, PendingState>;
@@ -95,12 +111,19 @@ async fn write_bytes(writer: &ClientWriter, bytes: &[u8]) -> Result<(), BridgeEr
 
 /// Removes a pending entry when the owning request future is dropped, and
 /// asks the bridge to cancel the request while it may still be running.
-/// Disarmed on every handled completion path.
+/// Disarmed on every handled completion path. Cancellation is written only
+/// once the request frame has been written in full; a drop before that may
+/// leave a partial frame in the stream, so the session is poisoned instead
+/// of appending a cancellation onto the orphaned prefix. A cancellation
+/// write that fails or times out may likewise leave a partial frame, so it
+/// poisons the session too.
 struct RequestGuard {
     pending: Pending,
     writer: ClientWriter,
     id: u64,
+    waiter_token: u64,
     armed: bool,
+    frame_completed: bool,
 }
 
 impl RequestGuard {
@@ -112,19 +135,34 @@ impl RequestGuard {
 impl Drop for RequestGuard {
     fn drop(&mut self) {
         if let Ok(mut state) = self.pending.lock() {
-            state.waiting.remove(&self.id);
+            remove_own_waiter(&mut state, self.id, self.waiter_token);
+        }
+        if self.armed && !self.frame_completed {
+            fail_pending(&self.pending, &BridgeError::Disconnected);
+            return;
         }
         if self.armed
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let writer = Arc::clone(&self.writer);
+            let pending = Arc::clone(&self.pending);
             let frame = json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": self.id } });
             if let Ok(mut bytes) = serde_json::to_vec(&frame) {
                 bytes.push(b'\n');
                 handle.spawn(async move {
-                    let _ =
-                        tokio::time::timeout(CANCEL_WRITE_TIMEOUT, write_bytes(&writer, &bytes))
-                            .await;
+                    match tokio::time::timeout(CANCEL_WRITE_TIMEOUT, write_bytes(&writer, &bytes))
+                        .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => fail_pending(&pending, &error),
+                        Err(_) => fail_pending(
+                            &pending,
+                            &BridgeError::Timeout {
+                                operation: operation_label("$/cancelRequest"),
+                                timeout: CANCEL_WRITE_TIMEOUT,
+                            },
+                        ),
+                    }
                 });
             }
         }
@@ -180,6 +218,9 @@ impl BridgeClient {
         let (read, write) = tokio::io::split(transport);
         let pending: Pending = Arc::new(std::sync::Mutex::new(PendingState {
             waiting: HashMap::new(),
+            retired: HashMap::new(),
+            retired_order: VecDeque::new(),
+            retired_cleared: HashMap::new(),
             terminal: None,
         }));
         let reader_pending = Arc::clone(&pending);
@@ -621,30 +662,77 @@ impl BridgeClient {
         // One deadline covers writing the frame and waiting for its response.
         let deadline = tokio::time::Instant::now() + self.request_timeout;
         let (sender, receiver) = oneshot::channel();
-        {
-            let mut state = lock_pending(&self.pending)?;
-            if let Some(terminal) = &state.terminal {
-                return Err(terminal.clone());
+        let mut sender = Some(sender);
+        // A retired id may still have its late response in flight, and that
+        // response is indistinguishable from this request's own. Wait until
+        // it has been dropped before registering and sending, bounded by
+        // this request's deadline.
+        let waiter_token = self.next_id();
+        loop {
+            let mut cleared_receiver: Option<oneshot::Receiver<()>> = None;
+            let inserted = {
+                let mut state = lock_pending(&self.pending)?;
+                if let Some(terminal) = &state.terminal {
+                    return Err(terminal.clone());
+                }
+                if state.waiting.contains_key(&id) {
+                    return Err(BridgeError::Protocol(format!(
+                        "duplicate request id {id} is already in use"
+                    )));
+                }
+                if state.retired.get(&id).copied().unwrap_or(0) == 0 {
+                    let sender = sender.take().ok_or_else(|| {
+                        BridgeError::Protocol("waiter not yet inserted".to_owned())
+                    })?;
+                    state.waiting.insert(id, (waiter_token, sender));
+                    true
+                } else {
+                    let (cleared_sender, receiver) = oneshot::channel();
+                    state
+                        .retired_cleared
+                        .entry(id)
+                        .or_default()
+                        .push((waiter_token, cleared_sender));
+                    cleared_receiver = Some(receiver);
+                    false
+                }
+            };
+            if inserted {
+                break;
             }
-            if state.waiting.contains_key(&id) {
-                return Err(BridgeError::Protocol(format!(
-                    "duplicate request id {id} is already in use"
-                )));
+            let cleared_receiver = cleared_receiver
+                .as_mut()
+                .ok_or_else(|| BridgeError::Protocol("waiter registered".to_owned()))?;
+            match tokio::time::timeout_at(deadline, cleared_receiver).await {
+                Ok(_) => {}
+                Err(_) => {
+                    if let Ok(mut state) = lock_pending(&self.pending) {
+                        remove_cleared_waiter(&mut state, id, waiter_token);
+                    }
+                    return Err(BridgeError::Timeout {
+                        operation: operation_label(method),
+                        timeout: self.request_timeout,
+                    });
+                }
             }
-            state.waiting.insert(id, sender);
         }
         let mut guard = RequestGuard {
             pending: Arc::clone(&self.pending),
             writer: Arc::clone(&writer),
             id,
+            waiter_token,
             armed: true,
+            frame_completed: false,
         };
         // A timed-out or failed write can leave a partial frame in the
         // stream, so poison the session instead of writing the next frame
         // onto the orphaned prefix.
         let write_error =
             match tokio::time::timeout_at(deadline, write_bytes(&writer, &bytes)).await {
-                Ok(Ok(())) => None,
+                Ok(Ok(())) => {
+                    guard.frame_completed = true;
+                    None
+                }
                 Ok(Err(error)) => Some(error),
                 Err(_) => Some(BridgeError::Timeout {
                     operation: operation_label(method),
@@ -666,7 +754,13 @@ impl BridgeClient {
                 Err(BridgeError::Disconnected)
             }
             Err(_) => {
-                let _ = tokio::time::timeout(
+                // The outer timeout can drop `write_frame` before its own
+                // timeout handling poisons the session, leaving a partial
+                // cancellation frame in the stream. Poison here, before the
+                // pending entry is retired, so no later frame can be read
+                // onto that prefix. An `Ok(Err(_))` outcome already poisoned
+                // the session inside `write_frame`.
+                match tokio::time::timeout(
                     CANCEL_WRITE_TIMEOUT,
                     self.write_frame(
                         &json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": id } }),
@@ -674,9 +768,19 @@ impl BridgeClient {
                         CANCEL_WRITE_TIMEOUT,
                     ),
                 )
-                .await;
+                .await
+                {
+                    Ok(_) => {}
+                    Err(_) => fail_pending(
+                        &self.pending,
+                        &BridgeError::Timeout {
+                            operation: operation_label("$/cancelRequest"),
+                            timeout: CANCEL_WRITE_TIMEOUT,
+                        },
+                    ),
+                }
                 guard.disarm();
-                self.remove_pending(id);
+                self.retire_pending(id, waiter_token);
                 Err(BridgeError::Timeout {
                     operation: operation_label(method),
                     timeout: self.request_timeout,
@@ -685,9 +789,27 @@ impl BridgeClient {
         }
     }
 
-    fn remove_pending(&self, id: u64) {
-        if let Ok(mut state) = lock_pending(&self.pending) {
-            state.waiting.remove(&id);
+    /// Retires a timed-out id: its own waiter leaves, and one late response
+    /// for the id is expected and will be dropped if it arrives. When the
+    /// own waiter is already gone (its late response was dispatched while
+    /// the cancellation was being written) or the id has been reused, no
+    /// late response is outstanding for this request, so nothing retires.
+    fn retire_pending(&self, id: u64, waiter_token: u64) {
+        let mut cleared = Vec::new();
+        if let Ok(mut state) = lock_pending(&self.pending)
+            && remove_own_waiter(&mut state, id, waiter_token)
+        {
+            *state.retired.entry(id).or_insert(0) += 1;
+            state.retired_order.push_back(id);
+            while state.retired_order.len() > MAX_RETIRED_RESPONSES {
+                let Some(evicted) = state.retired_order.pop_front() else {
+                    break;
+                };
+                cleared.extend(drop_one_retired(&mut state, evicted).1);
+            }
+        }
+        for sender in cleared {
+            let _ = sender.send(());
         }
     }
 
@@ -793,7 +915,23 @@ fn dispatch(
                 "bridge sent a request with id {id} instead of a response"
             )));
         }
-        let sender = lock_pending(pending)?.waiting.remove(&id);
+        let (retired, cleared, sender) = {
+            let mut state = lock_pending(pending)?;
+            let (retired, cleared) = drop_one_retired(&mut state, id);
+            let sender = if retired {
+                None
+            } else {
+                state.waiting.remove(&id).map(|(_, sender)| sender)
+            };
+            (retired, cleared, sender)
+        };
+        for sender in cleared {
+            let _ = sender.send(());
+        }
+        if retired {
+            tracing::debug!(id, "dropping late response for a timed-out request");
+            return Ok(());
+        }
         let Some(sender) = sender else {
             tracing::debug!(id, "dropping bridge response with no waiting request");
             return Ok(());
@@ -880,6 +1018,58 @@ fn response_result(object: &serde_json::Map<String, Value>, id: u64) -> Result<V
     }
 }
 
+/// Consumes one expected late response for `id`, if any. Returns true when
+/// one was consumed. When the last retired count for the id goes, the
+/// returned senders wake reuse attempts waiting for the id to clear. Stale
+/// order entries left behind by a consumed response are harmless: consuming
+/// one later finds no count.
+fn drop_one_retired(state: &mut PendingState, id: u64) -> (bool, Vec<oneshot::Sender<()>>) {
+    let Some(count) = state.retired.get_mut(&id) else {
+        return (false, Vec::new());
+    };
+    if *count == 0 {
+        return (false, Vec::new());
+    }
+    *count -= 1;
+    let exhausted = *count == 0;
+    if exhausted {
+        state.retired.remove(&id);
+    }
+    let cleared = if exhausted {
+        state
+            .retired_cleared
+            .remove(&id)
+            .map(|waiters| waiters.into_iter().map(|(_, sender)| sender).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    (true, cleared)
+}
+
+/// Removes the waiter for `id` only when it is the one registered with
+/// `token`. Returns false when the waiter is already gone or belongs to a
+/// newer request that reused the id, leaving that waiter registered.
+fn remove_own_waiter(state: &mut PendingState, id: u64, token: u64) -> bool {
+    match state.waiting.get(&id) {
+        Some((registered, _)) if *registered == token => {
+            state.waiting.remove(&id);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn remove_cleared_waiter(state: &mut PendingState, id: u64, token: u64) {
+    let Some(waiters) = state.retired_cleared.get_mut(&id) else {
+        return;
+    };
+    waiters.retain(|(registered, _)| *registered != token);
+    if waiters.is_empty() {
+        state.retired_cleared.remove(&id);
+    }
+}
+
 fn lock_pending(pending: &Pending) -> Result<PendingGuard<'_>, BridgeError> {
     pending
         .lock()
@@ -900,8 +1090,15 @@ fn fail_pending(pending: &Pending, error: &BridgeError) {
         state.terminal = Some(error.clone());
     }
     if let Some(terminal) = state.terminal.clone() {
-        for (_, sender) in state.waiting.drain() {
+        for (_, (_, sender)) in state.waiting.drain() {
             let _ = sender.send(Err(terminal.clone()));
+        }
+        // Reuse attempts waiting for a retired id to clear must wake too:
+        // their wait loop rechecks the terminal error and returns it.
+        for (_, waiters) in state.retired_cleared.drain() {
+            for (_, sender) in waiters {
+                let _ = sender.send(());
+            }
         }
     }
 }

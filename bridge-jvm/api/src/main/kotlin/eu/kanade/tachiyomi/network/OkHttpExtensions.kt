@@ -8,7 +8,7 @@ import okhttp3.Callback
 import okhttp3.Response
 import rx.Observable
 import java.io.IOException
-import kotlin.coroutines.resume
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resumeWithException
 
 /** Emits the response of a call on subscription, cloning the call per subscriber. */
@@ -16,18 +16,22 @@ fun Call.asObservable(): Observable<Response> =
     Observable.create(
         { emitter ->
             val call = clone()
-            val cancelled =
-                java.util.concurrent.atomic
-                    .AtomicBoolean(false)
+            val cancelled = AtomicBoolean(false)
+            val delivered = AtomicBoolean(false)
             emitter.setCancellation {
                 cancelled.set(true)
-                call.cancel()
+                if (!delivered.get()) {
+                    call.cancel()
+                }
             }
             try {
                 val response = call.execute()
+                delivered.set(true)
                 if (!cancelled.get()) {
                     emitter.onNext(response)
                     emitter.onCompleted()
+                } else {
+                    response.close()
                 }
             } catch (error: Exception) {
                 if (!cancelled.get()) {
@@ -67,7 +71,9 @@ suspend fun Call.await(): Response =
                     response: Response,
                 ) {
                     if (continuation.isActive) {
-                        continuation.resume(response)
+                        continuation.resume(response) { _, resourceToClose, _ ->
+                            resourceToClose.close()
+                        }
                     } else {
                         response.close()
                     }

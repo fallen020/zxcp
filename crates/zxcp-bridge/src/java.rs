@@ -15,7 +15,7 @@ use std::{
 
 use tokio::{io::AsyncReadExt, process::Command};
 
-use crate::jre::managed_java_path;
+use crate::{jre::managed_java_path, process::kill_tree};
 
 /// The lowest Java version the CLI can use.
 pub const MIN_JAVA_MAJOR: u32 = 21;
@@ -161,39 +161,63 @@ impl VersionProbe for CommandProbe {
     async fn version(&self, java: &Path) -> Result<String, JavaError> {
         let path = java.to_path_buf();
         let probe_path = path.clone();
+        let mut command = Command::new(&probe_path);
+        // Own process group, so a timed-out wrapper cannot orphan the
+        // real java as a grandchild (see kill_tree in process.rs).
+        // Descendants that setsid themselves are out of scope.
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| JavaError::ProbeFailed {
+                path: probe_path.clone(),
+                message: error.to_string(),
+            })?;
+        let Some(stdout) = child.stdout.take() else {
+            kill_tree(&mut child).await;
+            return Err(JavaError::ProbeFailed {
+                path: probe_path.clone(),
+                message: "could not capture version output".to_owned(),
+            });
+        };
+        let Some(stderr) = child.stderr.take() else {
+            kill_tree(&mut child).await;
+            return Err(JavaError::ProbeFailed {
+                path: probe_path.clone(),
+                message: "could not capture version output".to_owned(),
+            });
+        };
+        let child_ref = &mut child;
         let run = async move {
-            let mut child = Command::new(&probe_path)
-                .arg("-version")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|error| JavaError::ProbeFailed {
-                    path: probe_path.clone(),
-                    message: error.to_string(),
-                })?;
-            let stdout = child.stdout.take().ok_or_else(|| JavaError::ProbeFailed {
-                path: probe_path.clone(),
-                message: "could not capture version output".to_owned(),
-            })?;
-            let stderr = child.stderr.take().ok_or_else(|| JavaError::ProbeFailed {
-                path: probe_path.clone(),
-                message: "could not capture version output".to_owned(),
-            })?;
             let (out, err) = tokio::try_join!(
                 read_capped(stdout, &probe_path),
                 read_capped(stderr, &probe_path),
             )?;
-            let status = child.wait().await.map_err(|error| JavaError::ProbeFailed {
-                path: probe_path.clone(),
-                message: error.to_string(),
-            })?;
+            let status = child_ref
+                .wait()
+                .await
+                .map_err(|error| JavaError::ProbeFailed {
+                    path: probe_path.clone(),
+                    message: error.to_string(),
+                })?;
             Ok::<_, JavaError>((status, out, err))
         };
         let (status, stdout, stderr) = match tokio::time::timeout(self.timeout, run).await {
-            Ok(result) => result?,
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                // The probe is abandoning a child that may still be
+                // running under a wrapper; kill the tree, not only the
+                // wrapper, before reporting the failure.
+                kill_tree(&mut child).await;
+                return Err(error);
+            }
             Err(_) => {
+                kill_tree(&mut child).await;
                 return Err(JavaError::Timeout {
                     path,
                     timeout: self.timeout,
@@ -203,8 +227,9 @@ impl VersionProbe for CommandProbe {
         let mut text = String::from_utf8_lossy(&stderr.head).into_owned();
         text.push_str(&String::from_utf8_lossy(&stdout.head));
         if !status.success() {
-            let mut detail = String::from_utf8_lossy(&stderr.tail).into_owned();
-            detail.push_str(&String::from_utf8_lossy(&stdout.tail));
+            // Stderr goes last so the tail window keeps it even when stdout is long.
+            let mut detail = String::from_utf8_lossy(&stdout.tail).into_owned();
+            detail.push_str(&String::from_utf8_lossy(&stderr.tail));
             let detail: String = detail
                 .trim()
                 .chars()

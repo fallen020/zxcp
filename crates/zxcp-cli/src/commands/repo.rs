@@ -157,11 +157,7 @@ fn index_diff(
 
 enum RefreshResult {
     Updated(RepositoryDiff),
-    KeyChanged {
-        index: zxcp_ext::index::Index,
-        old: Vec<ExtensionRecord>,
-        old_sources: Vec<SourceRecord>,
-    },
+    KeyChanged { index: zxcp_ext::index::Index },
 }
 
 fn refresh_repository(
@@ -169,37 +165,33 @@ fn refresh_repository(
     repository: &zxcp_ext::Repository,
 ) -> Result<RefreshResult, zxcp_ext::Error> {
     let mut store = Store::open(database)?;
-    let old = store.list_indexed_by_repository(&repository.index_url)?;
-    let old_sources = store.list_sources(&repository.index_url)?;
     // The pinned key is checked from the index alone, before the separately
-    // published extension list is fetched.
+    // published extension list is fetched. The fetch runs outside any lock;
+    // the rows this refresh replaces are captured inside the apply
+    // transaction below, so the diff is computed against them after commit.
     let index = load_index(&repository.index_url)?;
     if index.signing_key != repository.signing_key {
-        return Ok(RefreshResult::KeyChanged {
-            index,
-            old,
-            old_sources,
-        });
+        return Ok(RefreshResult::KeyChanged { index });
     }
     let loaded = finish_loading_repository(&repository.index_url, index)?;
     let sources = loaded.sources();
-    let diff = index_diff(
-        repository,
-        &old,
-        &old_sources,
-        &loaded.extensions,
-        &sources,
-        false,
-    );
     let records: Vec<ExtensionRecord> = loaded.extensions.iter().map(Into::into).collect();
     // Compare-and-set on the pin read for this refresh: a repository removed
     // or re-pinned during the fetch is not recreated or overwritten.
-    store.replace_repository_if_current(
+    let replaced = store.replace_repository_if_current_capturing_replaced(
         &loaded.repository,
         &sources,
         &records,
         &repository.signing_key,
     )?;
+    let diff = index_diff(
+        repository,
+        &replaced.extensions,
+        &replaced.sources,
+        &loaded.extensions,
+        &sources,
+        false,
+    );
     Ok(RefreshResult::Updated(diff))
 }
 
@@ -207,40 +199,36 @@ fn finish_key_change(
     database: &Path,
     repository: &zxcp_ext::Repository,
     index: zxcp_ext::index::Index,
-    old: &[ExtensionRecord],
-    old_sources: &[SourceRecord],
     expected_pin: &str,
 ) -> Result<RepositoryDiff, zxcp_ext::Error> {
     let loaded = finish_loading_repository(&repository.index_url, index)?;
-    let diff = index_diff(
-        repository,
-        old,
-        old_sources,
-        &loaded.extensions,
-        &loaded.sources(),
-        false,
-    );
-    accept_repository(database, &loaded, diff, expected_pin)
+    accept_repository(database, repository, &loaded, expected_pin)
 }
 
 fn accept_repository(
     database: &Path,
+    repository: &zxcp_ext::Repository,
     loaded: &LoadedRepository,
-    mut diff: RepositoryDiff,
     expected_pin: &str,
 ) -> Result<RepositoryDiff, zxcp_ext::Error> {
     let mut store = Store::open(database)?;
     let sources = loaded.sources();
     let records: Vec<ExtensionRecord> = loaded.extensions.iter().map(Into::into).collect();
-    diff.signing_key_accepted = true;
-    store.confirm_key_and_store(
+    let replaced = store.confirm_key_and_store_capturing_replaced(
         &loaded.repository,
         &sources,
         &records,
         &loaded.repository.signing_key,
         expected_pin,
     )?;
-    Ok(diff)
+    Ok(index_diff(
+        repository,
+        &replaced.extensions,
+        &replaced.sources,
+        &loaded.extensions,
+        &sources,
+        true,
+    ))
 }
 
 fn repository_diff_json(diff: &RepositoryDiff) -> Value {
@@ -270,25 +258,37 @@ fn repository_diff_human(diff: &RepositoryDiff) -> String {
     )
 }
 
-/// Records one repository failure. A trust failure outranks a general
-/// failure already recorded, so the reported condition does not depend on
-/// repository order. A replaced failure is kept as a human line.
+/// Records one repository failure with its index URL. A trust failure
+/// outranks a general failure already recorded, so the reported condition
+/// does not depend on repository order. A replaced failure is kept as a
+/// human line.
 fn record_update_failure(
     failure: &mut Option<(String, Failure, Value)>,
+    failed: &mut Vec<Value>,
     human: &mut Vec<String>,
+    repository: &zxcp_ext::Repository,
     condition: Failure,
     message: String,
     details: Value,
-    line: String,
 ) {
     fn rank(condition: &Failure) -> u8 {
         u8::from(*condition == Failure::TrustConfirmationRequired)
     }
+    let line = format!(
+        "{} ({}): {message}",
+        escape_terminal(&repository.name),
+        repository.index_url
+    );
+    failed.push(json!({
+        "name": repository.name,
+        "indexUrl": repository.index_url,
+        "message": message,
+    }));
     match failure {
-        None => *failure = Some((message, condition, details)),
+        None => *failure = Some((line, condition, details)),
         Some((old_message, existing, _)) if rank(&condition) > rank(existing) => {
             human.push(std::mem::take(old_message));
-            *failure = Some((message, condition, details));
+            *failure = Some((line, condition, details));
         }
         Some(_) => human.push(line),
     }
@@ -324,6 +324,7 @@ pub(crate) async fn run_repo_update(
 
     let mut results = Vec::new();
     let mut human = Vec::new();
+    let mut failed = Vec::new();
     let mut failure: Option<(String, Failure, Value)> = None;
 
     for repository in repositories {
@@ -338,11 +339,7 @@ pub(crate) async fn run_repo_update(
                 human.push(repository_diff_human(&diff));
                 results.push(repository_diff_json(&diff));
             }
-            Ok(Ok(RefreshResult::KeyChanged {
-                index,
-                old,
-                old_sources,
-            })) => {
+            Ok(Ok(RefreshResult::KeyChanged { index })) => {
                 let error = fingerprint_changed(&repository.signing_key, &index.signing_key);
                 let details = trust_details(&error);
                 let accepted = identity_confirmed(&error, yes, stderr, confirmation).await;
@@ -355,8 +352,6 @@ pub(crate) async fn run_repo_update(
                             &accept_database,
                             &accept_repository_row,
                             index,
-                            &old,
-                            &old_sources,
                             &expected_pin,
                         )
                     })
@@ -375,35 +370,35 @@ pub(crate) async fn run_repo_update(
                             };
                             record_update_failure(
                                 &mut failure,
+                                &mut failed,
                                 &mut human,
+                                &repository,
                                 condition,
                                 error.to_string(),
                                 details,
-                                format!("{}: {error}", escape_terminal(&repository.name)),
                             );
                         }
                         Err(error) => {
                             record_update_failure(
                                 &mut failure,
+                                &mut failed,
                                 &mut human,
+                                &repository,
                                 Failure::Error,
                                 error.to_string(),
                                 json!({}),
-                                format!("{}: {error}", escape_terminal(&repository.name)),
                             );
                         }
                     }
                 } else {
                     record_update_failure(
                         &mut failure,
+                        &mut failed,
                         &mut human,
+                        &repository,
                         Failure::TrustConfirmationRequired,
                         error.to_string(),
                         details,
-                        format!(
-                            "{}: confirmation required",
-                            escape_terminal(&repository.name)
-                        ),
                     );
                 }
             }
@@ -422,21 +417,23 @@ pub(crate) async fn run_repo_update(
                 }
                 record_update_failure(
                     &mut failure,
+                    &mut failed,
                     &mut human,
+                    &repository,
                     condition,
                     error.to_string(),
                     details,
-                    format!("{}: {error}", escape_terminal(&repository.name)),
                 );
             }
             Err(error) => {
                 record_update_failure(
                     &mut failure,
+                    &mut failed,
                     &mut human,
+                    &repository,
                     Failure::Error,
                     error.to_string(),
                     json!({}),
-                    format!("{}: {error}", escape_terminal(&repository.name)),
                 );
             }
         }
@@ -446,6 +443,7 @@ pub(crate) async fn run_repo_update(
         if let Value::Object(map) = &mut details {
             map.entry("repositories".to_owned())
                 .or_insert_with(|| json!(results));
+            map.insert("failedRepositories".to_owned(), json!(failed));
         }
         for line in &human {
             let _ = writeln!(stderr, "{line}");
@@ -639,10 +637,10 @@ pub(crate) async fn run_repo_remove(
         }
     }
     let remove_database = database.clone();
-    let remove_url = target.index_url.clone();
+    let inspected = target.clone();
     match tokio::task::spawn_blocking(move || {
         let store = Store::open(&remove_database)?;
-        store.remove_repository_by_index_url(&remove_url)
+        store.remove_repository_if_unchanged(&inspected)
     })
     .await
     {
@@ -745,7 +743,7 @@ pub(crate) async fn run_repo_add(
         let extensions: Vec<ExtensionRecord> = loaded.extensions.iter().map(Into::into).collect();
         let mut store = Store::open(&store_database)?;
         if let Some(pin) = &confirm_pin {
-            store.confirm_key_and_store(
+            store.confirm_key_and_store_capturing_replaced(
                 &loaded.repository,
                 &sources,
                 &extensions,

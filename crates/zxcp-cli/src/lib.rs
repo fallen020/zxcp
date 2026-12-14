@@ -40,7 +40,7 @@ pub async fn run(cli: Cli) -> i32 {
 ///
 /// Bridge failures are reported on stderr and mapped to exit code 5.
 pub async fn run_with(cli: Cli, factory: SpawnTransport) -> i32 {
-    cli::run_with_impl(cli, factory).await
+    cli::run_with_impl(cli, factory, None).await
 }
 
 /// Runs the selected command and writes its output to the supplied streams.
@@ -55,5 +55,5 @@ pub async fn run_with_streams(
     stderr: &mut (dyn Write + Send),
     confirmation: Confirmation,
 ) -> i32 {
-    cli::run_with_streams_impl(cli, factory, stdout, stderr, confirmation).await
+    cli::run_with_streams_impl(cli, factory, stdout, stderr, confirmation, None).await
 }

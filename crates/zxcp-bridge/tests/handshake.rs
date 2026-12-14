@@ -5,9 +5,23 @@
 mod common;
 
 use common::{Behavior, factory};
-use serde_json::json;
-use tokio::sync::mpsc;
-use zxcp_bridge::{BRIDGE_REQUEST_TIMEOUT, BridgeClient, BridgeError, BridgeSession};
+use std::{
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+};
+
+use serde_json::{Value, json};
+use tokio::{
+    io::{
+        AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, DuplexStream, ReadBuf,
+        duplex,
+    },
+    sync::{mpsc, oneshot},
+};
+use zxcp_bridge::{
+    BRIDGE_REQUEST_TIMEOUT, BoxedTransport, BridgeClient, BridgeError, BridgeSession,
+};
 
 #[tokio::test]
 async fn initialize_sends_the_zxcp_protocol_version() {
@@ -357,24 +371,61 @@ async fn a_protocol_range_error_code_fails_as_a_protocol_error() {
 
 #[tokio::test]
 async fn a_duplicate_request_id_is_rejected_without_displacing_the_waiter() {
-    let (requests, mut received) = mpsc::unbounded_channel();
-    let mut make_transport = factory(vec![Behavior::Handshake {
-        protocol_version: 1,
-        bridge_version: "0.1.0".to_owned(),
-        extension_lib_versions: vec![6],
-        notify: false,
-        requests: Some(requests),
-    }]);
-    let transport = make_transport().await.expect("transport spawns");
-    let client = std::sync::Arc::new(BridgeClient::new(transport, None));
-    let first_client = std::sync::Arc::clone(&client);
+    // Scripted bridge: hold the original request's response until the test
+    // releases it, then answer with the original's own distinct result.
+    let (client_side, bridge_side) = duplex(64 * 1024);
+    let (first_seen_tx, mut first_seen_rx) = mpsc::unbounded_channel::<()>();
+    let (answer_tx, mut answer_rx) = mpsc::unbounded_channel::<()>();
+    tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(bridge_side);
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let method = message["method"].as_str().unwrap_or_default().to_owned();
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            if method == "initialize" {
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": 1,
+                        "bridgeVersion": "0.1.0",
+                        "extensionLibVersions": [6],
+                    },
+                });
+                let mut bytes = serde_json::to_vec(&frame).expect("serialize handshake");
+                bytes.push(b'\n');
+                let _ = write.write_all(&bytes).await;
+                let _ = write.flush().await;
+            } else if method == "slow.request" {
+                let _ = first_seen_tx.send(());
+                if answer_rx.recv().await.is_none() {
+                    break;
+                }
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "attempt": 1 },
+                });
+                let mut bytes = serde_json::to_vec(&frame).expect("serialize scripted response");
+                bytes.push(b'\n');
+                let _ = write.write_all(&bytes).await;
+                let _ = write.flush().await;
+            }
+        }
+    });
+
+    let transport: BoxedTransport = Box::new(client_side) as BoxedTransport;
+    let client = Arc::new(BridgeClient::new(transport, None));
+    let first_client = Arc::clone(&client);
     let first = tokio::spawn(async move {
         first_client
             .request_with_id(9, "slow.request", json!({}))
             .await
     });
-    let sent = received.recv().await.expect("first request was sent");
-    assert_eq!(sent["id"], json!(9));
+    first_seen_rx.recv().await.expect("first request was sent");
 
     let error = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -388,7 +439,20 @@ async fn a_duplicate_request_id_is_rejected_without_displacing_the_waiter() {
         matches!(error, BridgeError::Protocol(ref message) if message.contains("duplicate")),
         "error: {error}"
     );
-    first.abort();
+
+    // The rejected duplicate must not displace the original waiter:
+    // releasing the bridge response still completes it with its own result.
+    let _ = answer_tx.send(());
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+        .await
+        .expect("original waiter settled instead of hanging")
+        .expect("original waiter task finishes")
+        .expect("original waiter receives its response");
+    assert_eq!(
+        result,
+        json!({ "attempt": 1 }),
+        "original waiter got a response that is not its own"
+    );
 }
 
 #[tokio::test]
@@ -415,7 +479,12 @@ async fn dropping_a_request_future_removes_its_pending_entry_and_cancels() {
     assert_eq!(sent["id"], json!(9));
 
     first.abort();
-    let _ = first.await;
+    // An aborted request settles as a cancelled task, not as a timed-out
+    // request: a timeout would complete the task with that error instead.
+    let join_error = first
+        .await
+        .expect_err("aborted request does not settle with a result");
+    assert!(join_error.is_cancelled(), "error: {join_error}");
 
     let cancel = tokio::time::timeout(std::time::Duration::from_secs(5), received.recv())
         .await
@@ -424,13 +493,29 @@ async fn dropping_a_request_future_removes_its_pending_entry_and_cancels() {
     assert_eq!(cancel["method"], json!("$/cancelRequest"));
     assert_eq!(cancel["params"]["id"], json!(9));
 
-    // The same id can be registered again: the dropped future left no entry.
-    let error = request_client
-        .request_with_id(9, "slow.request", json!({}))
+    // The same id can be registered again: the dropped future left no entry
+    // and did not retire the id the way a timeout does, so the retry frame
+    // is sent instead of being held for a late response that never comes.
+    let retry_client = std::sync::Arc::clone(&request_client);
+    let retry = tokio::spawn(async move {
+        retry_client
+            .request_with_id(9, "slow.request", json!({}))
+            .await
+    });
+    let retry_sent = tokio::time::timeout(std::time::Duration::from_secs(5), received.recv())
         .await
+        .expect("retry frame was sent instead of hanging")
+        .expect("retry frame present");
+    assert_eq!(retry_sent["id"], json!(9));
+    assert_eq!(retry_sent["method"], json!("slow.request"));
+
+    let error = retry
+        .await
+        .expect("retry task finishes")
         .expect_err("the bridge never answers, so the retry times out");
     assert!(
-        matches!(error, BridgeError::Timeout { .. }),
+        matches!(&error, BridgeError::Timeout { operation, timeout }
+            if operation == "slow.request" && *timeout == std::time::Duration::from_millis(250)),
         "error: {error}"
     );
 }
@@ -470,33 +555,882 @@ async fn a_late_response_after_timeout_does_not_block_id_reuse() {
     );
 
     // Reuse the same id while the bridge still holds its late response. The
-    // reuse is only possible if the timed-out entry was removed; the bridge
-    // reports seeing the reused request before its late response is sent.
+    // reuse waits for the late response to be dropped before its frame is
+    // sent, so releasing it lets the reuse proceed and be answered with its
+    // own result.
     let second_client = Arc::clone(&client);
     let second = tokio::spawn(async move {
         second_client
             .request_with_id(77, "slow.request", json!({}))
             .await
     });
-    // The timeout arm's cancel notification reaches the channel first;
-    // skip it and wait for the reused request itself.
-    let reused = loop {
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(30), received.recv())
-            .await
-            .expect("reused request reached the bridge")
-            .expect("reused request frame present");
-        if frame["method"] == json!("slow.request") {
-            break frame;
-        }
-    };
-    assert_eq!(reused["id"], json!(77));
 
     release.notify_waiters();
     let result = second
         .await
         .expect("second request task finishes")
         .expect("second request succeeds after the late response");
-    assert!(result.is_object(), "result: {result}");
+    assert_eq!(result, json!({ "ok": true }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_response_after_timeout_cannot_complete_a_reused_id() {
+    use std::sync::Arc;
+
+    // Scripted bridge: hold the first attempt's response until the test
+    // releases it, then answer the retry with its own response. The retry's
+    // response is never sent before the late one, so the retry cannot pass
+    // by its own response merely beating the late response to the client.
+    let (client_side, bridge_side) = duplex(64 * 1024);
+    let (first_seen_tx, mut first_seen_rx) = mpsc::unbounded_channel();
+    let (late_tx, mut late_rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(bridge_side);
+        let mut lines = BufReader::new(read).lines();
+        let mut slow_requests = 0_u32;
+        let mut awaiting_late = false;
+        let mut late_sent = false;
+        let mut pending_retry: Option<serde_json::Value> = None;
+        loop {
+            tokio::select! {
+                line = lines.next_line() => {
+                    let Ok(Some(line)) = line else { break };
+                    let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        continue;
+                    };
+                    let method = message["method"].as_str().unwrap_or_default().to_owned();
+                    let id = message.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                    if method == "initialize" {
+                        let frame = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "bridgeVersion": "0.1.0",
+                                "extensionLibVersions": [6],
+                            },
+                        });
+                        let mut bytes = serde_json::to_vec(&frame).expect("serialize handshake");
+                        bytes.push(b'\n');
+                        let _ = write.write_all(&bytes).await;
+                        let _ = write.flush().await;
+                    } else if method == "slow.request" {
+                        slow_requests += 1;
+                        if slow_requests == 1 {
+                            awaiting_late = true;
+                            let _ = first_seen_tx.send(());
+                            continue;
+                        }
+                        if !late_sent {
+                            pending_retry = Some(id);
+                            continue;
+                        }
+                        let frame = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "attempt": 2 },
+                        });
+                        let mut bytes =
+                            serde_json::to_vec(&frame).expect("serialize scripted response");
+                        bytes.push(b'\n');
+                        let _ = write.write_all(&bytes).await;
+                        let _ = write.flush().await;
+                    }
+                }
+                released = late_rx.recv(), if awaiting_late => {
+                    if released.is_none() {
+                        break;
+                    }
+                    awaiting_late = false;
+                    let frame = json!({
+                        "jsonrpc": "2.0",
+                        "id": 77,
+                        "result": { "attempt": 1 },
+                    });
+                    let mut bytes =
+                        serde_json::to_vec(&frame).expect("serialize scripted response");
+                    bytes.push(b'\n');
+                    let _ = write.write_all(&bytes).await;
+                    let _ = write.flush().await;
+                    late_sent = true;
+                    if let Some(retry_id) = pending_retry.take() {
+                        let frame = json!({
+                            "jsonrpc": "2.0",
+                            "id": retry_id,
+                            "result": { "attempt": 2 },
+                        });
+                        let mut bytes =
+                            serde_json::to_vec(&frame).expect("serialize scripted response");
+                        bytes.push(b'\n');
+                        let _ = write.write_all(&bytes).await;
+                        let _ = write.flush().await;
+                    }
+                }
+            }
+        }
+    });
+
+    let transport: BoxedTransport = Box::new(client_side) as BoxedTransport;
+    let mut client = BridgeClient::new(transport, None);
+    client.initialize().await.expect("handshake succeeds");
+    let client = Arc::new(client);
+
+    let first_client = Arc::clone(&client);
+    let first = tokio::spawn(async move {
+        first_client
+            .request_with_id(77, "slow.request", json!({}))
+            .await
+    });
+    first_seen_rx
+        .recv()
+        .await
+        .expect("first request reached the bridge");
+
+    tokio::time::advance(BRIDGE_REQUEST_TIMEOUT + std::time::Duration::from_secs(1)).await;
+    let error = first
+        .await
+        .expect("first request task finishes")
+        .expect_err("first request times out");
+    assert!(
+        matches!(error, BridgeError::Timeout { .. }),
+        "error: {error}"
+    );
+
+    // Retry with the same explicit id, then let the bridge send the first
+    // attempt's late response (attempt 1). The retry must still receive its
+    // own response (attempt 2).
+    let second_client = Arc::clone(&client);
+    let second = tokio::spawn(async move {
+        second_client
+            .request_with_id(77, "slow.request", json!({}))
+            .await
+    });
+    let _ = late_tx.send(());
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), second)
+        .await
+        .expect("retry settles instead of hanging")
+        .expect("retry task finishes")
+        .expect("retry succeeds with its own response");
+
+    assert_eq!(
+        result,
+        json!({ "attempt": 2 }),
+        "retry got the first attempt's late response instead of its own"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retired_id_reuse_wakes_with_the_disconnect_error() {
+    let (client_side, bridge_side) = duplex(64 * 1024);
+    let (first_seen_tx, mut first_seen_rx) = mpsc::unbounded_channel::<()>();
+    let (disconnect_tx, mut disconnect_rx) = mpsc::unbounded_channel::<()>();
+    tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(bridge_side);
+        let mut lines = BufReader::new(read).lines();
+        let mut held = false;
+        loop {
+            tokio::select! {
+                line = lines.next_line() => {
+                    let Ok(Some(line)) = line else { break };
+                    let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let method = message["method"].as_str().unwrap_or_default();
+                    let id = message.get("id").cloned().unwrap_or(Value::Null);
+                    if method == "initialize" {
+                        let frame = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "bridgeVersion": "0.1.0",
+                                "extensionLibVersions": [6],
+                            },
+                        });
+                        let mut bytes =
+                            serde_json::to_vec(&frame).expect("serialize handshake");
+                        bytes.push(b'\n');
+                        let _ = write.write_all(&bytes).await;
+                        let _ = write.flush().await;
+                    } else if method == "slow.request" && !held {
+                        held = true;
+                        let _ = first_seen_tx.send(());
+                    }
+                }
+                released = disconnect_rx.recv() => {
+                    if released.is_none() {
+                        break;
+                    }
+                    break;
+                }
+            }
+        }
+    });
+
+    let transport: BoxedTransport = Box::new(client_side) as BoxedTransport;
+    let mut client = BridgeClient::new(transport, None);
+    client.initialize().await.expect("handshake succeeds");
+    let client = Arc::new(client);
+
+    let first_client = Arc::clone(&client);
+    let first = tokio::spawn(async move {
+        first_client
+            .request_with_id(77, "slow.request", json!({}))
+            .await
+    });
+    first_seen_rx
+        .recv()
+        .await
+        .expect("first request reached the bridge");
+
+    tokio::time::advance(BRIDGE_REQUEST_TIMEOUT + std::time::Duration::from_secs(1)).await;
+    let error = first
+        .await
+        .expect("first request task finishes")
+        .expect_err("first request times out");
+    assert!(
+        matches!(error, BridgeError::Timeout { .. }),
+        "error: {error}"
+    );
+
+    // Reuse the retired id: the reuse waits for the late response. Dropping
+    // the bridge side must wake it with the disconnect error promptly, not
+    // leave it waiting out its own deadline.
+    let second_client = Arc::clone(&client);
+    let second = tokio::spawn(async move {
+        second_client
+            .request_with_id(77, "slow.request", json!({}))
+            .await
+    });
+    let _ = disconnect_tx.send(());
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+        .await
+        .expect("reuse settles promptly instead of hanging to its deadline")
+        .expect("reuse task finishes")
+        .expect_err("reuse fails after the disconnect");
+    assert!(matches!(error, BridgeError::Disconnected), "error: {error}");
+}
+
+/// Captured state for [`InterruptedWriteTransport`].
+struct InterruptedWriteState {
+    captured: Vec<u8>,
+    armed: bool,
+    stalled: bool,
+    released: bool,
+    waker: Option<std::task::Waker>,
+    partial_tx: Option<oneshot::Sender<()>>,
+}
+
+/// A transport that, once armed, accepts only the first bytes of the next
+/// write and then stays pending until released, leaving a partial frame in
+/// the stream. Every accepted byte is captured for assertions.
+struct InterruptedWriteTransport {
+    inner: tokio::io::DuplexStream,
+    state: Arc<Mutex<InterruptedWriteState>>,
+}
+
+fn release_stalled_write(state: &Arc<Mutex<InterruptedWriteState>>) {
+    let waker = {
+        let mut state = state.lock().expect("interrupted-write state poisoned");
+        state.released = true;
+        state.waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
+impl AsyncRead for InterruptedWriteTransport {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for InterruptedWriteTransport {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let mut state = this.state.lock().expect("interrupted-write state poisoned");
+        if state.armed && !state.stalled && !state.released {
+            let take = 8.min(buf.len());
+            return match Pin::new(&mut this.inner).poll_write(cx, &buf[..take]) {
+                Poll::Ready(Ok(written)) => {
+                    state.captured.extend_from_slice(&buf[..written]);
+                    state.stalled = true;
+                    if let Some(partial_tx) = state.partial_tx.take() {
+                        let _ = partial_tx.send(());
+                    }
+                    Poll::Ready(Ok(written))
+                }
+                other => other,
+            };
+        }
+        if state.stalled && !state.released {
+            state.waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(written)) => {
+                state.captured.extend_from_slice(&buf[..written]);
+                Poll::Ready(Ok(written))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_request_during_its_frame_write_appends_no_cancellation() {
+    let (client_side, bridge_side) = duplex(64 * 1024);
+    let state = Arc::new(Mutex::new(InterruptedWriteState {
+        captured: Vec::new(),
+        armed: false,
+        stalled: false,
+        released: false,
+        waker: None,
+        partial_tx: None,
+    }));
+    let transport = InterruptedWriteTransport {
+        inner: client_side,
+        state: Arc::clone(&state),
+    };
+    let (other_seen_tx, mut other_seen_rx) = mpsc::unbounded_channel::<()>();
+    tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(bridge_side);
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "id": serde_json::Value::Null,
+                    "error": {"code": -32700, "message": "parse error"},
+                });
+                let mut bytes = serde_json::to_vec(&frame).expect("serialize parse error");
+                bytes.push(b'\n');
+                let _ = write.write_all(&bytes).await;
+                let _ = write.flush().await;
+                continue;
+            };
+            if message.get("method").and_then(Value::as_str) == Some("initialize") {
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "id": message.get("id").cloned().unwrap_or(Value::Null),
+                    "result": {
+                        "protocolVersion": 1,
+                        "bridgeVersion": "0.1.0",
+                        "extensionLibVersions": [6],
+                    },
+                });
+                let mut bytes = serde_json::to_vec(&frame).expect("serialize handshake");
+                bytes.push(b'\n');
+                let _ = write.write_all(&bytes).await;
+                let _ = write.flush().await;
+            } else if message.get("id").and_then(Value::as_u64) == Some(41) {
+                let _ = other_seen_tx.send(());
+            }
+        }
+    });
+
+    let transport: BoxedTransport = Box::new(transport) as BoxedTransport;
+    let mut client = BridgeClient::new(transport, None);
+    client.initialize().await.expect("handshake succeeds");
+    let client = Arc::new(client);
+
+    // Another request whose frame completed and that waits for a response
+    // the bridge never sends.
+    let other_client = Arc::clone(&client);
+    let other = tokio::spawn(async move {
+        other_client
+            .request_with_id(41, "other.request", json!({}))
+            .await
+    });
+    other_seen_rx
+        .recv()
+        .await
+        .expect("other request reached the bridge");
+    let captured_after_other = state
+        .lock()
+        .expect("interrupted-write state poisoned")
+        .captured
+        .len();
+
+    let expected_frame =
+        json!({ "jsonrpc": "2.0", "id": 42, "method": "slow.request", "params": {} });
+    let mut expected_bytes = serde_json::to_vec(&expected_frame).expect("serialize request");
+    expected_bytes.push(b'\n');
+
+    let (partial_tx, partial_rx) = oneshot::channel();
+    {
+        let mut state = state.lock().expect("interrupted-write state poisoned");
+        state.armed = true;
+        state.partial_tx = Some(partial_tx);
+    }
+    let interrupted_client = Arc::clone(&client);
+    let interrupted = tokio::spawn(async move {
+        interrupted_client
+            .request_with_id(42, "slow.request", json!({}))
+            .await
+    });
+    partial_rx.await.expect("partial frame was written");
+
+    interrupted.abort();
+    let _ = interrupted.await;
+    release_stalled_write(&state);
+
+    let other_error = tokio::time::timeout(std::time::Duration::from_secs(5), other)
+        .await
+        .expect("other request settled instead of hanging")
+        .expect("other request task finishes")
+        .expect_err("other request fails through the poisoned session");
+    assert!(
+        matches!(other_error, BridgeError::Disconnected),
+        "error: {other_error}"
+    );
+
+    let captured = state
+        .lock()
+        .expect("interrupted-write state poisoned")
+        .captured
+        .clone();
+    assert_eq!(
+        &captured[captured_after_other..],
+        &expected_bytes[..8],
+        "no cancellation may be appended after the interrupted prefix"
+    );
+}
+
+#[tokio::test]
+async fn timed_out_cleanup_does_not_evict_a_reused_waiter() {
+    // Scripted bridge: hold the first attempt's response, then on release
+    // send it followed by a notification (the notification proves the
+    // client reader already dispatched the late response). The retry with
+    // the same id is answered with its own response.
+    let (client_side, bridge_side) = duplex(64 * 1024);
+    let (first_seen_tx, mut first_seen_rx) = mpsc::unbounded_channel::<()>();
+    let (late_tx, mut late_rx) = mpsc::unbounded_channel::<()>();
+    tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(bridge_side);
+        let mut lines = BufReader::new(read).lines();
+        let mut slow_requests = 0_u32;
+        let mut awaiting_late = false;
+        let mut first_id = Value::Null;
+        loop {
+            tokio::select! {
+                line = lines.next_line() => {
+                    let Ok(Some(line)) = line else { break };
+                    let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        continue;
+                    };
+                    let method = message["method"].as_str().unwrap_or_default().to_owned();
+                    let id = message.get("id").cloned().unwrap_or(Value::Null);
+                    if method == "initialize" {
+                        let frame = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "bridgeVersion": "0.1.0",
+                                "extensionLibVersions": [6],
+                            },
+                        });
+                        let mut bytes = serde_json::to_vec(&frame).expect("serialize handshake");
+                        bytes.push(b'\n');
+                        let _ = write.write_all(&bytes).await;
+                        let _ = write.flush().await;
+                    } else if method == "slow.request" {
+                        slow_requests += 1;
+                        if slow_requests == 1 {
+                            first_id = id;
+                            awaiting_late = true;
+                            let _ = first_seen_tx.send(());
+                            continue;
+                        }
+                        let frame = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "attempt": 2 },
+                        });
+                        let mut bytes =
+                            serde_json::to_vec(&frame).expect("serialize scripted response");
+                        bytes.push(b'\n');
+                        let _ = write.write_all(&bytes).await;
+                        let _ = write.flush().await;
+                    }
+                }
+                released = late_rx.recv(), if awaiting_late => {
+                    if released.is_none() {
+                        break;
+                    }
+                    awaiting_late = false;
+                    let frame = json!({
+                        "jsonrpc": "2.0",
+                        "id": first_id,
+                        "result": { "attempt": 1 },
+                    });
+                    let mut bytes =
+                        serde_json::to_vec(&frame).expect("serialize scripted response");
+                    bytes.push(b'\n');
+                    let _ = write.write_all(&bytes).await;
+                    let _ = write.flush().await;
+                    let frame = json!({
+                        "jsonrpc": "2.0",
+                        "method": "progress",
+                        "params": {},
+                    });
+                    let mut bytes = serde_json::to_vec(&frame).expect("serialize notification");
+                    bytes.push(b'\n');
+                    let _ = write.write_all(&bytes).await;
+                    let _ = write.flush().await;
+                }
+            }
+        }
+    });
+
+    let transport_state = Arc::new(Mutex::new(InterruptedWriteState {
+        captured: Vec::new(),
+        armed: false,
+        stalled: false,
+        released: false,
+        waker: None,
+        partial_tx: None,
+    }));
+    let transport = InterruptedWriteTransport {
+        inner: client_side,
+        state: Arc::clone(&transport_state),
+    };
+    let (sink_tx, mut sink_rx) = mpsc::channel(8);
+    let transport: BoxedTransport = Box::new(transport) as BoxedTransport;
+    let mut client = BridgeClient::with_request_timeout(
+        transport,
+        Some(sink_tx),
+        std::time::Duration::from_secs(2),
+    );
+    client.initialize().await.expect("handshake succeeds");
+    let client = Arc::new(client);
+
+    let first_client = Arc::clone(&client);
+    let first = tokio::spawn(async move {
+        first_client
+            .request_with_id(77, "slow.request", json!({}))
+            .await
+    });
+    first_seen_rx
+        .recv()
+        .await
+        .expect("first request reached the bridge");
+
+    // Stall the first request's cancellation write: the timed-out request
+    // is then parked in its cleanup with the writer lock held.
+    let (partial_tx, partial_rx) = oneshot::channel();
+    {
+        let mut state = transport_state
+            .lock()
+            .expect("interrupted-write state poisoned");
+        state.armed = true;
+        state.partial_tx = Some(partial_tx);
+    }
+    partial_rx
+        .await
+        .expect("cancellation write stalled mid-frame");
+
+    // The late response for the first attempt arrives while its cleanup is
+    // stalled; dispatch removes the first waiter. The notification behind
+    // it proves the reader has processed the late response.
+    let _ = late_tx.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(5), sink_rx.recv())
+        .await
+        .expect("notification arrived instead of hanging")
+        .expect("notification present");
+
+    // Reuse the id. The signal is sent on the task's first poll, which runs
+    // on without yielding until the waiter is registered and the frame
+    // write blocks on the writer lock the first cleanup still holds.
+    let (reuse_armed_tx, reuse_armed_rx) = oneshot::channel();
+    let reuse_client = Arc::clone(&client);
+    let reuse = tokio::spawn(async move {
+        let _ = reuse_armed_tx.send(());
+        reuse_client
+            .request_with_id(77, "slow.request", json!({}))
+            .await
+    });
+    reuse_armed_rx.await.expect("reuse registered its waiter");
+
+    // Let the first request's cleanup finish. It must remove only its own
+    // (already gone) waiter, leaving the reuse registered.
+    release_stalled_write(&transport_state);
+    let first_error = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+        .await
+        .expect("first request settled instead of hanging")
+        .expect("first request task finishes")
+        .expect_err("first request times out");
+    assert!(
+        matches!(first_error, BridgeError::Timeout { .. }),
+        "error: {first_error}"
+    );
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), reuse)
+        .await
+        .expect("reuse settled instead of hanging")
+        .expect("reuse task finishes")
+        .expect("reuse succeeds with its own response");
+    assert_eq!(
+        result,
+        json!({ "attempt": 2 }),
+        "reuse got a response that is not its own"
+    );
+}
+
+/// Spawns a bridge answering only `initialize` and reporting `slow.request`
+/// and `other.request` frames; it never answers them, and a line it cannot
+/// parse gets the usual id-less parse error.
+fn spawn_never_answering_bridge(
+    bridge_side: DuplexStream,
+) -> (mpsc::UnboundedReceiver<()>, mpsc::UnboundedReceiver<()>) {
+    let (slow_seen_tx, slow_seen_rx) = mpsc::unbounded_channel::<()>();
+    let (other_seen_tx, other_seen_rx) = mpsc::unbounded_channel::<()>();
+    tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(bridge_side);
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "id": serde_json::Value::Null,
+                    "error": {"code": -32700, "message": "parse error"},
+                });
+                let mut bytes = serde_json::to_vec(&frame).expect("serialize parse error");
+                bytes.push(b'\n');
+                let _ = write.write_all(&bytes).await;
+                let _ = write.flush().await;
+                continue;
+            };
+            match message.get("method").and_then(Value::as_str) {
+                Some("initialize") => {
+                    let frame = json!({
+                        "jsonrpc": "2.0",
+                        "id": message.get("id").cloned().unwrap_or(Value::Null),
+                        "result": {
+                            "protocolVersion": 1,
+                            "bridgeVersion": "0.1.0",
+                            "extensionLibVersions": [6],
+                        },
+                    });
+                    let mut bytes = serde_json::to_vec(&frame).expect("serialize handshake");
+                    bytes.push(b'\n');
+                    let _ = write.write_all(&bytes).await;
+                    let _ = write.flush().await;
+                }
+                Some("slow.request") => {
+                    let _ = slow_seen_tx.send(());
+                }
+                Some("other.request") => {
+                    let _ = other_seen_tx.send(());
+                }
+                _ => {}
+            }
+        }
+    });
+    (slow_seen_rx, other_seen_rx)
+}
+
+fn interrupted_transport(
+    client_side: DuplexStream,
+) -> (BoxedTransport, Arc<Mutex<InterruptedWriteState>>) {
+    let state = Arc::new(Mutex::new(InterruptedWriteState {
+        captured: Vec::new(),
+        armed: false,
+        stalled: false,
+        released: false,
+        waker: None,
+        partial_tx: None,
+    }));
+    let transport = InterruptedWriteTransport {
+        inner: client_side,
+        state: Arc::clone(&state),
+    };
+    (Box::new(transport) as BoxedTransport, state)
+}
+
+fn arm_stalled_write(state: &Arc<Mutex<InterruptedWriteState>>) -> oneshot::Receiver<()> {
+    let (partial_tx, partial_rx) = oneshot::channel();
+    let mut state = state.lock().expect("interrupted-write state poisoned");
+    state.armed = true;
+    state.partial_tx = Some(partial_tx);
+    partial_rx
+}
+
+fn assert_cancel_timeout_poison(error: &BridgeError) {
+    assert!(
+        matches!(
+            error,
+            BridgeError::Timeout { operation, timeout }
+                if operation == "$/cancelRequest"
+                    && *timeout == std::time::Duration::from_secs(1)
+        ),
+        "error: {error}"
+    );
+}
+
+#[tokio::test]
+async fn a_timed_out_cancel_write_poisons_the_session() {
+    let (client_side, bridge_side) = duplex(64 * 1024);
+    let (mut slow_seen_rx, _other_seen_rx) = spawn_never_answering_bridge(bridge_side);
+    let (transport, transport_state) = interrupted_transport(client_side);
+    let mut client =
+        BridgeClient::with_request_timeout(transport, None, std::time::Duration::from_secs(2));
+    client.initialize().await.expect("handshake succeeds");
+    let client = Arc::new(client);
+
+    let first_client = Arc::clone(&client);
+    let first = tokio::spawn(async move {
+        first_client
+            .request_with_id(42, "slow.request", json!({}))
+            .await
+    });
+    slow_seen_rx
+        .recv()
+        .await
+        .expect("first request reached the bridge");
+
+    let partial_rx = arm_stalled_write(&transport_state);
+    partial_rx
+        .await
+        .expect("cancellation write stalled mid-frame");
+
+    // Another request registers while the cancellation write is stalled.
+    // The signal is sent on the task's first poll, which runs on without
+    // yielding until the waiter is registered and its frame write blocks
+    // on the writer lock the stalled cancellation still holds.
+    let (other_armed_tx, other_armed_rx) = oneshot::channel();
+    let other_client = Arc::clone(&client);
+    let other = tokio::spawn(async move {
+        let _ = other_armed_tx.send(());
+        other_client
+            .request_with_id(41, "other.request", json!({}))
+            .await
+    });
+    other_armed_rx.await.expect("other waiter registered");
+
+    let first_error = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+        .await
+        .expect("first request settled instead of hanging")
+        .expect("first request task finishes")
+        .expect_err("first request times out");
+    assert!(
+        matches!(first_error, BridgeError::Timeout { .. }),
+        "error: {first_error}"
+    );
+
+    release_stalled_write(&transport_state);
+    let other_error = tokio::time::timeout(std::time::Duration::from_secs(10), other)
+        .await
+        .expect("other request settled instead of hanging")
+        .expect("other request task finishes")
+        .expect_err("other request fails through the poisoned session");
+    assert_cancel_timeout_poison(&other_error);
+
+    let subsequent = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.request_with_id(43, "other.request", json!({})),
+    )
+    .await
+    .expect("subsequent request settled instead of hanging");
+    let subsequent_error =
+        subsequent.expect_err("poisoned session rejects later requests without writing");
+    assert_cancel_timeout_poison(&subsequent_error);
+}
+
+#[tokio::test]
+async fn a_dropped_requests_timed_out_cancel_write_poisons_the_session() {
+    let (client_side, bridge_side) = duplex(64 * 1024);
+    let (mut slow_seen_rx, mut other_seen_rx) = spawn_never_answering_bridge(bridge_side);
+    let (transport, transport_state) = interrupted_transport(client_side);
+    let mut client =
+        BridgeClient::with_request_timeout(transport, None, std::time::Duration::from_secs(2));
+    client.initialize().await.expect("handshake succeeds");
+    let client = Arc::new(client);
+
+    let other_client = Arc::clone(&client);
+    let other = tokio::spawn(async move {
+        other_client
+            .request_with_id(41, "other.request", json!({}))
+            .await
+    });
+    other_seen_rx
+        .recv()
+        .await
+        .expect("other request reached the bridge");
+
+    let dropped_client = Arc::clone(&client);
+    let dropped = tokio::spawn(async move {
+        dropped_client
+            .request_with_id(42, "slow.request", json!({}))
+            .await
+    });
+    slow_seen_rx
+        .recv()
+        .await
+        .expect("dropped request reached the bridge");
+    let captured_before_cancel = transport_state
+        .lock()
+        .expect("interrupted-write state poisoned")
+        .captured
+        .len();
+
+    let expected_cancel =
+        json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": 42 } });
+    let mut expected_bytes = serde_json::to_vec(&expected_cancel).expect("serialize cancel");
+    expected_bytes.push(b'\n');
+
+    let partial_rx = arm_stalled_write(&transport_state);
+    dropped.abort();
+    let _ = dropped.await;
+    partial_rx
+        .await
+        .expect("cancellation write stalled mid-frame");
+
+    let other_error = tokio::time::timeout(std::time::Duration::from_secs(10), other)
+        .await
+        .expect("other request settled instead of hanging")
+        .expect("other request task finishes")
+        .expect_err("other request fails through the poisoned session");
+    assert_cancel_timeout_poison(&other_error);
+
+    let subsequent = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.request_with_id(43, "other.request", json!({})),
+    )
+    .await
+    .expect("subsequent request settled instead of hanging");
+    let subsequent_error =
+        subsequent.expect_err("poisoned session rejects later requests without writing");
+    assert_cancel_timeout_poison(&subsequent_error);
+
+    let captured = transport_state
+        .lock()
+        .expect("interrupted-write state poisoned")
+        .captured
+        .clone();
+    assert_eq!(
+        &captured[captured_before_cancel..],
+        &expected_bytes[..8],
+        "only the interrupted cancellation prefix was written"
+    );
 }
 
 #[tokio::test(start_paused = true)]

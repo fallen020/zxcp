@@ -83,6 +83,7 @@ fn seed(data_dir: &Path, specs: &[Spec]) {
                 jar_path: jar.to_string_lossy().into_owned(),
                 signer_fingerprint: FINGERPRINT.to_owned(),
                 extension_lib: "1.6".to_owned(),
+                origin_index_url: None,
             })
             .expect("store installed extension");
         let repository = Repository {
@@ -392,6 +393,7 @@ async fn an_unfinished_job_resumes_its_staged_page() {
     fs::create_dir_all(&staging).expect("create staging directory");
     fs::write(staging.join("001.png"), PNG).expect("write staged page");
     seed_staging_owner(&staging, &spec);
+    seed_staging_manifest(&staging, &spec, &base);
 
     let job_id = {
         let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
@@ -451,6 +453,121 @@ async fn an_unfinished_job_resumes_its_staged_page() {
         })
         .collect();
     assert_eq!(names, ["001.png", "ComicInfo.xml"]);
+}
+
+#[tokio::test]
+async fn a_takeover_of_an_expired_claim_recovers_the_published_archive() {
+    let dir = test_dir("takeover-recovery");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut routes = HashMap::new();
+    routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
+    routes.insert("/page-0.bin".to_owned(), PNG.to_vec());
+    let (base, server) =
+        image_server_with_counter(routes, Arc::clone(&calls), "/page-0.bin".to_owned(), 0).await;
+    let spec = Spec::new(0, &base, true);
+    seed(dir.path(), std::slice::from_ref(&spec));
+    let series = dir
+        .path()
+        .join("out")
+        .join(spec.name.clone())
+        .join("Series Source 1");
+    let staging = series.join(".staging");
+    fs::create_dir_all(&staging).expect("create staging directory");
+    fs::write(staging.join("001.png"), PNG).expect("write staged page");
+    seed_staging_owner(&staging, &spec);
+    seed_staging_manifest(&staging, &spec, &base);
+    seed_published_archive(&series, &staging, &base, PNG, false);
+    let job_id = seed_expired_downloading_job(dir.path(), &spec, &staging);
+
+    let output = dir.path().join("out");
+    let (code, stdout, stderr) =
+        run(queue_run(dir.path(), &output), factory(&base, vec![spec])).await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "takeover refetched pages instead of recovering the published archive"
+    );
+    assert!(!staging.exists(), "recovered staging was not cleaned up");
+    assert_eq!(
+        archive_names_in(&series),
+        ["Chapter 002.cbz"],
+        "takeover published a second archive"
+    );
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let job = store
+        .find_job(job_id)
+        .expect("read job")
+        .expect("job exists");
+    assert_eq!(job.state, "downloaded");
+    assert_eq!(job.attempts, 2);
+}
+
+#[tokio::test]
+async fn a_takeover_with_an_unverifiable_marker_discards_stale_pages_strictly() {
+    use std::io::Read as _;
+    let dir = test_dir("takeover-discard");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut routes = HashMap::new();
+    routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
+    routes.insert("/page-0.bin".to_owned(), PNG.to_vec());
+    let (base, server) =
+        image_server_with_counter(routes, Arc::clone(&calls), "/page-0.bin".to_owned(), 0).await;
+    let spec = Spec::new(0, &base, true);
+    seed(dir.path(), std::slice::from_ref(&spec));
+    let series = dir
+        .path()
+        .join("out")
+        .join(spec.name.clone())
+        .join("Series Source 1");
+    let staging = series.join(".staging");
+    fs::create_dir_all(&staging).expect("create staging directory");
+    let stale_page: &[u8] = b"\x89PNG\r\n\x1a\nstale page";
+    fs::write(staging.join("001.png"), stale_page).expect("write stale staged page");
+    seed_staging_owner(&staging, &spec);
+    // No manifest: nothing proves the staged page belongs to this page list.
+    seed_published_archive(&series, &staging, &base, stale_page, true);
+    let job_id = seed_expired_downloading_job(dir.path(), &spec, &staging);
+
+    let output = dir.path().join("out");
+    let (code, stdout, stderr) =
+        run(queue_run(dir.path(), &output), factory(&base, vec![spec])).await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "stale page was not refetched after strict discard"
+    );
+    assert!(!staging.exists(), "successor staging was not cleaned up");
+    assert_eq!(
+        archive_names_in(&series),
+        ["Chapter 002-2.cbz", "Chapter 002.cbz"],
+        "corrupt predecessor archive must be kept and the rebuild suffixed"
+    );
+    let rebuilt = fs::File::open(series.join("Chapter 002-2.cbz")).expect("open rebuilt archive");
+    let mut archive = ZipArchive::new(rebuilt).expect("read rebuilt archive");
+    assert_eq!(archive.len(), 2);
+    let mut page_bytes = Vec::new();
+    archive
+        .by_name("001.png")
+        .expect("rebuilt page entry")
+        .read_to_end(&mut page_bytes)
+        .expect("read rebuilt page entry");
+    assert_eq!(
+        page_bytes, PNG,
+        "archive holds stale bytes, not fetched bytes"
+    );
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let job = store
+        .find_job(job_id)
+        .expect("read job")
+        .expect("job exists");
+    assert_eq!(job.state, "downloaded");
+    assert_eq!(job.attempts, 2);
 }
 
 #[derive(Clone)]
@@ -1093,6 +1210,86 @@ fn seed_staging_owner(staging: &Path, spec: &Spec) {
     .expect("seed staging owner");
 }
 
+/// A real attempt records its page URLs in `.pages` before fetching pages,
+/// so a staging directory left by one always carries the manifest.
+fn seed_staging_manifest(staging: &Path, spec: &Spec, base: &str) {
+    fs::write(
+        staging.join(".pages"),
+        format!("{base}{}\n", spec.page_path),
+    )
+    .expect("seed staging manifest");
+}
+
+/// Writes the published cover, archive and marker a finished-but-unrecorded
+/// attempt leaves in the series directory and its staging directory.
+fn seed_published_archive(series: &Path, staging: &Path, base: &str, page: &[u8], corrupt: bool) {
+    use std::io::Write as _;
+    let info = b"<comicInfo>seeded</comicInfo>";
+    fs::write(staging.join("ComicInfo.xml"), info).expect("seed staged comic info");
+    let cover = series.join("cover.gif");
+    fs::write(&cover, b"GIF89acover").expect("seed published cover");
+    let destination = series.join("Chapter 002.cbz");
+    if corrupt {
+        fs::write(&destination, b"").expect("seed empty published archive");
+    } else {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file("001.png", zip::write::SimpleFileOptions::default())
+            .expect("start seeded page entry");
+        writer.write_all(page).expect("write seeded page entry");
+        writer
+            .start_file("ComicInfo.xml", zip::write::SimpleFileOptions::default())
+            .expect("start seeded info entry");
+        writer.write_all(info).expect("write seeded info entry");
+        let bytes = writer.finish().expect("finish seeded archive").into_inner();
+        fs::write(&destination, bytes).expect("seed published archive");
+    }
+    fs::write(
+        staging.join(".published"),
+        format!(
+            "destination={}\ncover={}\ntotal=1\npages=1\npage={base}/page-0.bin\n",
+            destination.display(),
+            cover.display(),
+        ),
+    )
+    .expect("seed published marker");
+}
+
+/// Queues a job, claims it against `staging`, then backdates the claim past the
+/// lease so the next run takes it over. The job stays `downloading`.
+fn seed_expired_downloading_job(data_dir: &Path, spec: &Spec, staging: &Path) -> i64 {
+    let id = {
+        let store = Store::open(data_dir.join("zxcp.sqlite3")).expect("open database");
+        let id = store
+            .insert_job(&spec.chapter_url, &spec.series_url, &spec.name)
+            .expect("queue chapter");
+        store
+            .mark_job_downloading(id, &staging.to_string_lossy())
+            .expect("record predecessor claim");
+        id
+    };
+    let connection =
+        rusqlite::Connection::open(data_dir.join("zxcp.sqlite3")).expect("open raw database");
+    connection
+        .execute(
+            "UPDATE queue SET claimed_at = claimed_at - 100000 WHERE id = ?1",
+            [id],
+        )
+        .expect("expire the predecessor claim");
+    id
+}
+
+fn archive_names_in(series: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(series)
+        .expect("read series directory")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".cbz"))
+        .collect();
+    names.sort();
+    names
+}
+
 fn fatal_second_chapter_factory(base: &str, spec: &Spec, first_url: &str) -> SpawnTransport {
     let base = base.to_owned();
     let spec = spec.clone();
@@ -1516,6 +1713,7 @@ async fn a_rerun_reuses_the_staging_left_by_a_finished_job() {
     fs::create_dir_all(&staging).expect("create staging directory");
     fs::write(staging.join("001.png"), PNG).expect("write staged page");
     seed_staging_owner(&staging, &spec);
+    seed_staging_manifest(&staging, &spec, &base);
     {
         let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         let id = store

@@ -25,9 +25,9 @@ open class ListPreference(
 
     /** Selects the entry at the given index. */
     fun setValueIndex(index: Int) {
-        value = entryValues?.get(index)?.toString()
+        entryValues?.let { value = it[index].toString() }
     }
 
-    /** Returns the index of a stored value, or -1 when absent. */
-    fun findIndexOfValue(value: String): Int = entryValues?.indexOfFirst { it.toString() == value } ?: -1
+    /** Returns the index of a stored value, or -1 when absent or the value is null. */
+    fun findIndexOfValue(value: String?): Int = if (value == null) -1 else entryValues?.indexOfFirst { it.toString() == value } ?: -1
 }

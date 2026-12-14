@@ -21,7 +21,7 @@ use crate::{
 
 struct UpdateTarget {
     installed: InstalledExtension,
-    indexed: Option<ExtensionRecord>,
+    indexed: Result<Option<ExtensionRecord>, String>,
 }
 
 struct UpdateOutcome {
@@ -122,10 +122,16 @@ fn update_targets(
     let mut targets = Vec::new();
     for row in installed {
         // A database error aborts the scan so a damaged store is never
-        // reported as per-package outcomes.
-        let indexed = store
-            .find_extension(&row.package)?
-            .map(|entry| entry.extension);
+        // reported as per-package outcomes. An ambiguous package in the
+        // --all scan is recorded per package instead, so the remaining
+        // packages still update; a named package keeps the aborting error.
+        let indexed = match store.find_extension(&row.package) {
+            Ok(found) => Ok(found.map(|entry| entry.extension)),
+            Err(error) if all && matches!(error, zxcp_ext::Error::AmbiguousPackage { .. }) => {
+                Err(error.to_string())
+            }
+            Err(error) => return Err(error),
+        };
         targets.push(UpdateTarget {
             installed: row,
             indexed,
@@ -146,11 +152,15 @@ async fn prepare_update(
     data_dir: PathBuf,
 ) -> Result<PreparedUpdate, UpdateOutcome> {
     let package = target.installed.package.clone();
-    let Some(indexed) = target.indexed else {
-        return Err(UpdateOutcome::failure(
-            &package,
-            format!("no index entry for package {package}"),
-        ));
+    let indexed = match target.indexed {
+        Err(message) => return Err(UpdateOutcome::failure(&package, message)),
+        Ok(Some(indexed)) => indexed,
+        Ok(None) => {
+            return Err(UpdateOutcome::failure(
+                &package,
+                format!("no index entry for package {package}"),
+            ));
+        }
     };
     match can_update(&target.installed, &indexed) {
         Ok(true) => {}
@@ -237,9 +247,12 @@ async fn finish_update(prepared: PreparedUpdate, client: &BridgeClient) -> Updat
         };
 
     let database = prepared.database;
+    let expected = prepared.installed;
     let cleanup = pending.clone();
-    match tokio::task::spawn_blocking(move || ext_install::finish(&database, pending, &fingerprint))
-        .await
+    match tokio::task::spawn_blocking(move || {
+        ext_install::finish_with_expected(&database, pending, &fingerprint, &expected)
+    })
+    .await
     {
         Ok(Ok(installed)) => UpdateOutcome::success(&installed),
         Ok(Err(error)) => {

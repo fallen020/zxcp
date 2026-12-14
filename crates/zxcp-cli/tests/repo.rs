@@ -346,22 +346,37 @@ async fn a_changed_fingerprint_wins_over_a_failing_second_fetch() {
         .expect("bind test server");
     let address = listener.local_addr().expect("local address");
     let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fetched = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorded = std::sync::Arc::clone(&fetched);
     let server = tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             let requests = requests.clone();
+            let recorded = std::sync::Arc::clone(&recorded);
             tokio::spawn(async move {
                 // Read the request head before replying, like serve().
-                let _ = read_request_head(&mut socket).await;
-                let request_number = requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let request = read_request_head(&mut socket).await;
+                let request = String::from_utf8_lossy(&request);
+                let requested_path = request.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                recorded
+                    .lock()
+                    .expect("recorded paths")
+                    .push(requested_path.clone());
                 let target = socket.local_addr().expect("local address");
-                let path = format!("http://{target}/missing.pb");
-                let payload = if request_number == 1 {
-                    INLINE.to_vec()
+                let missing_url = format!("http://{target}/missing.pb");
+                let (status, payload) = if requested_path == "/missing.pb" {
+                    ("404 Not Found", b"not found".to_vec())
                 } else {
-                    index_with(changed, Some(path))
+                    let request_number =
+                        requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let payload = if request_number == 1 {
+                        INLINE.to_vec()
+                    } else {
+                        index_with(changed, Some(missing_url))
+                    };
+                    ("200 OK", payload)
                 };
                 let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     payload.len()
                 );
                 let _ = socket.write_all(header.as_bytes()).await;
@@ -370,6 +385,24 @@ async fn a_changed_fingerprint_wins_over_a_failing_second_fetch() {
             });
         }
     });
+    // The named missing list must fail if it is ever requested, so a fetch
+    // attempted before the pin check cannot succeed silently. Probe the
+    // fixture directly, then clear the log so only CLI fetches are asserted.
+    {
+        let mut socket = TcpStream::connect(address).await.expect("connect probe");
+        socket
+            .write_all(b"GET /missing.pb HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write probe");
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).await.expect("read probe");
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.contains("HTTP/1.1 404"),
+            "probe response: {response}"
+        );
+    }
+    fetched.lock().expect("recorded paths").clear();
     let dir = data_dir("trust-before-second-fetch");
     let url = format!("http://{address}/index.pb");
     let first = cli(dir.path())
@@ -400,6 +433,20 @@ async fn a_changed_fingerprint_wins_over_a_failing_second_fetch() {
     );
     let failure: Value = serde_json::from_slice(&second.stdout).expect("JSON failure object");
     assert_eq!(failure["code"], "trust_confirmation_required");
+    let fetched_paths = fetched.lock().expect("recorded paths").clone();
+    assert_eq!(
+        fetched_paths
+            .iter()
+            .filter(|path| path.as_str() == "/missing.pb")
+            .count(),
+        0,
+        "fetched: {fetched_paths:?}"
+    );
+    assert_eq!(
+        fetched_paths,
+        vec!["/index.pb".to_owned(), "/index.pb".to_owned()],
+        "fetched: {fetched_paths:?}"
+    );
     let listed = json_output(&["repo", "list"], dir.path());
     assert_eq!(listed["repositories"][0]["fingerprint"], FINGERPRINT);
 }
@@ -675,6 +722,76 @@ async fn repo_update_human_write_failure_exits_one() {
     assert_eq!(code, 1);
     let errors = String::from_utf8_lossy(&stderr);
     assert!(errors.contains("stdout is closed"), "stderr: {errors}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_update_failure_retains_the_repository_url_in_json_and_human_output() {
+    let (base, server) = serve(|_| {
+        vec![
+            ("/good/index.pb", INLINE.to_vec()),
+            ("/bad/index.pb", NOT_GZIP.to_vec()),
+        ]
+    })
+    .await;
+    let dir = data_dir("update-failure-url");
+    {
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open store");
+        for (name, path) in [
+            ("Alpha Repository", "/good/index.pb"),
+            ("Beta Repository", "/bad/index.pb"),
+        ] {
+            store
+                .add_repository(
+                    &Repository {
+                        name: name.to_owned(),
+                        index_url: format!("{base}{path}"),
+                        badge: "community".to_owned(),
+                        website: "https://example.test".to_owned(),
+                        signing_key: FINGERPRINT.to_owned(),
+                    },
+                    &[],
+                )
+                .expect("insert repository");
+        }
+    }
+    let failing_url = format!("{base}/bad/index.pb");
+
+    let json_run = cli(dir.path())
+        .arg("--json")
+        .args(["repo", "update"])
+        .output()
+        .expect("run repo update");
+    assert_eq!(json_run.status.code(), Some(zxcp_core::EXIT_ERROR));
+    let failure: Value = serde_json::from_slice(&json_run.stdout).expect("one JSON object");
+    assert_eq!(failure["code"], "error");
+    let failed = failure["details"]["failedRepositories"]
+        .as_array()
+        .expect("failed repository entries");
+    assert_eq!(failed.len(), 1, "details: {failure}");
+    assert_eq!(failed[0]["name"], "Beta Repository");
+    assert_eq!(failed[0]["indexUrl"], failing_url);
+    assert!(
+        failed[0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("not a valid gzip protobuf")),
+        "details: {failure}"
+    );
+    let succeeded = failure["details"]["repositories"]
+        .as_array()
+        .expect("updated repository entries");
+    assert_eq!(succeeded.len(), 1, "details: {failure}");
+    assert_eq!(succeeded[0]["indexUrl"], format!("{base}/good/index.pb"));
+
+    let human_run = cli(dir.path())
+        .args(["repo", "update"])
+        .output()
+        .expect("run repo update");
+    server.abort();
+
+    assert_eq!(human_run.status.code(), Some(zxcp_core::EXIT_ERROR));
+    let errors = String::from_utf8_lossy(&human_run.stderr);
+    assert!(errors.contains(&failing_url), "stderr: {errors}");
+    assert!(errors.contains("Beta Repository"), "stderr: {errors}");
 }
 
 #[test]

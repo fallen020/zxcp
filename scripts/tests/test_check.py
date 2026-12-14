@@ -476,6 +476,26 @@ class ActionlintPathTests(unittest.TestCase):
         (workflows / "ci.yml").write_text("name: CI\n", encoding="utf-8")
         return root
 
+    def _fake_actionlint(self, directory: str, *, windows: bool) -> Path:
+        """Write a fake actionlint exiting 7, named for the platform.
+
+        Args:
+            directory: Directory to receive the fake executable.
+            windows: Windows form (``actionlint.bat``); otherwise the
+                extensionless POSIX shell script.
+
+        Returns:
+            The fake executable path.
+        """
+        if windows:
+            fake = Path(directory) / "actionlint.bat"
+            fake.write_bytes(b"@echo lint-run\r\nexit /b 7\r\n")
+        else:
+            fake = Path(directory) / "actionlint"
+            fake.write_text("#!/bin/sh\necho lint-run\nexit 7\n", encoding="utf-8")
+            fake.chmod(0o755)
+        return fake
+
     def test_missing_actionlint_step_is_skipped_not_failed(self) -> None:
         """No actionlint on PATH gives a skip naming the install hint."""
         with tempfile.TemporaryDirectory() as directory:
@@ -499,13 +519,27 @@ class ActionlintPathTests(unittest.TestCase):
         self.assertIn("https://github.com/rhysd/actionlint/releases", text)
         self.assertIn("SKIP workflow:actionlint", text)
 
+    def test_fake_actionlint_name_is_platform_executable(self) -> None:
+        """The fake is ``actionlint.bat`` on Windows, extensionless elsewhere.
+
+        Windows PATH lookup only matches PATHEXT extensions, so an
+        extensionless fake can never be found or run there.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            windows_fake = self._fake_actionlint(directory, windows=True)
+            posix_fake = self._fake_actionlint(directory, windows=False)
+            self.assertEqual(windows_fake.name, "actionlint.bat")
+            self.assertEqual(posix_fake.name, "actionlint")
+            if os.name != "nt":
+                env = {"PATH": directory + os.pathsep + os.environ.get("PATH", "")}
+                with mock.patch.dict(os.environ, env):
+                    self.assertEqual(check.shutil.which("actionlint"), str(posix_fake))
+
     def test_fake_actionlint_exit_code_flows_through(self) -> None:
         """A PATH actionlint runs and its real exit code reaches the result."""
         with tempfile.TemporaryDirectory() as directory:
             root = self._root_with_workflow(directory)
-            fake = Path(directory) / "actionlint"
-            fake.write_text("#!/bin/sh\necho lint-run\nexit 7\n", encoding="utf-8")
-            fake.chmod(0o755)
+            fake = self._fake_actionlint(directory, windows=os.name == "nt")
             with mock.patch.object(check.shutil, "which", return_value=str(fake)):
                 steps = check.workflow_steps(root, check.Ctx())
             results, code = check.zxcp_ci.run_steps(
@@ -600,16 +634,16 @@ class GateCommandTests(unittest.TestCase):
 class OnlyParsingTests(unittest.TestCase):
     """Check scope and step-id selection for ``--only``."""
 
-    def test_step_id_selects_its_scope(self) -> None:
-        """A step id selects that step and its scope."""
+    def test_step_id_selects_only_that_step(self) -> None:
+        """A step id selects that step without its whole scope."""
         scopes, ids = check.parse_only("rust:clippy")
-        self.assertEqual(scopes, ("rust",))
+        self.assertEqual(scopes, ())
         self.assertEqual(ids, ("rust:clippy",))
 
     def test_fuzzy_unique_substring(self) -> None:
         """A unique substring such as clippy selects rust:clippy."""
         scopes, ids = check.parse_only("clippy")
-        self.assertEqual(scopes, ("rust",))
+        self.assertEqual(scopes, ())
         self.assertEqual(ids, ("rust:clippy",))
 
     def test_fuzzy_unique_prefix(self) -> None:
@@ -632,8 +666,42 @@ class OnlyParsingTests(unittest.TestCase):
     def test_mixed_scopes_and_ids_use_canonical_order(self) -> None:
         """Mixed scopes and ids come back in canonical order."""
         scopes, ids = check.parse_only("workflow,rust:test,python")
-        self.assertEqual(scopes, ("python", "rust", "workflow"))
+        self.assertEqual(scopes, ("python", "workflow"))
         self.assertEqual(ids, ("rust:test",))
+
+    def _resolved_step_ids(self, raw: str) -> list[str]:
+        """Resolve an ``--only`` value to the step ids that would run.
+
+        Args:
+            raw: Comma-separated scope names and step ids.
+
+        Returns:
+            Selected step ids in canonical run order.
+        """
+        scopes, ids = check.parse_only(raw)
+        ctx = check.Ctx(windows=False, force_python=True)
+        return [step.id for step in check._selected_steps(Path("repo"), ctx, scopes, ids)]
+
+    def test_scope_only_runs_whole_scope(self) -> None:
+        """Naming a scope runs every step in that scope."""
+        self.assertEqual(self._resolved_step_ids("python"), list(check.STEP_IDS["python"]))
+
+    def test_step_only_runs_only_that_step(self) -> None:
+        """Naming a step alone runs only that step, not its whole scope."""
+        self.assertEqual(self._resolved_step_ids("python:ruff-check"), ["python:ruff-check"])
+        self.assertEqual(self._resolved_step_ids("rust:clippy"), ["rust:clippy"])
+
+    def test_mixed_scope_and_step_runs_both(self) -> None:
+        """Named whole scopes run beside individually named steps."""
+        self.assertEqual(
+            self._resolved_step_ids("workflow,rust:test,python"),
+            [*check.STEP_IDS["python"], "rust:test", "workflow:actionlint"],
+        )
+
+    def test_scope_and_own_step_do_not_duplicate(self) -> None:
+        """Naming a scope and its own step runs that step once."""
+        resolved = self._resolved_step_ids("rust,rust:test")
+        self.assertEqual(resolved, list(check.STEP_IDS["rust"]))
 
 
 class ChangedScopesTests(unittest.TestCase):
@@ -676,6 +744,45 @@ class ChangedScopesTests(unittest.TestCase):
                 Path("repo"), environ={"ZXCP_CHECK_BASE": "devbase"}
             )
         self.assertEqual(scopes, ())
+        self.assertFalse(bridge_first)
+
+    def test_unknown_paths_fall_back_to_jvm_first(self) -> None:
+        """Failed change detection selects every scope, JVM first."""
+
+        def fail_all(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            return completed(command, returncode=128)
+
+        with mock.patch.object(subprocess, "run", side_effect=fail_all):
+            scopes, _notes, bridge_first, paths = check.changed_scopes(
+                Path("repo"), environ={"ZXCP_CHECK_BASE": "devbase"}
+            )
+        self.assertEqual(scopes, check.SCOPES)
+        self.assertIsNone(paths)
+        self.assertTrue(bridge_first)
+        ctx = check.Ctx(windows=False, force_python=True)
+        step_ids = [
+            step.id
+            for step in check._selected_steps(
+                Path("repo"), ctx, scopes, (), jvm_first=bridge_first
+            )
+        ]
+        self.assertLess(
+            step_ids.index(check.STEP_IDS["jvm"][0]),
+            step_ids.index(check.STEP_IDS["rust"][0]),
+        )
+
+    def test_known_rust_change_keeps_canonical_order(self) -> None:
+        """A known rust-only change does not force the JVM first."""
+        run = fake_git(
+            bases={"devbase": "sha1"},
+            committed={"sha1": "crates/x/src/lib.rs\n"},
+        )
+        with mock.patch.object(subprocess, "run", side_effect=run):
+            scopes, _notes, bridge_first, paths = check.changed_scopes(
+                Path("repo"), environ={"ZXCP_CHECK_BASE": "devbase"}
+            )
+        self.assertEqual(scopes, ("rust",))
+        self.assertEqual(paths, {"crates/x/src/lib.rs"})
         self.assertFalse(bridge_first)
 
 
@@ -779,6 +886,31 @@ class QuickFixForceTests(unittest.TestCase):
         code, seen = self._run_main(["--fix", "--only", "python"])
         self.assertEqual(code, 0)
         self.assertIn("python:ruff-format", seen)
+
+    def test_explicit_ruff_check_runs_on_clean_tree_beside_other_scope(self) -> None:
+        """An explicit Ruff check runs beside rust:fmt with no python changes."""
+        code, seen = self._run_main(["--only", "python:ruff-check,rust:fmt"])
+        self.assertEqual(code, 0)
+        self.assertIn("python:ruff-check", seen)
+        self.assertIn("rust:fmt", seen)
+        self.assertNotIn("python:ruff-format", seen)
+
+    def test_explicit_ruff_format_runs_on_clean_tree_beside_other_scope(self) -> None:
+        """An explicit Ruff format run beside rust:fmt runs on a clean tree."""
+        code, seen = self._run_main(["--only", "python:ruff-format,rust:fmt"])
+        self.assertEqual(code, 0)
+        self.assertIn("python:ruff-format", seen)
+        self.assertIn("rust:fmt", seen)
+        self.assertNotIn("python:ruff-check", seen)
+
+    def test_whole_python_scope_keeps_clean_tree_ruff_skip(self) -> None:
+        """A whole python scope without a Ruff step keeps the clean-tree skip."""
+        code, seen = self._run_main(["--only", "python,rust:fmt"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("python:ruff-format", seen)
+        self.assertNotIn("python:ruff-check", seen)
+        self.assertIn("python:unittest", seen)
+        self.assertIn("rust:fmt", seen)
 
 
 class ZeroStepsGuardTests(unittest.TestCase):
@@ -926,6 +1058,35 @@ class DoctorAccuracyTests(unittest.TestCase):
                 probed = check.probe_tool_version("java")
         self.assertIn("17.0.9", probed or "")
 
+    @unittest.skipIf(os.name == "nt", "POSIX shell script fixture")
+    def test_uv_probe_exit_status_decides_installed(self) -> None:
+        """A failed uv probe is not installed; a versioned exit 0 is."""
+        cases = [
+            ("echo 'uv 0.9.0'\nexit 1\n", None),
+            ("echo 'uv 0.9.0'\n", "uv 0.9.0"),
+            ("echo garbage\n", None),
+            ("exit 1\n", None),
+            ("", None),
+        ]
+        for script, expected in cases:
+            with self.subTest(script=script), tempfile.TemporaryDirectory() as directory:
+                uv = Path(directory) / "uv"
+                uv.write_text(f"#!/bin/sh\n{script}", encoding="utf-8")
+                uv.chmod(0o755)
+                env = {"PATH": directory + os.pathsep + os.environ.get("PATH", "")}
+                with mock.patch.dict(os.environ, env):
+                    probed = check.probe_tool_version("uv")
+                    rows = check.collect_doctor_rows(
+                        Path("repo"),
+                        probe=lambda name, bound=probed: bound if name == "uv" else None,
+                    )
+                row = {r.tool: r for r in rows}["uv"]
+                self.assertEqual(row.version, expected)
+                if expected is None and script != "echo garbage\n":
+                    self.assertIsNone(probed)
+                elif expected is not None:
+                    self.assertEqual(probed, expected)
+
     def test_doctor_json_format(self) -> None:
         """--doctor --format json emits JSON rows on stdout."""
 
@@ -972,6 +1133,65 @@ class FixReportingMainTests(unittest.TestCase):
         self.assertEqual(fixed[0]["files"], ["crates/x.rs"])
         kinds = [e["event"] for e in events]
         self.assertLess(kinds.index("fixed"), kinds.index("summary"))
+
+    def test_main_fix_reports_rewritten_already_dirty_files(self) -> None:
+        """A file dirty before the run is reported when --fix rewrites it."""
+        out, err = io.StringIO(), io.StringIO()
+        reporter = check.zxcp_ci.JsonReporter(out=out, err=err)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "crates").mkdir()
+            (root / "crates" / "dirty_rewritten.txt").write_text("before\n", encoding="utf-8")
+            (root / "crates" / "dirty_untouched.txt").write_text("dirty\n", encoding="utf-8")
+            (root / "crates" / "clean_fixed.txt").write_text("clean\n", encoding="utf-8")
+
+            class RewritingRunner(FakeRunner):
+                """Fake runner that rewrites files like a formatter."""
+
+                def run(
+                    self,
+                    step: check.zxcp_ci.Step,
+                    *,
+                    fix: bool = False,
+                    timeout: float | None = None,
+                    on_tick: object = None,
+                ) -> check.zxcp_ci.StepResult:
+                    """Rewrite two files, leaving the third untouched."""
+                    (root / "crates" / "dirty_rewritten.txt").write_text(
+                        "after\n", encoding="utf-8"
+                    )
+                    (root / "crates" / "clean_fixed.txt").write_text("fixed\n", encoding="utf-8")
+                    return super().run(step, fix=fix, timeout=timeout, on_tick=on_tick)
+
+            with (
+                mock.patch.object(check.zxcp_ci, "repo_root", return_value=root),
+                mock.patch.object(
+                    check,
+                    "_working_tree_paths",
+                    side_effect=[
+                        {"crates/dirty_rewritten.txt", "crates/dirty_untouched.txt"},
+                        {
+                            "crates/dirty_rewritten.txt",
+                            "crates/dirty_untouched.txt",
+                            "crates/clean_fixed.txt",
+                        },
+                    ],
+                ),
+            ):
+                code = check.main(
+                    ["--fix", "--only", "rust:fmt", "--format", "json"],
+                    runner=RewritingRunner(),
+                    reporter=reporter,
+                    which=lambda _name: "/bin/tool",
+                    log_dir=root / "logs",
+                )
+        self.assertEqual(code, 0)
+        events = [json.loads(line) for line in out.getvalue().splitlines()]
+        fixed = [e for e in events if e["event"] == "fixed"]
+        self.assertEqual(len(fixed), 1)
+        self.assertEqual(
+            fixed[0]["files"], ["crates/clean_fixed.txt", "crates/dirty_rewritten.txt"]
+        )
 
 
 class TimeoutValidationTests(unittest.TestCase):

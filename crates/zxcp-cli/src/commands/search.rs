@@ -15,7 +15,7 @@ use crate::{
         source_candidate_label, sources_for_installed_all,
     },
     config::DATABASE_FILE,
-    output::Failure,
+    output::{Failure, escape_terminal},
 };
 
 /// One series returned by a source search.
@@ -107,9 +107,19 @@ pub(crate) async fn run_search(
         Err(message) => return Failure::Usage.report(stdout, stderr, &message, json),
     };
     let database = data_dir.join(DATABASE_FILE);
+    // A colon prefix naming an installed package lists sources only for that
+    // package; any other prefix stays part of a whole source name.
+    let named_package = selector
+        .and_then(|value| value.split_once(':'))
+        .map(|(package, _)| package.to_owned());
     let prepared = tokio::task::spawn_blocking(move || {
         let store = Store::open(&database)?;
-        let installed = store.list_installed()?;
+        let mut installed = store.list_installed()?;
+        let named_package =
+            named_package.filter(|package| installed.iter().any(|row| &row.package == package));
+        if let Some(package) = &named_package {
+            installed.retain(|row| row.package == *package);
+        }
         let declared: Vec<String> = installed
             .iter()
             .filter(|row| !row.extension_lib.is_empty())
@@ -321,7 +331,11 @@ fn emit_search(
     for result in results {
         lines.push(format!(
             "TITLE={} URL={} COVER={} SOURCE={} PACKAGE={}",
-            result.title, result.url, result.thumbnail_url, result.source_name, result.package
+            escape_terminal(&result.title),
+            escape_terminal(&result.url),
+            escape_terminal(&result.thumbnail_url),
+            escape_terminal(&result.source_name),
+            escape_terminal(&result.package)
         ));
     }
     if lines.is_empty() {
@@ -330,7 +344,8 @@ fn emit_search(
     for error in &details.errors {
         lines.push(format!(
             "warning: source {} failed: {}",
-            error.source_id, error.message
+            escape_terminal(&error.source_id),
+            escape_terminal(&error.message)
         ));
     }
     let human = lines.join("\n");

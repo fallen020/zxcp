@@ -143,6 +143,26 @@ pub struct ChapterFailure {
     pub failed_pages: Vec<String>,
 }
 
+/// Failure to record a completed download job.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FinishError {
+    /// This run no longer holds the job claim, so recording was refused on
+    /// the claim token. Files this attempt already published are stale and
+    /// must be removed by the caller.
+    #[error("{0}")]
+    ClaimLost(String),
+    /// Recording failed for another reason. Published files and the staging
+    /// marker are kept, so a rerun can recover the published archive.
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<String> for FinishError {
+    fn from(message: String) -> Self {
+        FinishError::Other(message)
+    }
+}
+
 /// Persists the state of one Download Job.
 pub trait JobHandle {
     /// Records that the download started in `staging`.
@@ -154,7 +174,7 @@ pub trait JobHandle {
         staging: &Path,
         total: usize,
         downloaded: usize,
-    ) -> impl Future<Output = Result<(), String>> + Send;
+    ) -> impl Future<Output = Result<(), FinishError>> + Send;
 
     /// Records a failed download with the page counts reached so far.
     fn fail(
@@ -168,7 +188,13 @@ pub trait JobHandle {
 
 struct Paths {
     series_dir: PathBuf,
+    /// Chapter staging container recorded in the job row. Never written to
+    /// directly once a claim is held; pages and metadata go to `attempt`.
     staging: PathBuf,
+    /// This claim attempt's own writable directory inside `staging`,
+    /// allocated after `job.start` succeeds so a superseded zombie worker
+    /// and its successor never share writable staging.
+    attempt: PathBuf,
     destination: PathBuf,
 }
 
@@ -199,6 +225,164 @@ fn allocate_staging(series_dir: &Path) -> Result<PathBuf, String> {
         }
     }
     Err("could not allocate a staging directory".to_owned())
+}
+
+/// Parses an attempt directory name: `.staging-attempt` is 0 and
+/// `.staging-attempt-<n>` is n. Anything else is not an attempt directory.
+fn attempt_suffix(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix(".staging-attempt")?;
+    if rest.is_empty() {
+        return Some(0);
+    }
+    rest.strip_prefix('-')?.parse().ok()
+}
+
+/// Lists attempt subdirectories of a chapter staging container, newest
+/// (highest suffix) first.
+fn attempt_dirs(chapter: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<(u64, PathBuf)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(chapter) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(suffix) = attempt_suffix(&name) else {
+                continue;
+            };
+            let path = entry.path();
+            let is_dir = path
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
+            if is_dir {
+                dirs.push((suffix, path));
+            }
+        }
+    }
+    dirs.sort_by(|left, right| right.cmp(left));
+    dirs.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Allocates a fresh attempt directory inside `chapter`. `create_dir` makes
+/// the allocation atomic, so two attempts allocating at the same moment
+/// (a zombie and its successor) always receive different directories.
+fn allocate_attempt(chapter: &Path) -> Result<PathBuf, String> {
+    for suffix in 0u32..=10_000 {
+        let name = if suffix == 0 {
+            ".staging-attempt".to_owned()
+        } else {
+            format!(".staging-attempt-{suffix}")
+        };
+        let path = chapter.join(name);
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("could not allocate an attempt staging directory".to_owned())
+}
+
+fn has_non_owner_entry(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .is_ok_and(|entries| entries.flatten().any(|entry| entry.file_name() != ".owner"))
+}
+
+/// Moves entries from `from` into `to` (same filesystem, so renames are
+/// cheap), manifest first. Strict for entries that still exist after a
+/// failed rename, mirroring the stale-page discard in `stage_pages`: a
+/// predecessor entry must never be silently left behind while new page URLs
+/// are recorded. An entry that vanished under a racing zombie is ignored.
+fn move_entries(from: &Path, to: &Path, flat_chapter: bool) -> Result<(), String> {
+    let entries =
+        fs::read_dir(from).map_err(|error| format!("cannot list staging directory: {error}"))?;
+    let mut items: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if flat_chapter && (name == ".owner" || attempt_suffix(&name.to_string_lossy()).is_some()) {
+            continue;
+        }
+        items.push((name, entry.path()));
+    }
+    items.sort_by(|left, right| {
+        (left.0 != ".pages")
+            .cmp(&(right.0 != ".pages"))
+            .then(left.0.cmp(&right.0))
+    });
+    for (name, path) in items {
+        match fs::rename(&path, to.join(&name)) {
+            Ok(()) => {}
+            Err(_error) if path.symlink_metadata().is_err() => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot adopt staged entry {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+enum BoundAttempt {
+    /// A predecessor's published archive verified; the caller finishes the
+    /// claim against it and removes the chapter staging container.
+    Recovered(PublishedArchive),
+    /// The attempt directory this claim now writes into.
+    Ready(PathBuf),
+}
+
+/// Binds this claim attempt to its own writable staging directory.
+///
+/// Runs only after `job.start` has won the claim, so nothing here touches a
+/// live owner's staging. First the published-archive recovery scan runs
+/// against each predecessor attempt directory (or, when none exist yet, the
+/// legacy flat chapter directory itself): a verified marker recovers with
+/// zero fetches. Otherwise a fresh attempt directory is allocated and the
+/// chosen predecessor's pages are adopted into it by rename, after which
+/// `stage_pages` applies the usual strict manifest rules there. A zombie
+/// still writing to its own attempt path finds that path renamed away or
+/// emptied, so its writes fail instead of interleaving with the successor's.
+fn bind_attempt(
+    request: &ChapterRequest,
+    chapter: &Path,
+    series_dir: &Path,
+) -> Result<BoundAttempt, String> {
+    let attempts = attempt_dirs(chapter);
+    let had_attempts = !attempts.is_empty();
+    let candidates: Vec<PathBuf> = if had_attempts {
+        attempts.clone()
+    } else {
+        vec![chapter.to_path_buf()]
+    };
+    for candidate in &candidates {
+        if let Some(marker) =
+            recover_or_discard_published(candidate, &request.page_urls, series_dir)
+        {
+            return Ok(BoundAttempt::Recovered(marker));
+        }
+    }
+    let predecessor = attempts
+        .iter()
+        .find(|path| path.join(".pages").exists())
+        .or_else(|| attempts.iter().find(|path| has_non_owner_entry(path)));
+    let attempt = allocate_attempt(chapter)?;
+    match predecessor {
+        Some(path) => {
+            let renamed = fs::remove_dir(&attempt).is_ok() && fs::rename(path, &attempt).is_ok();
+            if !renamed {
+                if !attempt.is_dir() {
+                    fs::create_dir(&attempt).map_err(|error| error.to_string())?;
+                }
+                move_entries(path, &attempt, false)?;
+                let _ = fs::remove_dir(path);
+            }
+        }
+        None if !had_attempts => move_entries(chapter, &attempt, true)?,
+        None => {}
+    }
+    // Recovery on a legacy flat directory may have recreated the chapter
+    // container without its owner file; restore the chapter binding the
+    // next run's owner check relies on.
+    write_staging_owner(chapter, request)?;
+    Ok(BoundAttempt::Ready(attempt))
 }
 
 fn staging_owner_text(request: &ChapterRequest) -> String {
@@ -248,8 +432,27 @@ fn prepare_paths(request: &ChapterRequest, padding_width: usize) -> Result<Paths
     {
         Some(path) => {
             let candidate = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            let owned = fs::read_to_string(candidate.join(".owner"))
-                .is_ok_and(|text| text == expected_owner);
+            // An attempt directory supplied directly is normalized back to
+            // its chapter container, which stays the recorded staging path;
+            // the attempt binding itself is redone after the claim.
+            let (candidate, owned) = if candidate
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| attempt_suffix(name).is_some())
+            {
+                let parent = candidate
+                    .parent()
+                    .map_or_else(|| candidate.clone(), Path::to_path_buf);
+                let owned = fs::read_to_string(parent.join(".owner"))
+                    .is_ok_and(|text| text == expected_owner)
+                    || fs::read_to_string(candidate.join(".owner"))
+                        .is_ok_and(|text| text == expected_owner);
+                (parent, owned)
+            } else {
+                let owned = fs::read_to_string(candidate.join(".owner"))
+                    .is_ok_and(|text| text == expected_owner);
+                (candidate, owned)
+            };
             if owned {
                 candidate
             } else {
@@ -274,9 +477,11 @@ fn prepare_paths(request: &ChapterRequest, padding_width: usize) -> Result<Paths
             staging.display()
         ));
     }
+    let attempt = staging.clone();
     Ok(Paths {
         series_dir,
         staging,
+        attempt,
         destination,
     })
 }
@@ -297,6 +502,45 @@ fn remove_entry_path(path: &Path) {
         }
         Err(_) => {}
     }
+}
+
+/// Removes one stale staging entry, surfacing failures instead of ignoring
+/// them: a survivor must never sit under freshly recorded page URLs.
+fn remove_entry_path_strict(path: &Path) -> Result<(), String> {
+    let failure = |error: std::io::Error| {
+        format!(
+            "cannot remove stale staged entry {}: {error}",
+            path.display()
+        )
+    };
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            fs::remove_dir_all(path).map_err(failure)
+        }
+        Ok(_) => fs::remove_file(path).map_err(failure),
+        Err(error) => Err(failure(error)),
+    }
+}
+
+/// Discards every non-metadata staging entry. The old manifest is left in
+/// place, so a failure here leaves the staging directory in the same
+/// mismatched (or manifest-less) state a retry discards again.
+fn discard_stale_pages(staging: &Path) -> Result<(), String> {
+    let entries =
+        fs::read_dir(staging).map_err(|error| format!("cannot list staging directory: {error}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if matches!(
+            name.as_ref(),
+            ".pages" | ".owner" | "ComicInfo.xml" | "archive.cbz"
+        ) {
+            continue;
+        }
+        remove_entry_path_strict(&entry.path())?;
+    }
+    Ok(())
 }
 
 const STAGING_META_FILES: [&str; 5] = [
@@ -548,9 +792,25 @@ fn verify_published_archive(
     has_info && seen.len() == total
 }
 
+/// Whether a marker destination sits directly in `expected_series_dir`.
+///
+/// Both sides are canonicalized (falling back to the recorded path when a
+/// side no longer resolves), as `prepare_paths` canonicalizes the requested
+/// series directory: a marker recorded through a symlinked spelling of the
+/// same directory must still match, and a stale marker recorded for another
+/// output directory must not. Only the parent is compared, so archives
+/// claimed under a `-2`, `-3`, ... name by `publish_no_replace` match too.
+fn destination_in_series_dir(destination: &Path, expected_series_dir: &Path) -> bool {
+    let destination = fs::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
+    let expected =
+        fs::canonicalize(expected_series_dir).unwrap_or_else(|_| expected_series_dir.to_path_buf());
+    destination.parent() == Some(expected.as_path())
+}
+
 fn recover_or_discard_published(
     staging: &Path,
     current_urls: &[String],
+    expected_series_dir: &Path,
 ) -> Option<PublishedArchive> {
     let marker = read_published_archive(staging)?;
     // Markers written before series directories were canonicalized can hold
@@ -558,6 +818,14 @@ fn recover_or_discard_published(
     // changed working directory would recover the wrong file. Discard the
     // marker and rebuild from staging instead.
     if !marker.destination.is_absolute() || !marker.cover.is_absolute() {
+        let _ = fs::remove_file(staging.join(".published"));
+        return None;
+    }
+    // A marker left by an attempt for another output directory names an
+    // archive outside the requested series directory. Recovering it would
+    // finish this job against the wrong output, so discard only the marker
+    // and let the download rebuild into the requested directory.
+    if !destination_in_series_dir(&marker.destination, expected_series_dir) {
         let _ = fs::remove_file(staging.join(".published"));
         return None;
     }
@@ -692,11 +960,10 @@ where
     })
     .await
     .unwrap_or(None);
-    let missing_manifest = manifest.is_none();
-    let manifest_matches = match manifest.as_ref() {
-        Some(urls) => urls == &request.page_urls,
-        None => true,
-    };
+    // No manifest means nothing proves the staged pages belong to this page
+    // list, so they are discarded below exactly like a mismatched manifest.
+    // A freshly allocated staging directory has no pages to discard.
+    let manifest_matches = matches!(manifest.as_ref(), Some(urls) if urls == &request.page_urls);
     let existing = if manifest_matches {
         spawn_blocking({
             let staging = staging.to_path_buf();
@@ -705,27 +972,18 @@ where
         .await
         .unwrap_or_default()
     } else {
-        let _ = spawn_blocking({
+        // New URLs are recorded only after every stale entry is gone; a
+        // removal failure aborts here and leaves the old manifest in place.
+        let discarded = spawn_blocking({
             let staging = staging.to_path_buf();
-            move || {
-                if let Ok(entries) = fs::read_dir(&staging) {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name();
-                        let name = name.to_string_lossy();
-                        if name == ".pages"
-                            || name == ".owner"
-                            || name == "ComicInfo.xml"
-                            || name == "archive.cbz"
-                        {
-                            continue;
-                        }
-                        remove_entry_path(&entry.path());
-                    }
-                }
-                let _ = fs::remove_file(pages_manifest(&staging));
-            }
+            move || discard_stale_pages(&staging)
         })
         .await;
+        match discarded {
+            Ok(Ok(())) => {}
+            Ok(Err(message)) => return Err((message, 0)),
+            Err(error) => return Err((error.to_string(), 0)),
+        }
         HashMap::new()
     };
     let mut staged: Vec<StagedFile> = existing
@@ -737,7 +995,7 @@ where
             file_name: format!("{number:03}.{extension}"),
         })
         .collect();
-    if !manifest_matches || missing_manifest {
+    if !manifest_matches {
         let written = spawn_blocking({
             let staging = staging.to_path_buf();
             let urls = request.page_urls.clone();
@@ -948,7 +1206,7 @@ where
         move || prepare_paths(&request, padding_width)
     })
     .await;
-    let paths = match prepared {
+    let mut paths = match prepared {
         Ok(Ok(paths)) => paths,
         Ok(Err(message)) => {
             return Err(fail_chapter(job, None, total, 0, &message, Vec::new()).await);
@@ -960,13 +1218,39 @@ where
     if let Err(message) = job.start(&paths.staging).await {
         return Err(fail_chapter(job, Some(&paths.staging), total, 0, &message, Vec::new()).await);
     }
-    let published = spawn_blocking({
+    // The claim is held from here on, so this attempt may bind its own
+    // writable directory inside the chapter container and adopt a
+    // predecessor's pages or verified published archive from there.
+    let bound = spawn_blocking({
+        let request = request.clone();
         let staging = paths.staging.clone();
-        let page_urls = request.page_urls.clone();
-        move || recover_or_discard_published(&staging, &page_urls)
+        let series_dir = paths.series_dir.clone();
+        move || bind_attempt(&request, &staging, &series_dir)
     })
-    .await
-    .unwrap_or(None);
+    .await;
+    let published = match bound {
+        Ok(Ok(BoundAttempt::Recovered(marker))) => Some(marker),
+        Ok(Ok(BoundAttempt::Ready(attempt))) => {
+            paths.attempt = attempt;
+            None
+        }
+        Ok(Err(message)) => {
+            return Err(
+                fail_chapter(job, Some(&paths.staging), total, 0, &message, Vec::new()).await,
+            );
+        }
+        Err(error) => {
+            return Err(fail_chapter(
+                job,
+                Some(&paths.staging),
+                total,
+                0,
+                &error.to_string(),
+                Vec::new(),
+            )
+            .await);
+        }
+    };
     if let Some(published) = published {
         let mut warning: Option<String> = None;
         if let Err(message) = job
@@ -996,7 +1280,7 @@ where
 
     let fetch = Arc::new(fetch);
     let (staged, failed_pages) =
-        match stage_pages(&request, &paths.staging, &fetch, &retry, &page_permits).await {
+        match stage_pages(&request, &paths.attempt, &fetch, &retry, &page_permits).await {
             Ok(staged) => staged,
             Err((message, staged_count)) => {
                 return Err(fail_chapter(
@@ -1028,7 +1312,7 @@ where
     }
 
     let (cover_bytes, cover_extension) =
-        match select_cover(&request, &staged, &paths.staging, &fetch).await {
+        match select_cover(&request, &staged, &paths.attempt, &fetch).await {
             Ok(cover) => cover,
             Err(message) => {
                 return Err(fail_chapter(
@@ -1045,7 +1329,7 @@ where
     let metadata = flatten(
         spawn_blocking({
             let request = request.clone();
-            let staging = paths.staging.clone();
+            let staging = paths.attempt.clone();
             move || write_metadata(&request, &staging)
         })
         .await,
@@ -1069,10 +1353,10 @@ where
             extension: page.extension,
         })
         .collect();
-    let assembled = paths.staging.join("archive.cbz");
+    let assembled = paths.attempt.join("archive.cbz");
     let archive = flatten(
         spawn_blocking({
-            let staging = paths.staging.clone();
+            let staging = paths.attempt.clone();
             let assembled = assembled.clone();
             move || write_cbz(&staging, &entries, &assembled)
         })
@@ -1089,11 +1373,18 @@ where
         )
         .await);
     }
-    let cover_temp = paths.staging.join(format!("cover.{cover_extension}"));
+    let cover_temp = paths.attempt.join(format!("cover.{cover_extension}"));
+    // Write through a sibling and rename, so a retained staged cover that
+    // publishing hard-linked to the published cover is never rewritten in
+    // place: the rename swaps in a new inode and leaves the old one intact.
+    let cover_part = paths.attempt.join(format!("cover.{cover_extension}.part"));
     let cover_written = flatten(
         spawn_blocking({
             let cover_temp = cover_temp.clone();
-            move || fs::write(cover_temp, &cover_bytes)
+            move || {
+                fs::write(&cover_part, &cover_bytes)?;
+                fs::rename(&cover_part, &cover_temp)
+            }
         })
         .await,
     );
@@ -1133,7 +1424,7 @@ where
         spawn_blocking({
             let assembled = assembled.clone();
             let destination = paths.destination.clone();
-            let staging = paths.staging.clone();
+            let staging = paths.attempt.clone();
             let cover = cover.clone();
             let page_urls = request.page_urls.clone();
             move || {
@@ -1171,8 +1462,25 @@ where
         }
     };
     let mut warning: Option<String> = None;
-    if let Err(message) = job.finish(&paths.staging, total, downloaded).await {
-        warning = Some(format!("cannot record completed download job: {message}"));
+    match job.finish(&paths.staging, total, downloaded).await {
+        Ok(()) => {}
+        Err(FinishError::ClaimLost(message)) => {
+            // The claim token check refused this attempt after it already
+            // published. Remove exactly the cover and archive paths this
+            // attempt claimed through publish_no_replace: a successor or a
+            // pre-existing file holds a different path, so neither is touched.
+            let remove_destination = destination.clone();
+            let remove_cover = cover.clone();
+            let _ = spawn_blocking(move || {
+                let _ = fs::remove_file(remove_cover);
+                let _ = fs::remove_file(remove_destination);
+            })
+            .await;
+            warning = Some(format!("cannot record completed download job: {message}"));
+        }
+        Err(FinishError::Other(message)) => {
+            warning = Some(format!("cannot record completed download job: {message}"));
+        }
     }
     if warning.is_none() {
         warning = flatten(
@@ -1243,7 +1551,7 @@ mod tests {
             _staging: &Path,
             _total: usize,
             _downloaded: usize,
-        ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        ) -> impl std::future::Future<Output = Result<(), super::FinishError>> + Send {
             std::future::ready(Ok(()))
         }
 

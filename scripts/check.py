@@ -19,6 +19,7 @@ with a printed note; detection never fails because no base exists.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -317,7 +318,9 @@ def parse_only(raw: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
         raw: Comma-separated scope names and step ids.
 
     Returns:
-        Selected scopes and step ids, each in canonical run order.
+        Whole scopes named in the value and step ids named in the
+        value, each in canonical run order. A step id does not add
+        its whole scope; a scope named beside a step runs in full.
 
     Raises:
         ValueError: If the value is empty or names an unknown entry.
@@ -330,9 +333,6 @@ def parse_only(raw: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
         resolved.extend(_resolve_only_token(part))
     scopes = tuple(scope for scope in SCOPES if scope in resolved)
     ids = tuple(step_id for scope in SCOPES for step_id in STEP_IDS[scope] if step_id in resolved)
-    if ids:
-        id_scopes = tuple(scope for scope in SCOPES if any(i in ids for i in STEP_IDS[scope]))
-        scopes = tuple(scope for scope in SCOPES if scope in scopes or scope in id_scopes)
     return scopes, ids
 
 
@@ -633,7 +633,8 @@ def changed_scopes(
     A change under ``bridge-jvm/`` or to ``scripts/build-bridge.py``
     also selects the rust scope and flags bridge-before-rust order:
     the Rust build embeds the bridge JAR when present, so the JVM
-    step must rebuild it first.
+    step must rebuild it first. Unknown changed paths select every
+    scope with the same JVM-first order.
 
     Args:
         root: Repository root directory.
@@ -647,7 +648,7 @@ def changed_scopes(
     """
     paths, notes = changed_paths(root, explicit_base=explicit_base, environ=environ)
     if paths is None:
-        return SCOPES, notes, False, None
+        return SCOPES, notes, True, None
     selected: set[str] = set()
     for scope, prefixes in CHANGED_PREFIXES:
         if any(
@@ -678,8 +679,9 @@ def _selected_steps(
     Args:
         root: Repository root directory.
         ctx: Builder context.
-        scopes: Selected scopes in canonical order.
-        ids: Selected step ids; empty means whole scopes.
+        scopes: Whole scopes to run in full, in canonical order.
+        ids: Individual steps to run; steps in a whole scope run
+            anyway, so naming a scope and its own step runs it once.
         jvm_first: Schedule the JVM step before the Rust steps (used
             when bridge inputs changed; steps are reported in this
             execution order).
@@ -687,14 +689,19 @@ def _selected_steps(
     Returns:
         Steps to run, in run order.
     """
-    order = list(scopes)
+    order = [
+        scope
+        for scope in SCOPES
+        if scope in scopes or any(step_id in ids for step_id in STEP_IDS[scope])
+    ]
     if jvm_first and "jvm" in order and "rust" in order:
         order.remove("jvm")
         order.insert(order.index("rust"), "jvm")
     steps: list[Step] = []
     for scope in order:
+        whole = scope in scopes
         for step in GATES[scope](root, ctx):
-            if ids and step.id not in ids:
+            if not whole and step.id not in ids:
                 continue
             steps.append(step)
     return steps
@@ -751,6 +758,47 @@ def _working_tree_paths(root: Path) -> set[str]:
     return paths
 
 
+def _file_fingerprint(path: Path) -> str | None:
+    """Return a hash of the file bytes, or ``None`` when unreadable.
+
+    Args:
+        path: File to hash.
+
+    Returns:
+        Hex content hash, or ``None`` when the file cannot be read.
+    """
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(65536), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def _fixed_files(root: Path, before: Mapping[str, str | None]) -> list[str]:
+    """Return files rewritten since the ``before`` snapshot.
+
+    A path is reported when it became dirty during the run, or when it
+    was already dirty and its bytes changed during the run. Already
+    dirty files left untouched are not reported.
+
+    Args:
+        root: Repository root directory.
+        before: Content fingerprint per path dirty before the run.
+
+    Returns:
+        Sorted repository-relative paths the run rewrote.
+    """
+    after = _working_tree_paths(root)
+    return [
+        path
+        for path in sorted(set(before) | after)
+        if path not in before or before[path] != _file_fingerprint(root / path)
+    ]
+
+
 @dataclass(frozen=True)
 class DoctorRow:
     """One expected-tool row of the ``--doctor`` report.
@@ -784,6 +832,7 @@ def probe_tool_version(name: str) -> str | None:
     Returns:
         The tool's full version output, its path when the probe
         itself fails or prints nothing, or ``None`` when missing.
+        A failed ``uv`` probe returns ``None`` instead of its path.
     """
     if name == "java":
         java_home = os.environ.get("JAVA_HOME", "").strip()
@@ -802,9 +851,13 @@ def probe_tool_version(name: str) -> str | None:
             [path, flag], capture_output=True, text=True, timeout=10, check=False
         )
     except (OSError, subprocess.TimeoutExpired):
-        return path
+        return None if name == "uv" else path
+    if name == "uv" and result.returncode != 0:
+        return None
     text = (result.stdout or result.stderr).strip()
-    return text if text else path
+    if text:
+        return text
+    return None if name == "uv" else path
 
 
 def collect_doctor_rows(
@@ -848,6 +901,9 @@ def collect_doctor_rows(
     actionlint_found = actionlint_probe.strip().splitlines()[0] if actionlint_probe else None
     git_raw = probe("git")
     uv_raw = probe("uv")
+    uv_version: str | None = None
+    if uv_raw and re.match(r"uv \d+\.\d+(?:\.\d+)?", uv_raw.strip()):
+        uv_version = uv_raw.strip().splitlines()[0]
     return [
         DoctorRow(
             "git",
@@ -858,7 +914,7 @@ def collect_doctor_rows(
         ),
         DoctorRow(
             "uv",
-            uv_raw.strip().splitlines()[0] if uv_raw else None,
+            uv_version,
             "any (gate runs pinned ruff 0.17.6 through uv)",
             "install uv",
         ),
@@ -1182,10 +1238,14 @@ def main(
             reasons["jvm"] = "bridge input changed; runs before rust"
 
     force_python = (
-        (bool(ids) and all(i.startswith("python:") for i in ids)) or args.quick or args.fix
+        (bool(ids) and all(i.startswith("python:") for i in ids))
+        or any(i in ("python:ruff-format", "python:ruff-check") for i in ids)
+        or args.quick
+        or args.fix
     )
     python_changed = False
-    if "python" in scopes and not force_python:
+    python_selected = "python" in scopes or any(i.startswith("python:") for i in ids)
+    if python_selected and not force_python:
         if changed_mode:
             python_changed = changed_path_set is None or any(
                 _is_python_check_file(path) for path in changed_path_set
@@ -1233,7 +1293,11 @@ def main(
         effective_jobs = 1
     active_runner = runner or zxcp_ci.SubprocessRunner(verbose=args.verbose)
     active_log_dir = log_dir if log_dir is not None else zxcp_ci.default_log_dir(root)
-    fix_before = _working_tree_paths(root) if args.fix else set()
+    fix_before = (
+        {path: _file_fingerprint(root / path) for path in _working_tree_paths(root)}
+        if args.fix
+        else {}
+    )
     fix_started = time.monotonic()
     results, code = zxcp_ci.run_steps(
         steps,
@@ -1248,9 +1312,9 @@ def main(
         emit_summary=not args.fix,
     )
     if args.fix:
-        newly_fixed = sorted(_working_tree_paths(root) - fix_before)
-        if newly_fixed:
-            active_reporter.fixed_files(newly_fixed)
+        fixed_files = _fixed_files(root, fix_before)
+        if fixed_files:
+            active_reporter.fixed_files(fixed_files)
         active_reporter.summary(results, time.monotonic() - fix_started)
     if any(
         result.step.id == "workflow:actionlint" and result.skip_reason == ACTIONLINT_MISSING_REASON

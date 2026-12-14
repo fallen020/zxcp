@@ -9,8 +9,12 @@ import java.nio.channels.OverlappingFileLockException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.Properties
 import java.util.UUID
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.LockSupport
 
@@ -118,12 +122,20 @@ class InMemorySharedPreferences(
     private val backingFile: File? = null,
 ) : SharedPreferences {
     private val values = ConcurrentHashMap<String, Any>()
+    private var loadedStamp: Pair<FileTime, Long>? = null
 
     init {
-        backingFile?.let { loadFrom(it, values) }
+        backingFile?.let { file ->
+            loadedStamp = fileStamp(file)
+            loadFrom(file, values)
+        }
     }
 
-    override fun getAll(): MutableMap<String, *> = synchronized(values) { values.toMutableMap() }
+    override fun getAll(): MutableMap<String, *> =
+        synchronized(values) {
+            refreshFromFileIfChanged()
+            values.toMutableMap()
+        }
 
     // Every read takes the same monitor the editor flush applies under, so
     // one applied edit is never observed half-applied through any getter.
@@ -132,6 +144,7 @@ class InMemorySharedPreferences(
         defValue: String?,
     ): String? =
         synchronized(values) {
+            refreshFromFileIfChanged()
             val stored = values[key] ?: return defValue
             stored as? String ?: throw ClassCastException("preference $key does not hold a String")
         }
@@ -141,6 +154,7 @@ class InMemorySharedPreferences(
         defValues: MutableSet<String>?,
     ): MutableSet<String>? =
         synchronized(values) {
+            refreshFromFileIfChanged()
             val stored = values[key] ?: return defValues
             val set =
                 stored as? Set<*> ?: throw ClassCastException("preference $key does not hold a string set")
@@ -152,6 +166,7 @@ class InMemorySharedPreferences(
         defValue: Int,
     ): Int =
         synchronized(values) {
+            refreshFromFileIfChanged()
             val stored = values[key] ?: return defValue
             stored as? Int ?: throw ClassCastException("preference $key does not hold a Int")
         }
@@ -161,6 +176,7 @@ class InMemorySharedPreferences(
         defValue: Long,
     ): Long =
         synchronized(values) {
+            refreshFromFileIfChanged()
             val stored = values[key] ?: return defValue
             stored as? Long ?: throw ClassCastException("preference $key does not hold a Long")
         }
@@ -170,6 +186,7 @@ class InMemorySharedPreferences(
         defValue: Float,
     ): Float =
         synchronized(values) {
+            refreshFromFileIfChanged()
             val stored = values[key] ?: return defValue
             stored as? Float ?: throw ClassCastException("preference $key does not hold a Float")
         }
@@ -179,11 +196,16 @@ class InMemorySharedPreferences(
         defValue: Boolean,
     ): Boolean =
         synchronized(values) {
+            refreshFromFileIfChanged()
             val stored = values[key] ?: return defValue
             stored as? Boolean ?: throw ClassCastException("preference $key does not hold a Boolean")
         }
 
-    override fun contains(key: String): Boolean = synchronized(values) { values.containsKey(key) }
+    override fun contains(key: String): Boolean =
+        synchronized(values) {
+            refreshFromFileIfChanged()
+            values.containsKey(key)
+        }
 
     override fun edit(): SharedPreferences.Editor = EditorImpl()
 
@@ -280,11 +302,51 @@ class InMemorySharedPreferences(
                     persistLocked(merged)
                     values.clear()
                     values.putAll(merged)
+                    loadedStamp = fileStamp(file)
                 }
                 staged.clear()
                 removed.clear()
                 clearAll = false
             }
+        }
+    }
+
+    // Caller holds the values monitor, matching the editor flush lock order.
+    // A malformed replacement keeps the last-good values: its stamp is
+    // acknowledged so reads serve the cache until the stamp changes, then
+    // the reload is retried.
+    private fun refreshFromFileIfChanged() {
+        val file = backingFile ?: return
+        if (fileStamp(file) == loadedStamp) {
+            return
+        }
+        withStoreLock {
+            val stamp = fileStamp(file)
+            if (stamp == loadedStamp) {
+                return@withStoreLock
+            }
+            val reloaded = LinkedHashMap<String, Any>()
+            try {
+                loadFrom(file, reloaded)
+            } catch (_: IllegalStateException) {
+                loadedStamp = stamp
+                return@withStoreLock
+            }
+            values.clear()
+            values.putAll(reloaded)
+            loadedStamp = stamp
+        }
+    }
+
+    private fun fileStamp(file: File?): Pair<FileTime, Long>? {
+        if (file == null || !file.isFile) {
+            return null
+        }
+        return try {
+            val attributes = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+            attributes.lastModifiedTime() to attributes.size()
+        } catch (_: IOException) {
+            null
         }
     }
 
@@ -299,6 +361,8 @@ class InMemorySharedPreferences(
         try {
             file.inputStream().use { properties.load(it) }
         } catch (error: IOException) {
+            throw IllegalStateException("cannot read preferences file ${file.path}: ${error.message}", error)
+        } catch (error: IllegalArgumentException) {
             throw IllegalStateException("cannot read preferences file ${file.path}: ${error.message}", error)
         }
         for (name in properties.stringPropertyNames()) {
@@ -317,7 +381,8 @@ class InMemorySharedPreferences(
         directory.mkdirs()
         val temporary = File(directory, file.name + ".tmp-" + UUID.randomUUID().toString())
         try {
-            temporary.outputStream().use { properties.store(it, null) }
+            createPrivateTempFile(temporary)
+            Files.newOutputStream(temporary.toPath()).use { properties.store(it, null) }
             moveIntoPlace(temporary, file)
         } catch (error: IOException) {
             temporary.delete()
@@ -326,6 +391,7 @@ class InMemorySharedPreferences(
     }
 
     private fun withStoreLock(block: () -> Unit) {
+        checkNotInterrupted()
         val file = backingFile
         if (file == null) {
             block()
@@ -347,12 +413,14 @@ class InMemorySharedPreferences(
                         }
                     if (lock != null) {
                         try {
+                            checkNotInterrupted()
                             block()
                         } finally {
                             lock.release()
                         }
                         return
                     }
+                    checkNotInterrupted()
                     if (System.currentTimeMillis() >= deadline) {
                         throw IllegalStateException("cannot lock preferences file ${file.path}")
                     }
@@ -364,9 +432,25 @@ class InMemorySharedPreferences(
         }
     }
 
+    private fun checkNotInterrupted() {
+        if (Thread.currentThread().isInterrupted) {
+            throw CancellationException("preference write cancelled")
+        }
+    }
+
     private companion object {
         const val LOCK_WAIT_MS = 10_000L
         const val LOCK_POLL_NS = 10_000_000L
+    }
+
+    private fun createPrivateTempFile(temporary: File) {
+        val path = temporary.toPath()
+        if (path.fileSystem.supportedFileAttributeViews().contains("posix")) {
+            val permissions = PosixFilePermissions.fromString("rw-------")
+            Files.createFile(path, PosixFilePermissions.asFileAttribute(permissions))
+        } else {
+            Files.createFile(path)
+        }
     }
 
     private fun moveIntoPlace(

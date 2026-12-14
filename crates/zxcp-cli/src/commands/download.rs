@@ -21,7 +21,7 @@ use zxcp_bridge::{
 };
 use zxcp_core::library_version_supported;
 use zxcp_download::{
-    ChapterFailure, ChapterRequest, ChapterResult, JobHandle, PAGE_CONCURRENCY, Retry,
+    ChapterFailure, ChapterRequest, ChapterResult, FinishError, JobHandle, PAGE_CONCURRENCY, Retry,
     download_chapter, page_permits,
 };
 use zxcp_ext::{
@@ -35,7 +35,7 @@ use crate::{
         source_candidate_label, sources_for_installed_all, write_notification,
     },
     config::DATABASE_FILE,
-    output::Failure,
+    output::{Failure, escape_terminal},
 };
 
 const NOTIFICATION_QUEUE: usize = 64;
@@ -58,6 +58,13 @@ impl StoredJob {
         {
             handle.abort();
         }
+    }
+}
+
+impl Drop for StoredJob {
+    fn drop(&mut self) {
+        // A dropped run must stop renewing its claim, or takeover stays blocked.
+        self.stop_heartbeat();
     }
 }
 
@@ -127,7 +134,7 @@ impl JobHandle for StoredJob {
         staging: &Path,
         total: usize,
         downloaded: usize,
-    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
         let store = Arc::clone(&self.store);
         let id = self.id;
         let staging = staging.to_string_lossy().into_owned();
@@ -136,26 +143,38 @@ impl JobHandle for StoredJob {
             let token = self
                 .token
                 .lock()
-                .map_err(|error| error.to_string())?
+                .map_err(|error| FinishError::Other(error.to_string()))?
                 .clone()
                 .ok_or_else(|| {
-                    format!("job {id} was not started by this run; retry the download")
+                    FinishError::ClaimLost(format!(
+                        "job {id} was not started by this run; retry the download"
+                    ))
                 })?;
-            blocking_result(
-                tokio::task::spawn_blocking(move || {
-                    let store = store.lock().map_err(|error| error.to_string())?;
-                    store
-                        .finish_job_claimed(
-                            id,
-                            &token,
-                            &staging,
-                            i64::try_from(total).unwrap_or(i64::MAX),
-                            i64::try_from(downloaded).unwrap_or(i64::MAX),
-                        )
-                        .map_err(|error| error.to_string())
-                })
-                .await,
-            )
+            match tokio::task::spawn_blocking(move || {
+                let store = store
+                    .lock()
+                    .map_err(|error| FinishError::Other(error.to_string()))?;
+                store
+                    .finish_job_claimed(
+                        id,
+                        &token,
+                        &staging,
+                        i64::try_from(total).unwrap_or(i64::MAX),
+                        i64::try_from(downloaded).unwrap_or(i64::MAX),
+                    )
+                    .map_err(|error| match error {
+                        zxcp_ext::Error::JobClaimLost { .. }
+                        | zxcp_ext::Error::JobNotFound { .. } => {
+                            FinishError::ClaimLost(error.to_string())
+                        }
+                        error => FinishError::Other(error.to_string()),
+                    })
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => Err(FinishError::Other(error.to_string())),
+            }
         }
     }
 
@@ -222,9 +241,21 @@ impl JobHandle for StoredJob {
     }
 }
 
-fn prepare_download(database: &Path) -> Result<(Vec<InstalledExtension>, Vec<String>), String> {
+fn prepare_download(
+    database: &Path,
+    selector: Option<&str>,
+) -> Result<(Vec<InstalledExtension>, Vec<String>), String> {
     let store = Store::open(database).map_err(|error| error.to_string())?;
-    let installed = store.list_installed().map_err(|error| error.to_string())?;
+    let mut installed = store.list_installed().map_err(|error| error.to_string())?;
+    // A colon prefix naming an installed package lists sources only for that
+    // package; any other prefix stays part of a whole source name.
+    let named_package = selector
+        .and_then(|value| value.split_once(':'))
+        .map(|(package, _)| package.to_owned())
+        .filter(|package| installed.iter().any(|row| &row.package == package));
+    if let Some(package) = &named_package {
+        installed.retain(|row| row.package == *package);
+    }
     let declared = installed
         .iter()
         .filter(|row| !row.extension_lib.is_empty())
@@ -631,16 +662,14 @@ async fn run_source_group(
             token: Mutex::new(None),
             heartbeat: Mutex::new(None),
         };
-        // A job still marked downloading belongs to the run that claimed it. This run
-        // may take it over only after the claim lease expires, and then it must not
-        // write into the other run's staging directory: start with no resume so the
-        // download layer allocates a fresh one.
-        let mut resume = if job.state == "downloading" {
-            None
-        } else {
-            resume_directory(job.staging_path.as_deref()).await
-        };
-        if resume.is_none() && job.state != "downloading" {
+        // A job still marked downloading may belong to a live run or to one whose
+        // claim lease has expired. Offer its staging directory as the resume
+        // candidate either way: the download layer writes nothing into it until
+        // this run's claim succeeds, so a live owner's staging stays untouched,
+        // while a takeover can recover the predecessor's published archive or
+        // resume its staged pages instead of starting over.
+        let mut resume = resume_directory(job.staging_path.as_deref()).await;
+        if resume.is_none() {
             let chapter_url = job.chapter_url.clone();
             let source_id = job.source_id.clone();
             let jar_path = job.jar_path.clone();
@@ -800,13 +829,13 @@ fn download_human_lines(outcomes: &[ChapterOutcome]) -> Vec<String> {
     for outcome in outcomes.iter().filter(|outcome| outcome.result.is_ok()) {
         if let Ok(result) = &outcome.result {
             if let Some(warning) = &result.warning {
-                human.push(format!("warning: {warning}"));
+                human.push(format!("warning: {}", escape_terminal(warning)));
             }
             human.push(format!(
                 "CHAPTER={} PATH={} COVER={} PAGES={}",
                 outcome.chapter_number,
-                result.path.display(),
-                result.cover.display(),
+                escape_terminal(&result.path.display().to_string()),
+                escape_terminal(&result.cover.display().to_string()),
                 result.pages
             ));
         }
@@ -815,7 +844,8 @@ fn download_human_lines(outcomes: &[ChapterOutcome]) -> Vec<String> {
         if let Err(failure) = &outcome.result {
             human.push(format!(
                 "FAILED={} MESSAGE={}",
-                outcome.chapter_url, failure.message
+                escape_terminal(&outcome.chapter_url),
+                escape_terminal(&failure.message)
             ));
         }
     }
@@ -1014,7 +1044,8 @@ pub(crate) async fn run_download(
     let database = data_dir.join(DATABASE_FILE);
     let prepared = tokio::task::spawn_blocking({
         let database = database.clone();
-        move || prepare_download(&database)
+        let selector = selector.map(str::to_owned);
+        move || prepare_download(&database, selector.as_deref())
     })
     .await;
     let (installed, declared) = match prepared {
@@ -1357,7 +1388,106 @@ pub(crate) async fn run_download(
 
 #[cfg(test)]
 mod tests {
-    use super::parent_prefixes;
+    use super::*;
+
+    async fn settle() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn claim_timestamp(connection: &rusqlite::Connection, id: i64) -> i64 {
+        connection
+            .query_row("SELECT claimed_at FROM queue WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .expect("read claim timestamp")
+    }
+
+    fn backdate_claim(connection: &rusqlite::Connection, id: i64) {
+        connection
+            .execute(
+                "UPDATE queue SET claimed_at = claimed_at - 100000 WHERE id = ?1",
+                [id],
+            )
+            .expect("backdate claim");
+    }
+
+    /// Polls until a heartbeat refresh lands. A zero sleep parks the runtime
+    /// so its timer driver and the blocking refresh can run.
+    async fn await_fresh_claim(connection: &rusqlite::Connection, id: i64, stale: i64) -> i64 {
+        for _ in 0..10_000 {
+            let claimed_at = claim_timestamp(connection, id);
+            if claimed_at > stale {
+                return claimed_at;
+            }
+            tokio::time::sleep(Duration::ZERO).await;
+        }
+        claim_timestamp(connection, id)
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stored_job_stops_its_claim_heartbeat() {
+        tokio::time::pause();
+        let dir = tempfile::TempDir::new().expect("data directory");
+        let database = dir.path().join("zxcp.db");
+        let store = Arc::new(Mutex::new(Store::open(&database).expect("open database")));
+        let id = store
+            .lock()
+            .expect("store lock")
+            .insert_job(
+                "https://series.test/a/1",
+                "https://series.test/a",
+                "Alpha Source",
+            )
+            .expect("insert job");
+        let handle = StoredJob {
+            store: Arc::clone(&store),
+            id,
+            token: Mutex::new(None),
+            heartbeat: Mutex::new(None),
+        };
+        handle
+            .start(Path::new("/tmp/staging-heartbeat"))
+            .await
+            .expect("claim job");
+        settle().await;
+
+        let connection = rusqlite::Connection::open(&database).expect("open raw connection");
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .expect("busy timeout");
+
+        backdate_claim(&connection, id);
+        let stale = claim_timestamp(&connection, id);
+        tokio::time::advance(CLAIM_HEARTBEAT).await;
+        let refreshed = await_fresh_claim(&connection, id, stale).await;
+        assert!(refreshed > stale, "live heartbeat should renew the claim");
+        let refused = store
+            .lock()
+            .expect("store lock")
+            .mark_job_downloading(id, "/tmp/staging-thief");
+        assert!(
+            matches!(refused, Err(zxcp_ext::Error::JobAlreadyClaimed { .. })),
+            "live renewed claim blocks takeover"
+        );
+
+        drop(handle);
+        backdate_claim(&connection, id);
+        let stale = claim_timestamp(&connection, id);
+        tokio::time::advance(CLAIM_HEARTBEAT).await;
+        for _ in 0..10_000 {
+            if claim_timestamp(&connection, id) > stale {
+                break;
+            }
+            tokio::time::sleep(Duration::ZERO).await;
+        }
+        store
+            .lock()
+            .expect("store lock")
+            .mark_job_downloading(id, "/tmp/staging-thief")
+            .expect("dropped job claim can be taken over");
+    }
 
     #[test]
     fn prefixes_cover_chapters_nested_below_a_chapter_segment() {

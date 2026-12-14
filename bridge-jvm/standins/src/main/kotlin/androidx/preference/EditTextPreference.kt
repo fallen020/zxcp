@@ -8,17 +8,15 @@ import android.widget.EditText
 /** Minimal stand-in for a text entry preference. */
 open class EditTextPreference(
     context: Context,
-) : DialogPreference() {
+) : DialogPreference(context) {
     private var textState: String? = null
     private var bindListener: OnBindEditTextListener? = null
 
-    /** Text value of this preference. */
+    /** Text value of this preference. Applied without consulting the change listener, as on the platform. */
     var text: String?
         get() = textState
         set(value) {
-            if (callChangeListener(value)) {
-                textState = value
-            }
+            textState = value
         }
 
     /** Installs the listener used when an editor is bound to this preference. */

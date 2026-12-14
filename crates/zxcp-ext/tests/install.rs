@@ -114,6 +114,63 @@ fn manual_pending(dir: &Path, final_path: &Path, body: &[u8]) -> install::Pendin
     }
 }
 
+fn pending_for(
+    dir: &Path,
+    final_path: &Path,
+    version_code: i64,
+    version_name: &str,
+    extension_lib: &str,
+    body: &[u8],
+    staging_name: &str,
+) -> install::PendingInstall {
+    let staging_dir = dir.join("extensions/staging");
+    fs::create_dir_all(&staging_dir).expect("create staging directory");
+    let staging_path = staging_dir.join(staging_name);
+    fs::write(&staging_path, body).expect("write staged artifact");
+    let mut updated = extension(None);
+    updated.version_code = version_code;
+    updated.version_name = version_name.to_owned();
+    updated.extension_lib = extension_lib.to_owned();
+    install::PendingInstall {
+        extension: updated,
+        repository: repository(FINGERPRINT),
+        staging_path,
+        final_path: final_path.to_path_buf(),
+    }
+}
+
+fn seeded_v1(dir: &Path, database: &Path) -> (zxcp_ext::store::InstalledExtension, PathBuf) {
+    let final_path = dir.join("extensions/alpha-106001.jar");
+    let pending = pending_for(
+        dir,
+        &final_path,
+        106_001,
+        "1.6.1",
+        "1.6",
+        b"v1 artifact",
+        "seed-v1.jar",
+    );
+    install::finish(database, pending, FINGERPRINT).expect("publish v1");
+    let row = Store::open(database)
+        .expect("reopen database")
+        .find_installed(PACKAGE)
+        .expect("find row")
+        .expect("v1 row exists");
+    (row, final_path)
+}
+
+fn publish_leftovers(dir: &Path) -> Vec<String> {
+    let extensions = dir.join("extensions");
+    let Ok(entries) = fs::read_dir(&extensions) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".publish") || name.contains("backup"))
+        .collect()
+}
+
 fn staging_is_empty(dir: &Path) -> bool {
     let staging = dir.join("extensions/staging");
     !staging.exists()
@@ -247,17 +304,15 @@ fn a_row_pointing_at_a_missing_artifact_is_kept_on_open() {
             .add_repository_with_extensions(&repo, &[], &[])
             .expect("store repository");
         store
-            .record_install(
-                &zxcp_ext::store::InstalledExtension {
-                    package: PACKAGE.to_owned(),
-                    version_code: 1,
-                    version_name: "1.6.1".to_owned(),
-                    jar_path: missing,
-                    signer_fingerprint: FINGERPRINT.to_owned(),
-                    extension_lib: "1.6".to_owned(),
-                },
-                &repo.index_url,
-            )
+            .insert_installed(&zxcp_ext::store::InstalledExtension {
+                package: PACKAGE.to_owned(),
+                version_code: 1,
+                version_name: "1.6.1".to_owned(),
+                jar_path: missing,
+                signer_fingerprint: FINGERPRINT.to_owned(),
+                extension_lib: "1.6".to_owned(),
+                origin_index_url: None,
+            })
             .expect("record installation");
     }
 
@@ -389,6 +444,7 @@ fn an_installed_row_records_every_field_and_survives_a_reopen() {
         jar_path: jar.to_string_lossy().into_owned(),
         signer_fingerprint: FINGERPRINT.to_owned(),
         extension_lib: "1.6".to_owned(),
+        origin_index_url: None,
     };
     {
         let mut store = Store::open(&database).expect("open database");
@@ -396,7 +452,7 @@ fn an_installed_row_records_every_field_and_survives_a_reopen() {
             .add_repository_with_extensions(&repository(FINGERPRINT), &[], &[])
             .expect("store repository");
         store
-            .record_install(&installed, &repository(FINGERPRINT).index_url)
+            .insert_installed(&installed)
             .expect("record installation");
     }
 
@@ -513,6 +569,105 @@ fn a_downloaded_artifact_is_staged_then_published_with_its_metadata() {
     assert_eq!(stored.version_name, "1.6.1");
     assert_eq!(stored.jar_path, outcome.jar_path);
     assert_eq!(stored.signer_fingerprint, FINGERPRINT);
+    assert_eq!(
+        stored.origin_index_url.as_deref(),
+        Some("http://127.0.0.1:1/index.pb"),
+        "publish stamps the origin repository index URL"
+    );
+}
+
+#[test]
+fn publishing_after_the_repository_is_repinned_is_refused() {
+    let dir = test_dir("repinned");
+    let (url, server) = serve_once(b"signed artifact".to_vec());
+    let database = store_with(dir.path(), FINGERPRINT, Some(url));
+    let pending = match install::prepare(dir.path(), &database, "dev.example.alpha")
+        .expect("stage artifact")
+    {
+        Preparation::Install(pending) => pending,
+        Preparation::AlreadyInstalled(_) => panic!("first install was a no-op"),
+    };
+    let final_path = pending.final_path.clone();
+    let index_url = repository(FINGERPRINT).index_url;
+    Store::open(&database)
+        .expect("reopen database")
+        .confirm_signing_key_if_expected(&index_url, FINGERPRINT, OTHER_FINGERPRINT)
+        .expect("re-pin repository");
+
+    let error = install::finish(&database, pending, FINGERPRINT)
+        .expect_err("publication after a re-pin is refused");
+    server.join().expect("server thread");
+
+    assert!(
+        matches!(&error, zxcp_ext::Error::FingerprintChanged { pinned, actual }
+            if pinned == FINGERPRINT && actual == OTHER_FINGERPRINT),
+        "{error:?}"
+    );
+    assert!(
+        !final_path.exists(),
+        "artifact was published after a re-pin"
+    );
+    assert!(
+        staging_is_empty(dir.path()),
+        "staging file survived the refused publication"
+    );
+    let store = Store::open(&database).expect("reopen database");
+    assert!(
+        store
+            .find_installed("dev.example.alpha")
+            .expect("find row")
+            .is_none(),
+        "a row was recorded after a re-pin"
+    );
+    assert_eq!(
+        store
+            .find_repository(&index_url)
+            .expect("find repository")
+            .expect("repository exists")
+            .signing_key,
+        OTHER_FINGERPRINT
+    );
+}
+
+#[test]
+fn publishing_after_the_repository_is_removed_is_refused() {
+    let dir = test_dir("repo-removed");
+    let (url, server) = serve_once(b"signed artifact".to_vec());
+    let database = store_with(dir.path(), FINGERPRINT, Some(url));
+    let pending = match install::prepare(dir.path(), &database, "dev.example.alpha")
+        .expect("stage artifact")
+    {
+        Preparation::Install(pending) => pending,
+        Preparation::AlreadyInstalled(_) => panic!("first install was a no-op"),
+    };
+    let final_path = pending.final_path.clone();
+    let index_url = repository(FINGERPRINT).index_url;
+    Store::open(&database)
+        .expect("reopen database")
+        .remove_repository_by_index_url(&index_url)
+        .expect("remove repository");
+
+    let error = install::finish(&database, pending, FINGERPRINT)
+        .expect_err("publication after removal is refused");
+    server.join().expect("server thread");
+
+    assert!(
+        matches!(&error, zxcp_ext::Error::RepositoryNotFound { url } if url == &index_url),
+        "{error:?}"
+    );
+    assert!(!final_path.exists(), "artifact was published after removal");
+    assert!(
+        staging_is_empty(dir.path()),
+        "staging file survived the refused publication"
+    );
+    assert!(
+        Store::open(&database)
+            .expect("reopen database")
+            .find_installed("dev.example.alpha")
+            .expect("find row")
+            .is_none(),
+        "a row was recorded after removal"
+    );
 }
 
 #[test]
@@ -539,6 +694,374 @@ fn installing_the_same_package_and_version_twice_is_a_no_op() {
         }
         Preparation::Install(_) => panic!("a second install staged a copy"),
     }
+}
+
+#[test]
+fn reinstalling_the_same_version_after_the_jar_was_deleted_restores_it() {
+    let dir = test_dir("reinstall-missing-jar");
+    let (url, first_server) = serve_once(b"first artifact".to_vec());
+    let database = store_with(dir.path(), FINGERPRINT, Some(url));
+    let pending =
+        match install::prepare(dir.path(), &database, PACKAGE).expect("stage first artifact") {
+            Preparation::Install(pending) => pending,
+            Preparation::AlreadyInstalled(_) => panic!("first install was a no-op"),
+        };
+    let final_path = pending.final_path.clone();
+    install::finish(&database, pending, FINGERPRINT).expect("publish first artifact");
+    first_server.join().expect("server thread");
+    assert_eq!(
+        fs::read(&final_path).expect("read first artifact"),
+        b"first artifact"
+    );
+    fs::remove_file(&final_path).expect("delete installed JAR");
+
+    let (url, second_server) = serve_once(b"restored artifact".to_vec());
+    let mut store = Store::open(&database).expect("reopen database");
+    store
+        .add_repository_with_extensions(&repository(FINGERPRINT), &[], &[extension(Some(url))])
+        .expect("point the index at the restored artifact");
+    drop(store);
+
+    let pending =
+        match install::prepare(dir.path(), &database, PACKAGE).expect("stage restored artifact") {
+            Preparation::Install(pending) => pending,
+            Preparation::AlreadyInstalled(row) => {
+                panic!("a deleted JAR was treated as installed: {row:?}")
+            }
+        };
+    assert_eq!(pending.final_path, final_path);
+    let outcome =
+        install::finish(&database, pending, FINGERPRINT).expect("publish restored artifact");
+    second_server.join().expect("server thread");
+
+    assert!(!outcome.already_installed);
+    assert_eq!(
+        fs::read(&final_path).expect("read restored artifact"),
+        b"restored artifact"
+    );
+    let stored = Store::open(&database)
+        .expect("reopen database")
+        .find_installed(PACKAGE)
+        .expect("find row")
+        .expect("row exists");
+    assert_eq!(stored.version_code, 106_001);
+    assert_eq!(stored.jar_path, final_path.to_string_lossy().into_owned());
+
+    let third = install::prepare(dir.path(), &database, PACKAGE).expect("prepare again");
+    assert!(
+        matches!(third, Preparation::AlreadyInstalled(_)),
+        "a restored JAR is still reported as not installed: {third:?}"
+    );
+}
+
+#[test]
+fn publishing_the_same_version_restores_a_jar_deleted_before_publish() {
+    let dir = test_dir("publish-missing-jar");
+    let database = store_with(dir.path(), FINGERPRINT, None);
+    let (_row, final_path) = seeded_v1(dir.path(), &database);
+    let pending = pending_for(
+        dir.path(),
+        &final_path,
+        106_001,
+        "1.6.1",
+        "1.6",
+        b"restored artifact",
+        "restage-same-version.jar",
+    );
+    fs::remove_file(&final_path).expect("delete installed JAR");
+
+    let outcome =
+        install::finish(&database, pending, FINGERPRINT).expect("publish the restored artifact");
+
+    assert!(!outcome.already_installed);
+    assert_eq!(
+        fs::read(&final_path).expect("read restored artifact"),
+        b"restored artifact"
+    );
+    assert!(publish_leftovers(dir.path()).is_empty());
+    assert!(staging_is_empty(dir.path()));
+}
+
+#[test]
+fn publishing_the_same_version_is_a_no_op_when_the_jar_is_present() {
+    let dir = test_dir("publish-present-jar");
+    let database = store_with(dir.path(), FINGERPRINT, None);
+    let (row, final_path) = seeded_v1(dir.path(), &database);
+    let pending = pending_for(
+        dir.path(),
+        &final_path,
+        106_001,
+        "1.6.1",
+        "1.6",
+        b"replacement artifact",
+        "restage-present-version.jar",
+    );
+
+    let outcome = install::finish(&database, pending, FINGERPRINT)
+        .expect("exact version and library match is a no-op");
+
+    assert!(outcome.already_installed);
+    assert_eq!(
+        fs::read(&final_path).expect("read present artifact"),
+        b"v1 artifact",
+        "no-op publish replaced the present artifact"
+    );
+    let stored = Store::open(&database)
+        .expect("reopen database")
+        .find_installed(PACKAGE)
+        .expect("find row")
+        .expect("row exists");
+    assert_eq!(stored, row);
+    assert!(staging_is_empty(dir.path()));
+}
+
+#[test]
+fn an_update_staged_over_v1_cannot_overwrite_a_concurrently_committed_v3() {
+    let dir = test_dir("stale-publish-core");
+    let database = store_with(dir.path(), FINGERPRINT, None);
+    let (expected_v1, _v1_final) = seeded_v1(dir.path(), &database);
+
+    let v2_final = dir.path().join("extensions/alpha-106002.jar");
+    let pending_v2 = pending_for(
+        dir.path(),
+        &v2_final,
+        106_002,
+        "1.6.2",
+        "1.6",
+        b"v2 artifact",
+        "staged-v2.jar",
+    );
+    let v3_final = dir.path().join("extensions/alpha-106003.jar");
+    let pending_v3 = pending_for(
+        dir.path(),
+        &v3_final,
+        106_003,
+        "1.6.3",
+        "1.6",
+        b"v3 artifact",
+        "racing-v3.jar",
+    );
+    install::finish(&database, pending_v3, FINGERPRINT).expect("publish racing v3");
+    let committed_v3 = Store::open(&database)
+        .expect("reopen database")
+        .find_installed(PACKAGE)
+        .expect("find row")
+        .expect("v3 row exists");
+
+    let error = install::finish_with_expected(&database, pending_v2, FINGERPRINT, &expected_v1)
+        .expect_err("stale publish over v3 is refused");
+
+    assert!(
+        matches!(&error, zxcp_ext::Error::InstallIo { detail } if detail.contains("changed during the update")),
+        "{error:?}"
+    );
+    let stored = Store::open(&database)
+        .expect("reopen database")
+        .find_installed(PACKAGE)
+        .expect("find row")
+        .expect("row survives");
+    assert_eq!(stored, committed_v3, "stale publish replaced the v3 row");
+    assert_eq!(
+        fs::read(&v3_final).expect("read v3 artifact"),
+        b"v3 artifact",
+        "stale publish overwrote the v3 artifact"
+    );
+    assert!(!v2_final.exists(), "stale publish left a v2 artifact");
+    assert!(
+        publish_leftovers(dir.path()).is_empty(),
+        "stale publish left marker or backup files: {:?}",
+        publish_leftovers(dir.path())
+    );
+    assert!(
+        staging_is_empty(dir.path()),
+        "stale publish left staging bytes behind"
+    );
+}
+
+#[test]
+fn an_update_publishes_when_the_installed_row_is_unchanged_since_staging() {
+    let dir = test_dir("expected-unchanged");
+    let database = store_with(dir.path(), FINGERPRINT, None);
+    let (expected_v1, v1_final) = seeded_v1(dir.path(), &database);
+    let v2_final = dir.path().join("extensions/alpha-106002.jar");
+    let pending_v2 = pending_for(
+        dir.path(),
+        &v2_final,
+        106_002,
+        "1.6.2",
+        "1.6",
+        b"v2 artifact",
+        "unchanged-v2.jar",
+    );
+
+    let outcome = install::finish_with_expected(&database, pending_v2, FINGERPRINT, &expected_v1)
+        .expect("publish over the unchanged v1 row");
+
+    assert!(!outcome.already_installed);
+    assert_eq!(outcome.version_code, 106_002);
+    let stored = Store::open(&database)
+        .expect("reopen database")
+        .find_installed(PACKAGE)
+        .expect("find row")
+        .expect("v2 row exists");
+    assert_eq!(stored.version_code, 106_002);
+    assert_eq!(stored.version_name, "1.6.2");
+    assert_eq!(
+        stored.origin_index_url.as_deref(),
+        Some("http://127.0.0.1:1/index.pb"),
+        "update publish stamps the origin repository index URL"
+    );
+    assert_eq!(
+        fs::read(&v2_final).expect("read v2 artifact"),
+        b"v2 artifact"
+    );
+    assert!(!v1_final.exists(), "previous artifact survived the update");
+    assert!(publish_leftovers(dir.path()).is_empty());
+    assert!(staging_is_empty(dir.path()));
+}
+
+#[test]
+fn a_removal_since_staging_refuses_the_stale_update() {
+    let dir = test_dir("expected-removed");
+    let database = store_with(dir.path(), FINGERPRINT, None);
+    let (expected_v1, _v1_final) = seeded_v1(dir.path(), &database);
+    let v2_final = dir.path().join("extensions/alpha-106002.jar");
+    let pending_v2 = pending_for(
+        dir.path(),
+        &v2_final,
+        106_002,
+        "1.6.2",
+        "1.6",
+        b"v2 artifact",
+        "removed-v2.jar",
+    );
+    Store::open(&database)
+        .expect("reopen database")
+        .remove_installed(PACKAGE)
+        .expect("remove v1 row");
+
+    let error = install::finish_with_expected(&database, pending_v2, FINGERPRINT, &expected_v1)
+        .expect_err("update over a removed package is refused");
+
+    assert!(
+        matches!(&error, zxcp_ext::Error::InstallIo { detail } if detail.contains("changed during the update")),
+        "{error:?}"
+    );
+    assert!(
+        Store::open(&database)
+            .expect("reopen database")
+            .find_installed(PACKAGE)
+            .expect("find row")
+            .is_none(),
+        "stale publish resurrected the removed package"
+    );
+    assert!(!v2_final.exists(), "stale publish left a v2 artifact");
+    assert!(publish_leftovers(dir.path()).is_empty());
+    assert!(staging_is_empty(dir.path()));
+}
+
+#[test]
+fn a_racing_row_with_the_same_code_but_a_higher_library_version_is_refused() {
+    let dir = test_dir("expected-higher-lib");
+    let database = store_with(dir.path(), FINGERPRINT, None);
+    let (expected_v1, _v1_final) = seeded_v1(dir.path(), &database);
+    let shared_final = dir.path().join("extensions/alpha-106002.jar");
+    let pending_v2 = pending_for(
+        dir.path(),
+        &shared_final,
+        106_002,
+        "1.6.2",
+        "1.6",
+        b"v2 artifact",
+        "staged-v2-lib.jar",
+    );
+    let racing = pending_for(
+        dir.path(),
+        &shared_final,
+        106_002,
+        "1.6.2",
+        "1.7",
+        b"racing artifact",
+        "racing-lib.jar",
+    );
+    install::finish(&database, racing, FINGERPRINT).expect("publish racing row");
+    let committed = Store::open(&database)
+        .expect("reopen database")
+        .find_installed(PACKAGE)
+        .expect("find row")
+        .expect("racing row exists");
+
+    let error = install::finish_with_expected(&database, pending_v2, FINGERPRINT, &expected_v1)
+        .expect_err("stale publish over the higher-library row is refused");
+
+    assert!(
+        matches!(&error, zxcp_ext::Error::InstallIo { detail } if detail.contains("changed during the update")),
+        "{error:?}"
+    );
+    let stored = Store::open(&database)
+        .expect("reopen database")
+        .find_installed(PACKAGE)
+        .expect("find row")
+        .expect("racing row survives");
+    assert_eq!(stored, committed);
+    assert_eq!(
+        fs::read(&shared_final).expect("read racing artifact"),
+        b"racing artifact",
+        "stale publish overwrote the racing artifact"
+    );
+    assert!(publish_leftovers(dir.path()).is_empty());
+    assert!(staging_is_empty(dir.path()));
+}
+
+#[test]
+fn a_racing_row_with_the_same_version_and_library_is_a_no_op_success() {
+    let dir = test_dir("expected-exact-noop");
+    let database = store_with(dir.path(), FINGERPRINT, None);
+    let (expected_v1, _v1_final) = seeded_v1(dir.path(), &database);
+    let shared_final = dir.path().join("extensions/alpha-106002.jar");
+    let pending_v2 = pending_for(
+        dir.path(),
+        &shared_final,
+        106_002,
+        "1.6.2",
+        "1.6",
+        b"v2 artifact",
+        "staged-v2-exact.jar",
+    );
+    let racing = pending_for(
+        dir.path(),
+        &shared_final,
+        106_002,
+        "1.6.2",
+        "1.6",
+        b"racing artifact",
+        "racing-exact.jar",
+    );
+    install::finish(&database, racing, FINGERPRINT).expect("publish racing row");
+    let committed = Store::open(&database)
+        .expect("reopen database")
+        .find_installed(PACKAGE)
+        .expect("find row")
+        .expect("racing row exists");
+
+    let outcome = install::finish_with_expected(&database, pending_v2, FINGERPRINT, &expected_v1)
+        .expect("exact version and library match is a no-op success");
+
+    assert!(outcome.already_installed);
+    assert_eq!(outcome.version_code, 106_002);
+    let stored = Store::open(&database)
+        .expect("reopen database")
+        .find_installed(PACKAGE)
+        .expect("find row")
+        .expect("racing row survives");
+    assert_eq!(stored, committed);
+    assert_eq!(
+        fs::read(&shared_final).expect("read racing artifact"),
+        b"racing artifact",
+        "no-op publish replaced the racing artifact"
+    );
+    assert!(publish_leftovers(dir.path()).is_empty());
+    assert!(staging_is_empty(dir.path()));
 }
 
 #[test]

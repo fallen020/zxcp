@@ -219,6 +219,42 @@ class BridgeProtocolTest {
     }
 
     @Test
+    fun `early cancels are retained up to the limit and cleared beyond it`() {
+        // The server retains early cancels in a set capped at 1024 entries.
+        // A distinct cancel arriving when the set is full clears it before
+        // adding itself, so retained requests are answered as cancelled
+        // while cleared ones run normally.
+        val limit = 1024
+
+        val firstAtLimit = 30_000
+        val atLimitFrames =
+            (0 until limit).map { cancelRequest(firstAtLimit + it) } +
+                request(firstAtLimit, "initialize", """{"protocolVersion":1}""")
+        val atLimitResponses = exchange(*atLimitFrames.toTypedArray())
+
+        assertEquals(1, atLimitResponses.size)
+        assertEquals(-32800L, number(atLimitResponses.single(), "error", "code"))
+
+        val firstBeyondLimit = 40_000
+        val lastBeforeClear = firstBeyondLimit + limit - 1
+        val clearingCancel = firstBeyondLimit + limit
+        val beyondFrames =
+            (0..limit).map { cancelRequest(firstBeyondLimit + it) } +
+                listOf(
+                    request(firstBeyondLimit, "initialize", """{"protocolVersion":1}"""),
+                    request(lastBeforeClear, "initialize", """{"protocolVersion":1}"""),
+                    request(clearingCancel, "initialize", """{"protocolVersion":1}"""),
+                )
+        val beyondResponses = exchange(*beyondFrames.toTypedArray())
+        val byId = beyondResponses.associateBy { number(it, "id") }
+
+        assertEquals(3, beyondResponses.size)
+        assertTrue(byId.getValue(firstBeyondLimit.toLong())["result"] is JsonObject)
+        assertTrue(byId.getValue(lastBeforeClear.toLong())["result"] is JsonObject)
+        assertEquals(-32800L, number(byId.getValue(clearingCancel.toLong()), "error", "code"))
+    }
+
+    @Test
     fun `preference reads require a jar path`() {
         val response = exchange(request(1, "getPreferences")).single()
 
@@ -238,6 +274,8 @@ class BridgeProtocolTest {
         method: String,
         params: String = "{}",
     ): String = """{"jsonrpc":"2.0","id":$id,"method":"$method","params":$params}"""
+
+    private fun cancelRequest(id: Int): String = """{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":$id}}"""
 
     private fun exchange(vararg frames: String): List<JsonObject> {
         val output = ByteArrayOutputStream()

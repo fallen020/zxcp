@@ -42,7 +42,7 @@ prost.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["fs", "net"] }
+tokio = { workspace = true, features = ["fs", "net", "test-util"] }
 zip.workspace = true
 
 [lints]

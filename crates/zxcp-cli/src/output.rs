@@ -366,6 +366,59 @@ mod tests {
     }
 
     #[test]
+    fn quiet_json_stdout_failure_keeps_the_stderr_fallback() {
+        let mut stdout = FailFirstWriter {
+            attempts: 0,
+            written: Vec::new(),
+        };
+        let mut stderr = Vec::new();
+
+        let exit = super::emit_output_to(
+            "{\"ok\":true}",
+            Some("human echo"),
+            true,
+            true,
+            &mut stdout,
+            &mut stderr,
+        );
+
+        assert_eq!(exit, 1);
+        assert_eq!(stdout.attempts, 1, "a second result was written to stdout");
+        let errors = String::from_utf8_lossy(&stderr);
+        assert!(
+            errors.contains("stdout is closed"),
+            "stderr fallback was swallowed; stderr: {errors}"
+        );
+        assert!(
+            !errors.contains("human echo"),
+            "quiet mode leaked the human echo; stderr: {errors}"
+        );
+    }
+
+    #[test]
+    fn quiet_json_success_emits_no_stderr_echo() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let exit = super::emit_output_to(
+            "{\"ok\":true}",
+            Some("human echo"),
+            true,
+            true,
+            &mut stdout,
+            &mut stderr,
+        );
+
+        assert_eq!(exit, 0);
+        assert_eq!(String::from_utf8_lossy(&stdout), "{\"ok\":true}\n");
+        assert!(
+            stderr.is_empty(),
+            "stderr: {}",
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+
+    #[test]
     fn failure_table_matches_the_published_exit_and_failure_codes() {
         for failure in super::Failure::ALL {
             assert!(

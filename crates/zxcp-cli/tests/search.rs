@@ -11,7 +11,7 @@ use std::{
     io::Write,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -57,6 +57,19 @@ const BETA_PAGE: &str = r#"{
     "hasNextPage": false
 }"#;
 const EMPTY_PAGE: &str = r#"{"mangas":[],"hasNextPage":false}"#;
+const FORGED_PAGE: &str = r#"{
+    "mangas": [{
+        "url": "https://series.test/\nTITLE=forged",
+        "title": "Good\nURL=evil",
+        "thumbnailUrl": "https://series.test/cover.jpg",
+        "artist": "Alpha Artist",
+        "author": "Alpha Author",
+        "status": 1,
+        "description": "A series used by the search test.",
+        "genre": "Action"
+    }],
+    "hasNextPage": false
+}"#;
 
 const EXPECTED_JSON: &str = r#"{
     "ok": true,
@@ -92,6 +105,7 @@ fn seed_installed_with_lib(data_dir: &Path, package: &str, jar: &str, extension_
             jar_path: path,
             signer_fingerprint: FINGERPRINT.to_owned(),
             extension_lib: extension_lib.to_owned(),
+            origin_index_url: None,
         })
         .expect("store installed extension");
 }
@@ -108,6 +122,7 @@ fn seed_installed(data_dir: &Path, package: &str, jar: &str) {
             jar_path: path,
             signer_fingerprint: FINGERPRINT.to_owned(),
             extension_lib: "1.6".to_owned(),
+            origin_index_url: None,
         })
         .expect("store installed extension");
 }
@@ -719,6 +734,79 @@ async fn a_package_qualified_selector_selects_one_same_name_source() {
 }
 
 #[tokio::test]
+async fn a_qualified_selector_ignores_a_failing_unrelated_package_listing() {
+    let dir = test_dir("qualified-unrelated-fails");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
+    seed_installed(dir.path(), "dev.example.beta", "beta.jar");
+    let listed = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&listed);
+    let factory = responding_with(
+        Arc::new(move |method, message| {
+            if method == "getSearchManga" {
+                return Some(page(BETA_PAGE));
+            }
+            if method != "source.list" {
+                return None;
+            }
+            let path = message["params"]["jarPath"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            recorded
+                .lock()
+                .expect("capture is usable")
+                .push(path.clone());
+            if path.contains("alpha.jar") {
+                // A malformed listing is a bridge failure, like a timeout.
+                return Some(Reply::Result(json!({ "sources": "broken" })));
+            }
+            Some(Reply::Result(
+                serde_json::from_str(BETA_SOURCES).expect("sources"),
+            ))
+        }),
+        None,
+    );
+
+    let (code, stdout, stderr) = run(
+        search("series", Some("dev.example.beta:456"), &[], dir.path()),
+        factory,
+    )
+    .await;
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["count"], 1);
+    assert_eq!(data["results"][0]["title"], "Beta Series");
+    assert_eq!(data["results"][0]["package"], "dev.example.beta");
+    let listed = listed.lock().expect("capture is usable");
+    assert_eq!(listed.len(), 1, "listed jars: {listed:?}");
+    assert!(listed[0].contains("beta.jar"), "listed jars: {listed:?}");
+}
+
+#[tokio::test]
+async fn a_source_named_with_a_colon_is_selectable_by_its_full_name() {
+    let dir = test_dir("colon-name");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
+    seed_installed(dir.path(), "dev.example.beta", "beta.jar");
+    let beta_colon = r#"{"sources":[{"id":"456","name":"Foo: Bar","language":"fr"}]}"#;
+    let factory = search_factory(
+        vec![("alpha.jar", ALPHA_SOURCES), ("beta.jar", beta_colon)],
+        vec![("456", page(BETA_PAGE))],
+        None,
+    );
+
+    let (code, stdout, stderr) =
+        run(search("series", Some("Foo: Bar"), &[], dir.path()), factory).await;
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["count"], 1);
+    assert_eq!(data["results"][0]["sourceId"], "456");
+    assert_eq!(data["results"][0]["sourceName"], "Foo: Bar");
+    assert_eq!(data["results"][0]["package"], "dev.example.beta");
+}
+
+#[tokio::test]
 async fn selector_less_search_does_not_duplicate_one_source_results() {
     let dir = test_dir("dedup-results");
     seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
@@ -800,6 +888,52 @@ async fn human_output_goes_to_stdout_without_json() {
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(stdout.contains("Alpha Series"), "stdout: {stdout}");
     assert!(!stdout.trim_start().starts_with('{'), "stdout: {stdout}");
+}
+
+fn forged_factory() -> SpawnTransport {
+    search_factory(
+        vec![("alpha.jar", ALPHA_SOURCES)],
+        vec![("123", page(FORGED_PAGE))],
+        None,
+    )
+}
+
+#[tokio::test]
+async fn remote_newlines_do_not_forge_extra_human_lines() {
+    let dir = test_dir("human-forged-fields");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
+    let mut cli = search("alpha", None, &[], dir.path());
+    cli.json = false;
+
+    let (code, stdout, stderr) = run(cli, forged_factory()).await;
+
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout.lines().count(), 1, "stdout: {stdout}");
+    assert!(stdout.contains(r"TITLE=Good\nURL=evil"), "stdout: {stdout}");
+    assert!(
+        stdout.contains(r"URL=https://series.test/\nTITLE=forged"),
+        "stdout: {stdout}"
+    );
+    assert!(!stdout.contains("\nURL=evil"), "stdout: {stdout}");
+    assert!(!stdout.contains("\nTITLE=forged"), "stdout: {stdout}");
+}
+
+#[tokio::test]
+async fn json_output_keeps_remote_fields_unchanged() {
+    let dir = test_dir("json-forged-fields");
+    seed_installed(dir.path(), "dev.example.alpha", "alpha.jar");
+
+    let (code, stdout, stderr) =
+        run(search("alpha", None, &[], dir.path()), forged_factory()).await;
+
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let data = parse(&stdout);
+    assert_eq!(data["results"][0]["title"], "Good\nURL=evil");
+    assert_eq!(
+        data["results"][0]["url"],
+        "https://series.test/\nTITLE=forged"
+    );
+    assert_eq!(stderr.lines().count(), 1, "stderr: {stderr}");
 }
 
 #[tokio::test]

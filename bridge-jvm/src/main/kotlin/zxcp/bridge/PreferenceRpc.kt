@@ -8,6 +8,7 @@ import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.Source
 import kotlinx.coroutines.asContextElement
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -57,15 +58,26 @@ internal class PreferenceRpc(
     }
 
     /** Stores one preference value for the selected source package. */
-    fun setPreference(params: JsonObject?): JsonElement {
+    suspend fun setPreference(params: JsonObject?): JsonElement {
         val (_, namespace) = sourceFor(params)
         val key = JsonParams.requiredString(params, "key")
         val value =
             params?.get("value") ?: throw ExtensionException("value is required for preference $key")
-        PreferenceManager.withNamespace(namespace) {
-            val editor = PreferenceManager.getDefaultSharedPreferences(Context()).edit()
-            putPreferenceValue(editor, key, value)
-            editor.apply()
+        // The store publishes synchronously under its file lock, so run the
+        // publish interruptibly: cancellation interrupts the publishing
+        // thread, which the store checks after waiting for the lock. The
+        // interrupt flag is cleared before that thread returns to its pool.
+        runInterruptible {
+            try {
+                PreferenceManager.withNamespace(namespace) {
+                    val preferences = PreferenceManager.getDefaultSharedPreferences(Context())
+                    val editor = preferences.edit()
+                    putPreferenceValue(editor, key, value, preferences.getAll()[key] is Long)
+                    editor.apply()
+                }
+            } finally {
+                Thread.interrupted()
+            }
         }
         return buildJsonObject { put("key", JsonPrimitive(key)) }
     }
@@ -96,10 +108,15 @@ private fun putPreferenceValue(
     editor: android.content.SharedPreferences.Editor,
     key: String,
     value: JsonElement,
+    existingIsLong: Boolean,
 ) {
     when (value) {
+        JsonNull -> {
+            editor.putString(key, null)
+        }
+
         is JsonPrimitive -> {
-            putPrimitivePreference(editor, key, value)
+            putPrimitivePreference(editor, key, value, existingIsLong)
         }
 
         is JsonArray -> {
@@ -109,10 +126,6 @@ private fun putPreferenceValue(
                         ?: throw ExtensionException("preference $key array values must be strings")
                 }
             editor.putStringSet(key, items.toMutableSet())
-        }
-
-        JsonNull -> {
-            editor.putString(key, null)
         }
 
         else -> {
@@ -125,10 +138,12 @@ private fun putPrimitivePreference(
     editor: android.content.SharedPreferences.Editor,
     key: String,
     value: JsonPrimitive,
+    existingIsLong: Boolean,
 ) {
     when {
         value.isString -> editor.putString(key, value.content)
         value.content == "true" || value.content == "false" -> editor.putBoolean(key, value.content.toBoolean())
+        existingIsLong && value.content.toLongOrNull() != null -> editor.putLong(key, value.content.toLong())
         value.content.toIntOrNull() != null -> editor.putInt(key, value.content.toInt())
         value.content.toLongOrNull() != null -> editor.putLong(key, value.content.toLong())
         value.content.toFloatOrNull() != null -> editor.putFloat(key, value.content.toFloat())

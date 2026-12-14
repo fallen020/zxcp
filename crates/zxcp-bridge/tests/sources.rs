@@ -368,6 +368,16 @@ async fn preference_screen_and_values_round_trip() {
     let _initialize = received.recv().await.expect("initialize was sent");
     let request = received.recv().await.expect("getPreferenceScreen was sent");
     assert_eq!(request["method"], "getPreferenceScreen");
+    let request = received.recv().await.expect("setPreference was sent");
+    assert_eq!(request["method"], "setPreference");
+    assert_eq!(request["params"]["jarPath"], "/tmp/extension.jar");
+    assert_eq!(request["params"]["sourceId"], "123");
+    assert_eq!(request["params"]["key"], "probe_enabled");
+    assert_eq!(request["params"]["value"], json!(true));
+    let request = received.recv().await.expect("getPreferences was sent");
+    assert_eq!(request["method"], "getPreferences");
+    assert_eq!(request["params"]["jarPath"], "/tmp/extension.jar");
+    assert_eq!(request["params"]["sourceId"], "123");
 }
 
 #[tokio::test]

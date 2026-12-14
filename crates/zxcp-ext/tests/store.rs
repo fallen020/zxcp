@@ -462,6 +462,7 @@ fn installed_count_only_counts_packages_from_the_named_repository() {
             jar_path: jar.to_string_lossy().into_owned(),
             signer_fingerprint: FINGERPRINT.to_owned(),
             extension_lib: "1.6".to_owned(),
+            origin_index_url: None,
         })
         .expect("record installation");
 
@@ -476,6 +477,295 @@ fn installed_count_only_counts_packages_from_the_named_repository() {
             .installed_count_for_index_url("http://127.0.0.1:8080/unknown/index.pb")
             .expect("count installed"),
         0
+    );
+}
+
+fn installed_with_origin(
+    package: &str,
+    jar_path: &std::path::Path,
+    origin: Option<&str>,
+) -> zxcp_ext::store::InstalledExtension {
+    zxcp_ext::store::InstalledExtension {
+        package: package.to_owned(),
+        version_code: 1,
+        version_name: "1.6.1".to_owned(),
+        jar_path: jar_path.to_string_lossy().into_owned(),
+        signer_fingerprint: FINGERPRINT.to_owned(),
+        extension_lib: "1.6".to_owned(),
+        origin_index_url: origin.map(str::to_owned),
+    }
+}
+
+#[test]
+fn installed_count_uses_recorded_origin_when_package_left_the_index() {
+    let (_temp_dir, path) = temp_db("origin-left-index");
+    let dir = path.parent().expect("test directory");
+    let jar = dir.join("alpha.jar");
+    fs::write(&jar, b"artifact").expect("write artifact");
+    let mut store = Store::open(&path).expect("open database");
+    store
+        .add_repository_with_extensions(
+            &repository(INDEX_URL, FINGERPRINT),
+            &[],
+            &[extension("dev.example.alpha", 1)],
+        )
+        .expect("store repository");
+    store
+        .insert_installed(&installed_with_origin(
+            "dev.example.alpha",
+            &jar,
+            Some(INDEX_URL),
+        ))
+        .expect("record installation from the repository");
+    store
+        .add_repository_with_extensions(
+            &repository(INDEX_URL, FINGERPRINT),
+            &[],
+            &[extension("dev.example.beta", 1)],
+        )
+        .expect("replace index without the installed package");
+
+    assert_eq!(
+        store
+            .installed_count_for_index_url(INDEX_URL)
+            .expect("count installed"),
+        1
+    );
+}
+
+#[test]
+fn installed_count_for_a_package_in_two_repositories_uses_recorded_origin() {
+    let (_temp_dir, path) = temp_db("origin-two-repos");
+    let dir = path.parent().expect("test directory");
+    let jar = dir.join("alpha.jar");
+    fs::write(&jar, b"artifact").expect("write artifact");
+    let other_url = "http://127.0.0.1:8080/other/index.pb";
+    let mut store = Store::open(&path).expect("open database");
+    store
+        .add_repository_with_extensions(
+            &repository(INDEX_URL, FINGERPRINT),
+            &[],
+            &[extension("dev.example.alpha", 1)],
+        )
+        .expect("store first repository");
+    store
+        .add_repository_with_extensions(
+            &repository(other_url, FINGERPRINT),
+            &[],
+            &[extension("dev.example.alpha", 1)],
+        )
+        .expect("store second repository publishing the same package");
+    store
+        .insert_installed(&installed_with_origin(
+            "dev.example.alpha",
+            &jar,
+            Some(INDEX_URL),
+        ))
+        .expect("record installation from the first repository");
+
+    assert_eq!(
+        store
+            .installed_count_for_index_url(INDEX_URL)
+            .expect("count first repository"),
+        1
+    );
+    assert_eq!(
+        store
+            .installed_count_for_index_url(other_url)
+            .expect("count second repository"),
+        0
+    );
+}
+
+#[test]
+fn installed_count_falls_back_to_overlap_for_rows_without_origin() {
+    let (_temp_dir, path) = temp_db("origin-legacy-fallback");
+    let dir = path.parent().expect("test directory");
+    let jar = dir.join("alpha.jar");
+    let other_jar = dir.join("gamma.jar");
+    fs::write(&jar, b"artifact").expect("write artifact");
+    fs::write(&other_jar, b"artifact").expect("write artifact");
+    let other_url = "http://127.0.0.1:8080/other/index.pb";
+    let mut store = Store::open(&path).expect("open database");
+    store
+        .add_repository_with_extensions(
+            &repository(INDEX_URL, FINGERPRINT),
+            &[],
+            &[extension("dev.example.alpha", 1)],
+        )
+        .expect("store first repository");
+    store
+        .add_repository_with_extensions(
+            &repository(other_url, FINGERPRINT),
+            &[],
+            &[extension("dev.example.alpha", 1)],
+        )
+        .expect("store second repository publishing the same package");
+    store
+        .insert_installed(&installed_with_origin("dev.example.alpha", &jar, None))
+        .expect("record legacy installation without origin");
+    store
+        .insert_installed(&installed_with_origin(
+            "dev.example.gamma",
+            &other_jar,
+            None,
+        ))
+        .expect("record legacy installation outside every index");
+
+    assert_eq!(
+        store
+            .installed_count_for_index_url(INDEX_URL)
+            .expect("count first repository"),
+        1
+    );
+    assert_eq!(
+        store
+            .installed_count_for_index_url(other_url)
+            .expect("count second repository"),
+        1
+    );
+}
+
+#[test]
+fn installed_count_keeps_origin_when_repository_is_readded_at_same_url() {
+    let (_temp_dir, path) = temp_db("origin-readded");
+    let dir = path.parent().expect("test directory");
+    let jar = dir.join("alpha.jar");
+    fs::write(&jar, b"artifact").expect("write artifact");
+    let mut store = Store::open(&path).expect("open database");
+    store
+        .add_repository_with_extensions(
+            &repository(INDEX_URL, FINGERPRINT),
+            &[],
+            &[extension("dev.example.alpha", 1)],
+        )
+        .expect("store repository");
+    store
+        .insert_installed(&installed_with_origin(
+            "dev.example.alpha",
+            &jar,
+            Some(INDEX_URL),
+        ))
+        .expect("record installation from the repository");
+    store
+        .remove_repository("Comic Repository")
+        .expect("remove repository");
+    let mut replacement = repository(INDEX_URL, FINGERPRINT);
+    replacement.name = "Replacement Repository".to_owned();
+    store
+        .add_repository_with_extensions(&replacement, &[], &[extension("dev.example.beta", 1)])
+        .expect("re-add a different registration at the same URL");
+
+    assert_eq!(
+        store
+            .installed_count_for_index_url(INDEX_URL)
+            .expect("count installed"),
+        1
+    );
+}
+
+#[test]
+fn migration_13_keeps_legacy_rows_with_null_origin() {
+    let (_temp_dir, path) = temp_db("origin-migration");
+    let dir = path.parent().expect("test directory");
+    let jar = dir.join("alpha.jar");
+    fs::write(&jar, b"artifact").expect("write artifact");
+    let jar_text = jar.to_string_lossy().into_owned();
+    {
+        let connection = rusqlite::Connection::open(&path).expect("create version 12 database");
+        connection
+            .execute_batch(&format!(
+                "CREATE TABLE repos (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     name TEXT NOT NULL,
+                     index_url TEXT NOT NULL UNIQUE,
+                     badge TEXT NOT NULL DEFAULT '',
+                     website TEXT NOT NULL DEFAULT '',
+                     signing_key TEXT NOT NULL
+                 );
+                 CREATE TABLE sources (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+                     package TEXT NOT NULL,
+                     source_id INTEGER NOT NULL,
+                     name TEXT NOT NULL,
+                     language TEXT NOT NULL,
+                     base_url TEXT NOT NULL,
+                     UNIQUE(repo_id, package, source_id)
+                 );
+                 CREATE TABLE index_extensions (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+                     package TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     version_code INTEGER NOT NULL,
+                     version_name TEXT NOT NULL,
+                     extension_lib TEXT NOT NULL,
+                     jar_url TEXT,
+                     UNIQUE(repo_id, package)
+                 );
+                 CREATE TABLE installed_extensions (
+                     package TEXT PRIMARY KEY,
+                     version_code INTEGER,
+                     version_name TEXT,
+                     jar_path TEXT,
+                     signer_fingerprint TEXT,
+                     extension_lib TEXT
+                 );
+                 CREATE TABLE queue (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     chapter_url TEXT NOT NULL,
+                     manga_url TEXT NOT NULL,
+                     source TEXT NOT NULL,
+                     state TEXT NOT NULL,
+                     attempts INTEGER NOT NULL DEFAULT 0,
+                     source_id TEXT,
+                     jar_path TEXT,
+                     claim_token TEXT,
+                     claimed_at INTEGER,
+                     finished_at INTEGER
+                 );
+                 CREATE TABLE downloads (
+                     job_id INTEGER PRIMARY KEY REFERENCES queue(id) ON DELETE CASCADE,
+                     staging_path TEXT,
+                     total_pages INTEGER,
+                     downloaded_pages INTEGER,
+                     error TEXT
+                 );
+                 CREATE UNIQUE INDEX queue_unfinished_identity
+                     ON queue (chapter_url, source_id, jar_path)
+                     WHERE state IN ('queued', 'downloading', 'error')
+                       AND source_id IS NOT NULL AND jar_path IS NOT NULL;
+                 CREATE INDEX index_extensions_package ON index_extensions(package);
+                 CREATE INDEX queue_state_chapter
+                     ON queue (state, chapter_url, source_id, jar_path);
+                 PRAGMA user_version = 12;
+                 INSERT INTO repos (name, index_url, badge, website, signing_key)
+                     VALUES ('Comic Repository', '{INDEX_URL}', 'verified', '', '{FINGERPRINT}');
+                 INSERT INTO index_extensions (repo_id, package, name, version_code, version_name, extension_lib, jar_url)
+                     VALUES (1, 'dev.example.alpha', 'Extension', 1, '1.6.1', '1.6', NULL);
+                 INSERT INTO installed_extensions
+                     (package, version_code, version_name, jar_path, signer_fingerprint, extension_lib)
+                     VALUES ('dev.example.alpha', 1, '1.6.1', '{jar_text}', '{FINGERPRINT}', '1.6');"
+            ))
+            .expect("create version 12 schema and rows");
+    }
+
+    let store = Store::open(&path).expect("migrate version 12 database");
+
+    let row = store
+        .find_installed("dev.example.alpha")
+        .expect("find legacy row")
+        .expect("legacy row survives migration 13");
+    assert_eq!(row.origin_index_url, None);
+    assert_eq!(row.signer_fingerprint, FINGERPRINT);
+    assert_eq!(row.version_code, 1);
+    assert_eq!(
+        store
+            .installed_count_for_index_url(INDEX_URL)
+            .expect("count installed"),
+        1,
+        "legacy row counts by overlap fallback after migration"
     );
 }
 
@@ -501,6 +791,7 @@ fn removing_a_repository_keeps_installed_rows_and_their_fingerprints() {
             jar_path: jar.to_string_lossy().into_owned(),
             signer_fingerprint: FINGERPRINT.to_owned(),
             extension_lib: "1.6".to_owned(),
+            origin_index_url: None,
         })
         .expect("record installation");
 
@@ -541,6 +832,65 @@ fn removing_an_unknown_repository_reports_the_name() {
 
     assert!(matches!(error, Error::RepositoryNotFound { .. }));
     assert!(error.to_string().contains("Missing Repository"));
+}
+
+#[test]
+fn removing_an_unchanged_inspected_repository_deletes_it() {
+    let (_temp_dir, path) = temp_db("remove-unchanged");
+    let mut store = Store::open(&path).expect("open database");
+    store
+        .add_repository(&repository(INDEX_URL, FINGERPRINT), &[])
+        .expect("store repository");
+    let inspected = store
+        .find_repository(INDEX_URL)
+        .expect("find repository")
+        .expect("repository exists");
+
+    store
+        .remove_repository_if_unchanged(&inspected)
+        .expect("remove unchanged repository");
+
+    assert_eq!(
+        store.list_repositories().expect("list"),
+        [] as [zxcp_ext::Repository; 0]
+    );
+    let error = store
+        .remove_repository_if_unchanged(&inspected)
+        .expect_err("removed repository is not found again");
+    assert!(matches!(error, Error::RepositoryNotFound { .. }));
+}
+
+#[test]
+fn removing_a_changed_inspected_repository_keeps_the_new_registration() {
+    let (_temp_dir, path) = temp_db("remove-changed");
+    let mut store = Store::open(&path).expect("open database");
+    store
+        .add_repository(&repository(INDEX_URL, FINGERPRINT), &[])
+        .expect("store repository");
+    let inspected = repository(INDEX_URL, FINGERPRINT);
+    // Same URL and fingerprint, but the stored badge changed after inspection.
+    let mut changed = repository(INDEX_URL, FINGERPRINT);
+    changed.badge = "unverified".to_owned();
+    store
+        .add_repository(&changed, &[])
+        .expect("replace registration");
+
+    let error = store
+        .remove_repository_if_unchanged(&inspected)
+        .expect_err("changed registration is refused");
+
+    assert!(
+        matches!(error, Error::RepositoryChanged { .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        store
+            .find_repository(INDEX_URL)
+            .expect("find repository")
+            .expect("replacement survives")
+            .badge,
+        "unverified"
+    );
 }
 
 #[test]
@@ -601,7 +951,7 @@ fn confirming_a_new_key_updates_the_pin_and_index_rows_together() {
     replacement.name = "Renamed Repository".to_owned();
 
     store
-        .confirm_key_and_store(
+        .confirm_key_and_store_capturing_replaced(
             &replacement,
             &[],
             &[extension("dev.example.beta", 2)],
@@ -649,6 +999,100 @@ fn duplicate_unfinished_jobs_for_one_chapter_are_reused() {
 
     assert_eq!(second, first);
     assert_eq!(store.find_unfinished_jobs().expect("list jobs").len(), 1);
+}
+
+#[test]
+fn legacy_jobs_match_by_source_name_instead_of_by_null_fields() {
+    let (_dir, path) = temp_db("legacy-job-name");
+    let store = Store::open(&path).expect("open database");
+
+    let alpha = store
+        .insert_job(
+            "https://series.test/a/40",
+            "https://series.test/a",
+            "Alpha Source",
+        )
+        .expect("queue legacy alpha job");
+    let beta = store
+        .insert_job(
+            "https://series.test/a/40",
+            "https://series.test/a",
+            "Beta Source",
+        )
+        .expect("queue legacy beta job");
+
+    assert_ne!(beta, alpha);
+    assert_eq!(
+        store
+            .insert_job(
+                "https://series.test/a/40",
+                "https://series.test/a",
+                "Alpha Source",
+            )
+            .expect("queue legacy alpha job again"),
+        alpha
+    );
+    assert_eq!(
+        store
+            .insert_job(
+                "https://series.test/a/40",
+                "https://series.test/a",
+                "Beta Source",
+            )
+            .expect("queue legacy beta job again"),
+        beta
+    );
+    assert_eq!(
+        store
+            .insert_job_with_source(
+                "https://series.test/a/40",
+                "https://series.test/a",
+                "Alpha Source",
+                Some("101"),
+                Some("/tmp/extension-1.jar"),
+            )
+            .expect("queue with stable identity over a legacy job"),
+        alpha
+    );
+    assert_eq!(store.find_unfinished_jobs().expect("list jobs").len(), 2);
+}
+
+#[test]
+fn a_stable_identity_match_wins_over_a_legacy_name_match() {
+    let (_dir, path) = temp_db("stable-job-precedence");
+    let store = Store::open(&path).expect("open database");
+
+    let legacy = store
+        .insert_job(
+            "https://series.test/a/41",
+            "https://series.test/a",
+            "Shared Name",
+        )
+        .expect("queue legacy job");
+    let stable = store
+        .insert_job_with_source(
+            "https://series.test/a/41",
+            "https://series.test/a",
+            "Other Name",
+            Some("101"),
+            Some("/tmp/extension-1.jar"),
+        )
+        .expect("queue stable job");
+
+    assert_ne!(stable, legacy);
+    assert_eq!(
+        store
+            .insert_job_with_source(
+                "https://series.test/a/41",
+                "https://series.test/a",
+                "Shared Name",
+                Some("101"),
+                Some("/tmp/extension-1.jar"),
+            )
+            .expect("queue job matching both identities"),
+        stable
+    );
+    assert_eq!(store.find_unfinished_jobs().expect("list jobs").len(), 2);
 }
 
 #[test]
@@ -898,7 +1342,12 @@ fn a_removed_repository_is_not_recreated_by_a_late_refresh() {
         .expect("remove repository");
 
     let error = store
-        .replace_repository_if_current(&repository(INDEX_URL, FINGERPRINT), &[], &[], FINGERPRINT)
+        .replace_repository_if_current_capturing_replaced(
+            &repository(INDEX_URL, FINGERPRINT),
+            &[],
+            &[],
+            FINGERPRINT,
+        )
         .expect_err("removed repository is not recreated");
 
     assert!(matches!(error, Error::RepositoryNotFound { .. }));
@@ -906,24 +1355,104 @@ fn a_removed_repository_is_not_recreated_by_a_late_refresh() {
 }
 
 #[test]
-fn an_install_for_a_missing_repository_leaves_no_installed_row() {
-    let (_dir, path) = temp_db("install-missing-repo");
+fn capturing_replace_returns_the_rows_it_replaced_after_a_concurrent_write() {
+    let (_dir, path) = temp_db("capture-replaced");
     let mut store = Store::open(&path).expect("open database");
-
-    let error = store
-        .record_install(
-            &installed_alpha(std::path::Path::new("/tmp/alpha.jar")),
-            INDEX_URL,
+    store
+        .add_repository_with_extensions(
+            &repository(INDEX_URL, FINGERPRINT),
+            &[],
+            &[
+                extension("dev.example.alpha", 1),
+                extension("dev.example.beta", 1),
+            ],
         )
-        .expect_err("missing repository is refused");
+        .expect("seed repository");
+    // A concurrent writer lands new rows before the refresh applies: alpha
+    // is already at v2 and delta exists only in this landed state.
+    let delta_source = SourceRecord {
+        package: "dev.example.delta".to_owned(),
+        source_id: 42,
+        name: "Delta EN".to_owned(),
+        language: "en".to_owned(),
+        base_url: "https://delta.example.test".to_owned(),
+    };
+    {
+        let mut landed = Store::open(&path).expect("open landed database");
+        landed
+            .add_repository_with_extensions(
+                &repository(INDEX_URL, FINGERPRINT),
+                std::slice::from_ref(&delta_source),
+                &[
+                    extension("dev.example.alpha", 2),
+                    extension("dev.example.beta", 1),
+                    extension("dev.example.delta", 1),
+                ],
+            )
+            .expect("concurrent writer replaces rows");
+    }
 
-    assert!(matches!(error, Error::RepositoryNotFound { .. }));
-    assert!(
+    let replaced = store
+        .replace_repository_if_current_capturing_replaced(
+            &repository(INDEX_URL, FINGERPRINT),
+            &[],
+            &[extension("dev.example.alpha", 2)],
+            FINGERPRINT,
+        )
+        .expect("capturing replace applies");
+
+    assert_eq!(
+        replaced.extensions,
+        vec![
+            extension("dev.example.alpha", 2),
+            extension("dev.example.beta", 1),
+            extension("dev.example.delta", 1),
+        ]
+    );
+    assert_eq!(replaced.sources, vec![delta_source]);
+    assert_eq!(
         store
-            .find_installed("dev.example.alpha")
-            .expect("find row")
-            .is_none(),
-        "installed row persisted without its repository"
+            .list_indexed_by_repository(INDEX_URL)
+            .expect("final index rows"),
+        vec![extension("dev.example.alpha", 2)]
+    );
+}
+
+#[test]
+fn capturing_confirm_returns_the_rows_it_replaced() {
+    let (_dir, path) = temp_db("capture-confirm-replaced");
+    let changed = "1111111111111111111111111111111111111111111111111111111111111111";
+    let mut store = Store::open(&path).expect("open database");
+    store
+        .add_repository_with_extensions(
+            &repository(INDEX_URL, FINGERPRINT),
+            &sources(),
+            &[extension("dev.example.alpha", 1)],
+        )
+        .expect("seed repository");
+
+    let replaced = store
+        .confirm_key_and_store_capturing_replaced(
+            &repository(INDEX_URL, changed),
+            &[],
+            &[extension("dev.example.alpha", 2)],
+            changed,
+            FINGERPRINT,
+        )
+        .expect("capturing confirm applies");
+
+    assert_eq!(replaced.extensions, vec![extension("dev.example.alpha", 1)]);
+    assert_eq!(replaced.sources, sources());
+    let stored = store
+        .find_repository(INDEX_URL)
+        .expect("find")
+        .expect("repository exists");
+    assert_eq!(stored.signing_key, changed);
+    assert_eq!(
+        store
+            .list_indexed_by_repository(INDEX_URL)
+            .expect("final index rows"),
+        vec![extension("dev.example.alpha", 2)]
     );
 }
 
@@ -946,7 +1475,7 @@ fn a_key_confirmation_with_a_stale_expected_pin_is_refused() {
     let mut replacement = repository(INDEX_URL, changed);
     replacement.name = "Renamed Repository".to_owned();
     let error = store
-        .confirm_key_and_store(
+        .confirm_key_and_store_capturing_replaced(
             &replacement,
             &[],
             &[extension("dev.example.beta", 2)],
@@ -978,6 +1507,7 @@ fn installed_alpha(jar_path: &std::path::Path) -> zxcp_ext::store::InstalledExte
         jar_path: jar_path.to_string_lossy().into_owned(),
         signer_fingerprint: FINGERPRINT.to_owned(),
         extension_lib: "1.6".to_owned(),
+        origin_index_url: None,
     }
 }
 
@@ -1279,8 +1809,37 @@ fn a_garbage_store_is_refused_with_the_file_named() {
     };
 
     assert!(
+        matches!(&error, Error::DamagedStore { .. }),
+        "garbage store not reported as damaged: {error:?}"
+    );
+    assert!(
         error.to_string().contains("state.sqlite3"),
         "error does not name the file: {error}"
+    );
+}
+
+#[test]
+fn a_locked_store_is_reported_as_busy_not_damaged() {
+    let (_dir, path) = temp_db("locked");
+    drop(Store::open(&path).expect("open database"));
+
+    let lock = rusqlite::Connection::open(&path).expect("open locking connection");
+    lock.execute_batch("BEGIN EXCLUSIVE;")
+        .expect("hold the exclusive lock");
+
+    let error = match Store::open(&path) {
+        Ok(_) => panic!("locked store opened without an error"),
+        Err(error) => error,
+    };
+    drop(lock);
+
+    assert!(
+        matches!(&error, Error::StoreBusy { path, .. } if path.contains("state.sqlite3")),
+        "locked store not reported as busy: {error:?}"
+    );
+    assert!(
+        !error.to_string().contains("damaged"),
+        "locked store reported as damaged: {error}"
     );
 }
 
@@ -1290,7 +1849,7 @@ fn confirming_an_unknown_repository_is_refused() {
     let mut store = Store::open(&path).expect("open database");
 
     let error = store
-        .confirm_key_and_store(
+        .confirm_key_and_store_capturing_replaced(
             &repository(INDEX_URL, FINGERPRINT),
             &[],
             &[],

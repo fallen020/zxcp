@@ -91,14 +91,24 @@ pub fn sync_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
+        if let Some(parent) = parent_dir_to_sync(path) {
             std::fs::File::open(parent).and_then(|dir| dir.sync_all())?;
         }
         Ok(())
     }
+}
+
+#[cfg(not(windows))]
+fn parent_dir_to_sync(path: &std::path::Path) -> Option<&std::path::Path> {
+    // A bare filename has an empty parent, which means the current
+    // directory rather than no directory to sync.
+    path.parent().map(|parent| {
+        if parent.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            parent
+        }
+    })
 }
 
 #[cfg(test)]
@@ -203,5 +213,23 @@ mod tests {
             .expect("restore permissions");
         result.expect("sync read-only file");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn parent_dir_to_sync_resolves_a_bare_filename_to_the_current_directory() {
+        assert_eq!(
+            parent_dir_to_sync(std::path::Path::new("archive.cbz")),
+            Some(std::path::Path::new("."))
+        );
+        assert_eq!(
+            parent_dir_to_sync(std::path::Path::new("dir/archive.cbz")),
+            Some(std::path::Path::new("dir"))
+        );
+        assert_eq!(
+            parent_dir_to_sync(std::path::Path::new("/archive.cbz")),
+            Some(std::path::Path::new("/"))
+        );
+        assert_eq!(parent_dir_to_sync(std::path::Path::new("/")), None);
     }
 }

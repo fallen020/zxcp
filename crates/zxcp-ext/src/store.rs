@@ -120,6 +120,7 @@ const MIGRATIONS_SLICE: &[M<'static>] = &[
          CREATE INDEX queue_state_chapter
              ON queue (state, chapter_url, source_id, jar_path);",
     ),
+    M::up("ALTER TABLE installed_extensions ADD COLUMN origin_index_url TEXT;"),
 ];
 const MIGRATIONS: Migrations<'static> = Migrations::from_slice(MIGRATIONS_SLICE);
 const LOWER_FUNCTION: &str = "zxcp_lower";
@@ -176,6 +177,20 @@ pub struct ExtensionRecord {
     pub jar_url: Option<String>,
 }
 
+/// Rows one replace transaction deleted for a repository.
+///
+/// Captured inside the apply transaction, so the rows are exactly the set
+/// the transaction replaced, whatever landed between an earlier read and
+/// the apply.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ReplacedRows {
+    /// Extension rows deleted by the transaction, ordered by package.
+    pub extensions: Vec<ExtensionRecord>,
+    /// Source rows deleted by the transaction, ordered by package and
+    /// source identifier.
+    pub sources: Vec<SourceRecord>,
+}
+
 /// One extension from an index and the repository that published it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IndexedExtension {
@@ -200,6 +215,10 @@ pub struct InstalledExtension {
     pub signer_fingerprint: String,
     /// Extension library version recorded at install time.
     pub extension_lib: String,
+    /// Index URL of the repository this version was published from, when recorded.
+    ///
+    /// Rows written before the origin was recorded carry `None`.
+    pub origin_index_url: Option<String>,
 }
 
 /// One Chapter requested for download, with its latest persisted state.
@@ -265,7 +284,9 @@ fn warn_missing_jar(package: &str, jar_path: &str) {
 
 /// Points unfinished jobs whose recorded artifact has the same file name as `old_path`
 /// at `new_path`. A job that would duplicate an existing unfinished job for the same
-/// chapter and source is deleted instead of being left pointing at a removed artifact.
+/// chapter and source is deleted instead of being left pointing at a removed artifact,
+/// unless the job is claimed: a downloading or claim-holding job is never deleted here
+/// and keeps its recorded path and claim.
 fn rewrite_queue_locked(connection: &Connection, old_path: &str, new_path: &str) -> Result<()> {
     let Some(old_name) = Path::new(old_path).file_name() else {
         return Ok(());
@@ -291,17 +312,15 @@ fn rewrite_queue_locked(connection: &Connection, old_path: &str, new_path: &str)
         )?;
         if updated == 0 {
             // Either the identity now collides with a newer job (delete the stale
-            // duplicate) or the row changed under us (leave it alone).
-            let current: Option<String> = connection
-                .query_row(
-                    "SELECT jar_path FROM queue WHERE id = ?1",
-                    params![id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
-            if current.as_deref() == Some(path.as_str()) {
-                connection.execute("DELETE FROM queue WHERE id = ?1", params![id])?;
-            }
+            // duplicate) or the row changed under us (leave it alone). A claimed
+            // job is never deleted: the guard matches only rows still at the old
+            // path with no live claim, so this delete cannot take a downloading
+            // job a publication raced with.
+            connection.execute(
+                "DELETE FROM queue WHERE id = ?1 AND jar_path = ?2
+                   AND state <> 'downloading' AND claim_token IS NULL",
+                params![id, path],
+            )?;
         }
     }
     Ok(())
@@ -311,6 +330,21 @@ fn damaged(path: &Path, detail: String) -> Error {
     Error::DamagedStore {
         path: path.display().to_string(),
         detail,
+    }
+}
+
+fn open_error(path: &Path, error: rusqlite::Error) -> Error {
+    if matches!(
+        error,
+        rusqlite::Error::SqliteFailure(ref failure, _)
+            if failure.code == rusqlite::ffi::ErrorCode::DatabaseBusy
+    ) {
+        Error::StoreBusy {
+            path: path.display().to_string(),
+            detail: error.to_string(),
+        }
+    } else {
+        damaged(path, error.to_string())
     }
 }
 
@@ -358,7 +392,8 @@ impl Store {
     /// # Errors
     ///
     /// Returns [`Error::DamagedStore`] naming `path` when an existing file is empty or
-    /// cannot be read as a database, [`Error::Database`] for other connection failures, or
+    /// cannot be read as a database, [`Error::StoreBusy`] naming `path` while another
+    /// connection holds the store, [`Error::Database`] for other connection failures, or
     /// [`Error::Migration`] if the embedded schema cannot be applied. Calling this twice on
     /// the same path is safe.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -374,11 +409,10 @@ impl Store {
             empty_waits += 1;
             std::thread::sleep(Duration::from_millis(25));
         }
-        let mut connection =
-            Connection::open(path).map_err(|error| damaged(path, error.to_string()))?;
+        let mut connection = Connection::open(path).map_err(|error| open_error(path, error))?;
         connection
             .busy_timeout(Duration::from_secs(5))
-            .map_err(|error| damaged(path, error.to_string()))?;
+            .map_err(|error| open_error(path, error))?;
         connection.create_scalar_function(
             LOWER_FUNCTION,
             1,
@@ -388,7 +422,7 @@ impl Store {
         connection.pragma_update(None, "foreign_keys", "ON")?;
         let integrity: String = connection
             .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-            .map_err(|error| damaged(path, error.to_string()))?;
+            .map_err(|error| open_error(path, error))?;
         if integrity != "ok" {
             return Err(damaged(path, integrity));
         }
@@ -470,6 +504,7 @@ impl Store {
         sources: &[SourceRecord],
     ) -> Result<()> {
         self.store_repository(repository, sources, None, None)
+            .map(|_| ())
     }
 
     /// Stores a repository with the extensions published by its index.
@@ -490,6 +525,7 @@ impl Store {
         extensions: &[ExtensionRecord],
     ) -> Result<()> {
         self.store_repository(repository, sources, Some(extensions), None)
+            .map(|_| ())
     }
 
     fn store_repository(
@@ -498,7 +534,7 @@ impl Store {
         sources: &[SourceRecord],
         extensions: Option<&[ExtensionRecord]>,
         expected_pin: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<ReplacedRows> {
         validate_signing_key(&repository.signing_key)?;
         let transaction = self
             .connection
@@ -511,6 +547,7 @@ impl Store {
             )
             .optional()?;
 
+        let mut replaced = ReplacedRows::default();
         let repo_id = match existing {
             Some((id, pinned)) => {
                 let matches = pinned == repository.signing_key
@@ -521,6 +558,10 @@ impl Store {
                         actual: repository.signing_key.clone(),
                     });
                 }
+                // Capture the rows this transaction is about to replace,
+                // under the same lock that deletes them.
+                replaced.extensions = indexed_extensions_for(&transaction, id)?;
+                replaced.sources = sources_for(&transaction, id)?;
                 transaction.execute(
                     "UPDATE repos SET name = ?2, badge = ?3, website = ?4 WHERE id = ?1",
                     params![id, repository.name, repository.badge, repository.website],
@@ -551,26 +592,30 @@ impl Store {
 
         write_index_rows(&transaction, repo_id, sources, extensions)?;
         transaction.commit()?;
-        Ok(())
+        Ok(replaced)
     }
 
-    /// Replaces a repository's rows only while it still exists under the expected pin.
+    /// Replaces a repository's rows only while it still exists under the expected pin,
+    /// returning the rows the transaction replaced.
     ///
-    /// A refresh that fetched its index while the repository was removed or repinned fails
-    /// instead of recreating the repository or overwriting the new pin.
+    /// The replaced rows are read inside the same `BEGIN IMMEDIATE`
+    /// transaction that deletes them, so they are exactly the rows this
+    /// replace removed, whatever landed between an earlier read and the
+    /// apply. A caller that fetched an index before applying can diff
+    /// against these rows after the call returns.
     ///
     /// # Errors
     ///
     /// Returns [`Error::RepositoryNotFound`] when no repository has the index URL,
     /// [`Error::FingerprintChanged`] when the stored pin no longer matches
     /// `expected_signing_key`, or [`Error::Database`] when a statement fails.
-    pub fn replace_repository_if_current(
+    pub fn replace_repository_if_current_capturing_replaced(
         &mut self,
         repository: &Repository,
         sources: &[SourceRecord],
         extensions: &[ExtensionRecord],
         expected_signing_key: &str,
-    ) -> Result<()> {
+    ) -> Result<ReplacedRows> {
         self.store_repository(
             repository,
             sources,
@@ -579,11 +624,17 @@ impl Store {
         )
     }
 
-    /// Confirms a new signing fingerprint and replaces the repository's index rows together.
+    /// Confirms a new signing fingerprint and replaces the repository's index rows together,
+    /// returning the rows the transaction replaced.
     ///
     /// The pin and the source and extension rows change in one transaction, so a failed write
     /// leaves the old pin and the old index intact. The confirmation applies only while the
     /// stored pin still equals `expected_pin`, the pin seen when confirmation was requested.
+    ///
+    /// The replaced rows are captured inside the same `BEGIN IMMEDIATE`
+    /// transaction that deletes them, after the guarded pin update, so they
+    /// are exactly the rows this replace removed. See
+    /// [`Store::replace_repository_if_current_capturing_replaced`].
     ///
     /// # Errors
     ///
@@ -591,14 +642,14 @@ impl Store {
     /// fingerprint, [`Error::FingerprintChanged`] when the pin moved since `expected_pin` was
     /// read, [`Error::RepositoryNotFound`] for an unknown index URL, or [`Error::Database`]
     /// when a statement fails.
-    pub fn confirm_key_and_store(
+    pub fn confirm_key_and_store_capturing_replaced(
         &mut self,
         repository: &Repository,
         sources: &[SourceRecord],
         extensions: &[ExtensionRecord],
         fingerprint: &str,
         expected_pin: &str,
-    ) -> Result<()> {
+    ) -> Result<ReplacedRows> {
         validate_signing_key(fingerprint)?;
         let transaction = self
             .connection
@@ -638,9 +689,15 @@ impl Store {
             params![repository.index_url],
             |row| row.get(0),
         )?;
+        // Capture the rows this transaction is about to replace, under the
+        // same lock that deletes them.
+        let replaced = ReplacedRows {
+            extensions: indexed_extensions_for(&transaction, repo_id)?,
+            sources: sources_for(&transaction, repo_id)?,
+        };
         write_index_rows(&transaction, repo_id, sources, Some(extensions))?;
         transaction.commit()?;
-        Ok(())
+        Ok(replaced)
     }
 
     /// Lists stored repositories ordered by name.
@@ -679,32 +736,25 @@ impl Store {
 
     /// Lists the stored index extensions of one repository, ordered by package.
     pub fn list_indexed_by_repository(&self, index_url: &str) -> Result<Vec<ExtensionRecord>> {
-        let mut statement = self.connection.prepare(
-            "SELECT e.package, e.name, e.version_code, e.version_name, e.extension_lib, e.jar_url
-             FROM index_extensions e JOIN repos r ON r.id = e.repo_id
-             WHERE r.index_url = ?1 ORDER BY e.package",
-        )?;
-        let rows = statement.query_map(params![index_url], |row| {
-            Ok(ExtensionRecord {
-                package: row.get(0)?,
-                name: row.get(1)?,
-                version_code: row.get(2)?,
-                version_name: row.get(3)?,
-                extension_lib: row.get(4)?,
-                jar_url: row.get(5)?,
-            })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Error::from)
+        match repo_id_for(&self.connection, index_url)? {
+            Some(repo_id) => indexed_extensions_for(&self.connection, repo_id),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Counts installed extensions that come from the repository with `index_url`.
+    ///
+    /// Rows with a recorded origin count for that repository. Rows written before
+    /// an origin was recorded have no origin and count by whether the repository
+    /// currently publishes their package.
     pub fn installed_count_for_index_url(&self, index_url: &str) -> Result<usize> {
         let count: i64 = self.connection.query_row(
             "SELECT COUNT(*) FROM installed_extensions i
-             JOIN index_extensions e ON e.package = i.package
-             JOIN repos r ON r.id = e.repo_id
-             WHERE r.index_url = ?1",
+             WHERE i.origin_index_url = ?1
+                OR (i.origin_index_url IS NULL AND EXISTS (
+                    SELECT 1 FROM index_extensions e
+                    JOIN repos r ON r.id = e.repo_id
+                    WHERE e.package = i.package AND r.index_url = ?1))",
             params![index_url],
             |row| row.get(0),
         )?;
@@ -736,6 +786,51 @@ impl Store {
                     url: index_url.to_owned(),
                 }),
             }
+        })
+    }
+
+    /// Removes a repository only while it still matches the inspected registration.
+    ///
+    /// The delete runs inside one immediate transaction and is guarded by every stored field
+    /// of `expected`, so a registration replaced at the same index URL after inspection is
+    /// left in place. Its source and index rows are removed by foreign keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::RepositoryChanged`] when the stored registration differs from
+    /// `expected`, [`Error::RepositoryNotFound`] when no repository has that index URL, or
+    /// [`Error::Database`] when a statement fails.
+    pub fn remove_repository_if_unchanged(&self, expected: &Repository) -> Result<()> {
+        self.transact(|connection| {
+            let deleted = connection.execute(
+                "DELETE FROM repos WHERE index_url = ?1 AND name = ?2 AND badge = ?3
+                   AND website = ?4 AND signing_key = ?5",
+                params![
+                    expected.index_url,
+                    expected.name,
+                    expected.badge,
+                    expected.website,
+                    expected.signing_key
+                ],
+            )?;
+            if deleted == 1 {
+                return Ok(());
+            }
+            let current: Option<String> = connection
+                .query_row(
+                    "SELECT name FROM repos WHERE index_url = ?1",
+                    params![expected.index_url],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Err(match current {
+                Some(_) => Error::RepositoryChanged {
+                    url: expected.index_url.clone(),
+                },
+                None => Error::RepositoryNotFound {
+                    url: expected.index_url.clone(),
+                },
+            })
         })
     }
 
@@ -803,6 +898,23 @@ impl Store {
         Ok(())
     }
 
+    /// Starts the publish savepoint inside the open immediate transaction.
+    ///
+    /// Rolling back to the savepoint undoes a failed publish's row writes
+    /// without ending the transaction, so the write lock stays held while
+    /// the filesystem rollback runs.
+    pub(crate) fn begin_savepoint(&self) -> Result<()> {
+        self.connection.execute_batch("SAVEPOINT publish;")?;
+        Ok(())
+    }
+
+    /// Undoes row writes made since [`Store::begin_savepoint`] while keeping
+    /// the surrounding transaction and its write lock open.
+    pub(crate) fn rollback_to_savepoint(&self) -> Result<()> {
+        self.connection.execute_batch("ROLLBACK TO publish;")?;
+        Ok(())
+    }
+
     /// Points unfinished jobs at a replacement artifact. Matching is by file name,
     /// so a job recorded before a data-directory move still follows its artifact.
     pub(crate) fn rewrite_queue_jar_path(&self, old_path: &str, new_path: &str) -> Result<()> {
@@ -828,23 +940,10 @@ impl Store {
 
     /// Lists the sources stored for an index URL.
     pub fn list_sources(&self, index_url: &str) -> Result<Vec<SourceRecord>> {
-        let mut statement = self.connection.prepare(
-            "SELECT s.package, s.source_id, s.name, s.language, s.base_url
-             FROM sources s JOIN repos r ON r.id = s.repo_id
-             WHERE r.index_url = ?1
-             ORDER BY s.package, s.source_id",
-        )?;
-        let rows = statement.query_map(params![index_url], |row| {
-            Ok(SourceRecord {
-                package: row.get(0)?,
-                source_id: row.get(1)?,
-                name: row.get(2)?,
-                language: row.get(3)?,
-                base_url: row.get(4)?,
-            })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Error::from)
+        match repo_id_for(&self.connection, index_url)? {
+            Some(repo_id) => sources_for(&self.connection, repo_id),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Records whether a package is installed, for use in browse results.
@@ -916,60 +1015,13 @@ impl Store {
         self.connection
             .query_row(
                 "SELECT package, version_code, version_name, jar_path, signer_fingerprint,
-                        extension_lib
+                        extension_lib, origin_index_url
                  FROM installed_extensions WHERE package = ?1",
                 params![package],
                 installed_from_row,
             )
             .optional()
             .map_err(Error::from)
-    }
-
-    /// Records an installation and confirms the signer fingerprint for its repository.
-    ///
-    /// Replacing an earlier version of the same package keeps one installed row. The repository
-    /// fingerprint is updated so an accepted identity stays trusted on later operations. Both
-    /// writes happen in one transaction: a repository that cannot be confirmed leaves no
-    /// installed row behind.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::TrustConfirmationRequired`] or [`Error::InvalidIndex`] for an unusable
-    /// fingerprint, [`Error::RepositoryNotFound`] for an unknown repository, or [`Error::Database`]
-    /// on a failed statement.
-    pub fn record_install(
-        &mut self,
-        installed: &InstalledExtension,
-        index_url: &str,
-    ) -> Result<()> {
-        validate_signing_key(&installed.signer_fingerprint)?;
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let updated = transaction.execute(
-            "UPDATE repos SET signing_key = ?2 WHERE index_url = ?1",
-            params![index_url, installed.signer_fingerprint],
-        )?;
-        if updated == 0 {
-            return Err(Error::RepositoryNotFound {
-                url: index_url.to_owned(),
-            });
-        }
-        transaction.execute(
-            "INSERT OR REPLACE INTO installed_extensions
-                (package, version_code, version_name, jar_path, signer_fingerprint, extension_lib)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                installed.package,
-                installed.version_code,
-                installed.version_name,
-                installed.jar_path,
-                installed.signer_fingerprint,
-                installed.extension_lib
-            ],
-        )?;
-        transaction.commit()?;
-        Ok(())
     }
 
     /// Inserts or replaces the installed row for a package without changing repository trust.
@@ -982,15 +1034,17 @@ impl Store {
         validate_signing_key(&installed.signer_fingerprint)?;
         self.connection.execute(
             "INSERT OR REPLACE INTO installed_extensions
-                (package, version_code, version_name, jar_path, signer_fingerprint, extension_lib)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                (package, version_code, version_name, jar_path, signer_fingerprint, extension_lib,
+                 origin_index_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 installed.package,
                 installed.version_code,
                 installed.version_name,
                 installed.jar_path,
                 installed.signer_fingerprint,
-                installed.extension_lib
+                installed.extension_lib,
+                installed.origin_index_url
             ],
         )?;
         Ok(())
@@ -1053,7 +1107,8 @@ impl Store {
     /// Lists every installed row, including rows written by older versions.
     pub fn list_installed(&self) -> Result<Vec<InstalledExtension>> {
         let mut statement = self.connection.prepare(
-            "SELECT package, version_code, version_name, jar_path, signer_fingerprint, extension_lib
+            "SELECT package, version_code, version_name, jar_path, signer_fingerprint, extension_lib,
+                    origin_index_url
              FROM installed_extensions ORDER BY package",
         )?;
         let rows = statement.query_map([], installed_from_row)?;
@@ -1142,8 +1197,11 @@ impl Store {
     /// Queues one Chapter together with the Source identity that serves it.
     ///
     /// An unfinished job for the same chapter, source identity, and artifact is reused instead
-    /// of duplicated. The lookup and the insert happen in one immediate transaction, and a
-    /// unique index over unfinished identities is the database-level backstop.
+    /// of duplicated. A job recorded without stable source identity (both fields NULL) is
+    /// instead reused by chapter and source name; a stable identity match takes precedence
+    /// over a legacy name match. The lookup and the insert happen in one immediate
+    /// transaction, and a unique index over unfinished identities is the database-level
+    /// backstop.
     ///
     /// # Errors
     ///
@@ -1161,9 +1219,12 @@ impl Store {
                 .query_row(
                     "SELECT id FROM queue
                      WHERE state IN ('queued', 'downloading', 'error')
-                       AND chapter_url = ?1 AND source_id IS ?2 AND jar_path IS ?3
-                     ORDER BY id LIMIT 1",
-                    params![chapter_url, source_id, jar_path],
+                       AND chapter_url = ?1
+                       AND ((source_id IS ?2 AND jar_path IS ?3
+                             AND NOT (source_id IS NULL AND jar_path IS NULL))
+                            OR (source_id IS NULL AND jar_path IS NULL AND source = ?4))
+                     ORDER BY (source_id IS NULL AND jar_path IS NULL), id LIMIT 1",
+                    params![chapter_url, source_id, jar_path, source],
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -1487,7 +1548,58 @@ fn installed_from_row(row: &Row<'_>) -> rusqlite::Result<InstalledExtension> {
         jar_path: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
         signer_fingerprint: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
         extension_lib: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+        origin_index_url: row.get(6)?,
     })
+}
+
+fn repo_id_for(connection: &Connection, index_url: &str) -> Result<Option<i64>> {
+    Ok(connection
+        .query_row(
+            "SELECT id FROM repos WHERE index_url = ?1",
+            params![index_url],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn indexed_extensions_for(connection: &Connection, repo_id: i64) -> Result<Vec<ExtensionRecord>> {
+    let mut statement = connection.prepare(
+        "SELECT e.package, e.name, e.version_code, e.version_name, e.extension_lib, e.jar_url
+         FROM index_extensions e
+         WHERE e.repo_id = ?1 ORDER BY e.package",
+    )?;
+    let rows = statement.query_map(params![repo_id], |row| {
+        Ok(ExtensionRecord {
+            package: row.get(0)?,
+            name: row.get(1)?,
+            version_code: row.get(2)?,
+            version_name: row.get(3)?,
+            extension_lib: row.get(4)?,
+            jar_url: row.get(5)?,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Error::from)
+}
+
+fn sources_for(connection: &Connection, repo_id: i64) -> Result<Vec<SourceRecord>> {
+    let mut statement = connection.prepare(
+        "SELECT s.package, s.source_id, s.name, s.language, s.base_url
+         FROM sources s
+         WHERE s.repo_id = ?1
+         ORDER BY s.package, s.source_id",
+    )?;
+    let rows = statement.query_map(params![repo_id], |row| {
+        Ok(SourceRecord {
+            package: row.get(0)?,
+            source_id: row.get(1)?,
+            name: row.get(2)?,
+            language: row.get(3)?,
+            base_url: row.get(4)?,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Error::from)
 }
 
 fn write_index_rows(

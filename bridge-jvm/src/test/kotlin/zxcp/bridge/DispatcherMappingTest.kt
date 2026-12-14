@@ -5,6 +5,8 @@ package zxcp.bridge
 import android.content.Context
 import androidx.preference.EditTextPreference
 import androidx.preference.ListPreference
+import androidx.preference.MultiSelectListPreference
+import androidx.preference.Preference
 import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.source.model.Filter
 import kotlinx.serialization.json.JsonArray
@@ -95,6 +97,39 @@ class DispatcherMappingTest {
         val choiceJson = preferenceDefinition(choice)
         assertEquals("old", textOf(choiceJson, "value"))
         assertEquals(listOf("new", "old"), stringsOf(choiceJson, "entryValues"))
+    }
+
+    @Test
+    fun `string set default serialises as a JSON array and reads back as the same set`() {
+        val preference = MultiSelectListPreference(Context())
+        preference.key = "tags"
+        val defaults = setOf("beta", "alpha")
+        preference.defaultValue = defaults
+
+        val definition = preferenceDefinition(preference)
+
+        val default = definition["defaultValue"]
+        assertTrue(default is JsonArray, "expected a JSON array but was $default")
+        val array = default
+        assertEquals("[\"alpha\",\"beta\"]", array.toString())
+        assertEquals(defaults, array.map { (it as JsonPrimitive).content }.toSet())
+    }
+
+    @Test
+    fun `scalar defaults stay JSON primitives`() {
+        val text = Preference(Context())
+        text.key = "name"
+        text.defaultValue = "hello"
+        val number = Preference(Context())
+        number.key = "count"
+        number.defaultValue = 3
+        val toggle = Preference(Context())
+        toggle.key = "enabled"
+        toggle.defaultValue = true
+
+        assertEquals(JsonPrimitive("hello"), preferenceDefinition(text)["defaultValue"])
+        assertEquals(JsonPrimitive(3), preferenceDefinition(number)["defaultValue"])
+        assertEquals(JsonPrimitive(true), preferenceDefinition(toggle)["defaultValue"])
     }
 
     private fun textOf(

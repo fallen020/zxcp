@@ -242,8 +242,8 @@ fn search_matches_source_names_ignoring_case() {
     );
 }
 
-fn accented_store() -> Store {
-    let (_temp_dir, path) = temp_db("accented");
+fn accented_store() -> (tempfile::TempDir, Store) {
+    let (temp_dir, path) = temp_db("accented");
     let mut store = Store::open(&path).expect("open database");
     let records = vec![ExtensionRecord {
         package: "dev.example.eclair".to_owned(),
@@ -263,12 +263,12 @@ fn accented_store() -> Store {
     store
         .add_repository_with_extensions(&repository(), &sources, &records)
         .expect("store accented fixture");
-    store
+    (temp_dir, store)
 }
 
 #[test]
 fn search_folds_non_ascii_extension_names_in_both_directions() {
-    let store = accented_store();
+    let (_temp_dir, store) = accented_store();
 
     let lower = store
         .list_browse_extensions(Some("éclair"))
@@ -283,7 +283,7 @@ fn search_folds_non_ascii_extension_names_in_both_directions() {
 
 #[test]
 fn search_folds_non_ascii_source_names_in_both_directions() {
-    let store = accented_store();
+    let (_temp_dir, store) = accented_store();
 
     let lower = store
         .list_browse_extensions(Some("café"))

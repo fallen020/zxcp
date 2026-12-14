@@ -4,15 +4,12 @@
 
 mod common;
 
-use std::{
-    io::Write,
-    path::Path,
-    process::{Command as StdCommand, Stdio},
-};
+use std::{io::Write, path::Path, process::Command as StdCommand};
 
 use flate2::{Compression, write::GzEncoder};
 use prost::Message;
 use serde_json::Value;
+use zxcp_cli::{Cli, Command, ExtCommand, no_confirmation, run_with_streams};
 use zxcp_ext::{
     ExtensionRecord, Repository, SourceRecord, Store, extension_summaries,
     index::{Extension, Index, Resources, decode_index},
@@ -244,26 +241,125 @@ fn an_unsupported_library_version_is_flagged_in_json() {
     );
 }
 
-#[test]
-fn a_closed_stderr_still_produces_exactly_one_json_object() {
+struct FailingWriter {
+    attempts: usize,
+}
+
+impl Write for FailingWriter {
+    fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+        self.attempts += 1;
+        Err(std::io::Error::other("stderr is closed"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.attempts += 1;
+        Err(std::io::Error::other("stderr is closed"))
+    }
+}
+
+fn ext_list_cli(data_dir: &Path, json: bool) -> Cli {
+    Cli {
+        json,
+        yes: false,
+        data_dir: Some(data_dir.to_path_buf()),
+        quiet: false,
+        verbose: 0,
+        no_color: false,
+        no_progress: false,
+        config: None,
+        command: Command::Ext {
+            action: ExtCommand::List,
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_closed_stderr_still_produces_exactly_one_json_object() {
     let dir = data_dir("closed-stderr");
     store_fixture(dir.path(), INLINE);
-    let mut child = cli(dir.path())
-        .arg("--json")
-        .args(["ext", "list"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn ext list");
-    drop(child.stderr.take().expect("stderr pipe"));
 
-    let output = child.wait_with_output().expect("wait for ext list");
-    let value: Value =
-        serde_json::from_slice(&output.stdout).expect("stdout is exactly one JSON object");
+    // The failing writer makes every stderr write fail, so the JSON result
+    // is produced only if a failed stderr echo does not suppress it.
+    let mut stdout = Vec::new();
+    let mut stderr = FailingWriter { attempts: 0 };
+    let code = run_with_streams(
+        ext_list_cli(dir.path(), true),
+        Box::new(|| Box::pin(async { Err(zxcp_bridge::BridgeError::JarNotEmbedded) })),
+        &mut stdout,
+        &mut stderr,
+        no_confirmation(),
+    )
+    .await;
 
-    assert!(output.status.success());
+    assert_eq!(code, 0);
+    assert!(stderr.attempts > 0, "stderr write was never attempted");
+    let value: Value = serde_json::from_slice(&stdout).expect("stdout is exactly one JSON object");
     assert_eq!(value["command"], "ext list");
     assert_eq!(value["count"], 2);
+
+    // In human mode stderr carries errors, so losing it turns a successful
+    // result into a failure instead of being swallowed.
+    let mut stdout = Vec::new();
+    let mut stderr = FailingWriter { attempts: 0 };
+    let code = run_with_streams(
+        ext_list_cli(dir.path(), false),
+        Box::new(|| Box::pin(async { Err(zxcp_bridge::BridgeError::JarNotEmbedded) })),
+        &mut stdout,
+        &mut stderr,
+        no_confirmation(),
+    )
+    .await;
+
+    assert_eq!(code, 1);
+    assert!(stderr.attempts > 0, "stderr write was never attempted");
+}
+
+#[test]
+fn remote_newlines_do_not_forge_extra_browse_human_lines() {
+    let dir = data_dir("human-forged-fields");
+    let extension = Extension {
+        name: "Good\nNAME=evil\u{1b}[31m".to_owned(),
+        package_name: "dev.example.alpha".to_owned(),
+        extension_lib: "1.6".to_owned(),
+        version_code: 106_001,
+        version_name: "1.6.1".to_owned(),
+        resources: Some(Resources {
+            jar_url: Some("https://cdn.example.test/alpha.jar".to_owned()),
+            ..Resources::default()
+        }),
+        sources: vec![zxcp_ext::index::Source {
+            id: 123,
+            name: "Alpha\nNAME=forged-source".to_owned(),
+            language: "en".to_owned(),
+            home_url: "https://series.test".to_owned(),
+            ..zxcp_ext::index::Source::default()
+        }],
+        ..Extension::default()
+    };
+    store_fixture(dir.path(), &index_with(extension));
+    let output = cli(dir.path())
+        .args(["ext", "list"])
+        .output()
+        .expect("run ext list");
+
+    assert!(output.status.success());
+    let table = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(table.lines().count(), 2, "table: {table}");
+    assert!(table.contains(r"NAME=Good\nNAME=evil"), "table: {table}");
+    assert!(
+        table.contains(r"Alpha\nNAME=forged-source"),
+        "table: {table}"
+    );
+    assert!(!table.contains("\nNAME=evil"), "table: {table}");
+    assert!(!table.contains('\u{1b}'), "table: {table}");
+    assert!(table.contains(r"\u{001b}"), "table: {table}");
+
+    let (value, _) = json_output(&["ext", "list"], dir.path());
+    assert_eq!(value["extensions"][0]["name"], "Good\nNAME=evil\u{1b}[31m");
+    assert_eq!(
+        value["extensions"][0]["sources"][0]["name"],
+        "Alpha\nNAME=forged-source"
+    );
 }
 
 #[test]

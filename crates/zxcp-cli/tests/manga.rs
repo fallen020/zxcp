@@ -58,6 +58,7 @@ fn seed_installed(data_dir: &Path, package: &str, jar: &str) -> String {
             jar_path: path.clone(),
             signer_fingerprint: FINGERPRINT.to_owned(),
             extension_lib: "1.6".to_owned(),
+            origin_index_url: None,
         })
         .expect("store installed extension");
     drop(store);
@@ -278,6 +279,78 @@ async fn manga_returns_series_fields_and_chapters() {
 }
 
 #[tokio::test]
+async fn remote_newlines_do_not_forge_extra_manga_human_lines() {
+    let dir = test_dir("manga-forged-fields");
+    seed_installed(dir.path(), PACKAGE, "extension.jar");
+    let forged_title = "Good\nCHAPTER 999 forged\u{1b}[31m";
+    let forged_chapter = "Chapter 1\nCHAPTER 2 forged";
+    let make_factory = || {
+        let title = forged_title.to_owned();
+        let chapter_name = forged_chapter.to_owned();
+        responding_with(
+            Arc::new(move |method, _message| match method {
+                "source.list" => Some(Reply::Result(
+                    serde_json::from_str(SOURCES).expect("source result"),
+                )),
+                "getMangaUpdate" => Some(Reply::Result(json!({
+                    "manga": {
+                        "url": "https://series.test/a",
+                        "title": title,
+                        "thumbnailUrl": "https://series.test/cover.jpg",
+                        "artist": "Alpha Artist",
+                        "author": "Alpha Author",
+                        "status": 1,
+                        "description": "A series.\nTITLE=forged",
+                        "genre": "Action, Drama"
+                    },
+                    "chapters": [{
+                        "url": "https://series.test/a/1",
+                        "name": chapter_name,
+                        "chapterNumber": 1.5,
+                        "scanlator": "Alpha Scanlator",
+                        "dateUpload": 1700000000000_i64
+                    }]
+                }))),
+                _ => None,
+            }),
+            None,
+        )
+    };
+    let mut human_cli = manga("https://series.test/a", Some("123"), dir.path());
+    human_cli.json = false;
+    let (code, stdout, stderr) = run(human_cli, make_factory()).await;
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(stdout.lines().count(), 8, "stdout: {stdout}");
+    assert!(
+        stdout.contains(r"TITLE=Good\nCHAPTER 999 forged"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains(r"DESCRIPTION=A series.\nTITLE=forged"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains(r"1.5 Chapter 1\nCHAPTER 2 forged"),
+        "stdout: {stdout}"
+    );
+    assert!(!stdout.contains("\nCHAPTER 999 forged"), "stdout: {stdout}");
+    assert!(!stdout.contains("\nTITLE=forged"), "stdout: {stdout}");
+    assert!(!stdout.contains('\u{1b}'), "stdout: {stdout}");
+    assert!(stdout.contains(r"\u{001b}"), "stdout: {stdout}");
+
+    let (code, stdout, stderr) = run(
+        manga("https://series.test/a", Some("123"), dir.path()),
+        make_factory(),
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(parse(&stdout)["title"], forged_title);
+    assert_eq!(parse(&stdout)["chapters"][0]["name"], forged_chapter);
+    assert_eq!(stderr.lines().count(), 8, "stderr: {stderr}");
+}
+
+#[tokio::test]
 async fn an_unmatched_source_selector_is_a_usage_error() {
     let dir = test_dir("no-source");
     seed_installed(dir.path(), PACKAGE, "extension.jar");
@@ -301,14 +374,122 @@ async fn an_unmatched_source_selector_is_a_usage_error() {
 async fn a_package_qualified_source_selector_selects_one_source() {
     let dir = test_dir("qualified");
     seed_installed(dir.path(), PACKAGE, "alpha.jar");
-    seed_installed(dir.path(), "dev.example.beta", "beta.jar");
+    let beta_jar = seed_installed(dir.path(), "dev.example.beta", "beta.jar");
+    let detail_jar = Arc::new(Mutex::new(String::new()));
+    let recorded = Arc::clone(&detail_jar);
+    let factory = responding_with(
+        Arc::new(move |method, message| {
+            if method == "getMangaUpdate" {
+                *recorded.lock().expect("capture is usable") = message["params"]["jarPath"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                return Some(Reply::Result(
+                    serde_json::from_str(DETAILS).expect("detail result"),
+                ));
+            }
+            if method == "source.list" {
+                return Some(Reply::Result(
+                    serde_json::from_str(SOURCES).expect("source result"),
+                ));
+            }
+            None
+        }),
+        None,
+    );
     let (code, stdout, stderr) = run(
         manga(
             "https://series.test/a",
             Some("dev.example.beta:123"),
             dir.path(),
         ),
-        standard_factory(),
+        factory,
+    )
+    .await;
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(parse(&stdout)["title"], "Alpha Series");
+    assert_eq!(
+        detail_jar.lock().expect("capture is usable").as_str(),
+        beta_jar
+    );
+}
+
+#[tokio::test]
+async fn a_qualified_selector_ignores_a_failing_unrelated_package_listing() {
+    let dir = test_dir("qualified-unrelated-fails");
+    seed_installed(dir.path(), PACKAGE, "alpha.jar");
+    seed_installed(dir.path(), "dev.example.beta", "beta.jar");
+    let listed = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&listed);
+    let factory = responding_with(
+        Arc::new(move |method, message| {
+            if method == "getMangaUpdate" {
+                return Some(Reply::Result(
+                    serde_json::from_str(DETAILS).expect("detail result"),
+                ));
+            }
+            if method != "source.list" {
+                return None;
+            }
+            let path = message["params"]["jarPath"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            recorded
+                .lock()
+                .expect("capture is usable")
+                .push(path.clone());
+            if path.contains("alpha.jar") {
+                // A malformed listing is a bridge failure, like a timeout.
+                return Some(Reply::Result(json!({ "sources": "broken" })));
+            }
+            Some(Reply::Result(
+                serde_json::from_str(SOURCES).expect("source result"),
+            ))
+        }),
+        None,
+    );
+
+    let (code, stdout, stderr) = run(
+        manga(
+            "https://series.test/a",
+            Some("dev.example.beta:123"),
+            dir.path(),
+        ),
+        factory,
+    )
+    .await;
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(parse(&stdout)["title"], "Alpha Series");
+    let listed = listed.lock().expect("capture is usable");
+    assert_eq!(listed.len(), 1, "listed jars: {listed:?}");
+    assert!(listed[0].contains("beta.jar"), "listed jars: {listed:?}");
+}
+
+#[tokio::test]
+async fn a_source_named_with_a_colon_is_selectable_by_its_full_name() {
+    let dir = test_dir("colon-name");
+    seed_installed(dir.path(), "dev.example.beta", "beta.jar");
+    let colon_sources = r#"{"sources":[{"id":"456","name":"Foo: Bar","language":"fr"}]}"#;
+    let factory = responding_factory(
+        vec![
+            (
+                "source.list",
+                Reply::Result(serde_json::from_str(colon_sources).expect("source result")),
+            ),
+            (
+                "getMangaUpdate",
+                Reply::Result(serde_json::from_str(DETAILS).expect("detail result")),
+            ),
+        ],
+        None,
+    );
+
+    let (code, stdout, stderr) = run(
+        manga("https://series.test/a", Some("Foo: Bar"), dir.path()),
+        factory,
     )
     .await;
 
@@ -564,6 +745,68 @@ async fn ext_filters_human_output_renders_sort_direction() {
     );
     assert!(
         stdout.contains("SORT name=Order values=Latest|Oldest default=1 ascending=false"),
+        "stdout: {stdout}"
+    );
+}
+
+#[tokio::test]
+async fn remote_newlines_do_not_forge_extra_filter_or_preference_human_lines() {
+    let dir = test_dir("detail-forged-fields");
+    seed_installed(dir.path(), PACKAGE, "extension.jar");
+    let factory = responding_with(
+        Arc::new(move |method, _message| match method {
+            "source.list" => Some(Reply::Result(
+                serde_json::from_str(SOURCES).expect("source result"),
+            )),
+            "getFilterList" => Some(Reply::Result(json!({
+                "filters": [
+                    {"name": "Author\nTEXT name=evil", "kind": "text", "value": "Smith\u{1b}[31m"},
+                ]
+            }))),
+            "getPreferenceScreen" => Some(Reply::Result(json!({
+                "configured": true,
+                "preferences": [
+                    {"kind": "switch", "key": "probe_enabled", "title": "Probe\nPREFERENCE kind=evil", "summary": null, "enabled": true, "visible": true, "defaultValue": false, "checked": true}
+                ]
+            }))),
+            _ => None,
+        }),
+        None,
+    );
+    let (code, stdout, stderr) = run(filters_cli(dir.path(), false), factory).await;
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(stdout.lines().count(), 1, "stdout: {stdout}");
+    assert!(
+        stdout.contains(r"TEXT name=Author\nTEXT name=evil default=Smith"),
+        "stdout: {stdout}"
+    );
+    assert!(!stdout.contains("\nTEXT name=evil"), "stdout: {stdout}");
+    assert!(!stdout.contains('\u{1b}'), "stdout: {stdout}");
+
+    let factory = responding_with(
+        Arc::new(move |method, _message| match method {
+            "source.list" => Some(Reply::Result(
+                serde_json::from_str(SOURCES).expect("source result"),
+            )),
+            "getPreferenceScreen" => Some(Reply::Result(json!({
+                "configured": true,
+                "preferences": [
+                    {"kind": "switch", "key": "probe_enabled", "title": "Probe\nPREFERENCE kind=evil", "summary": null, "enabled": true, "visible": true, "defaultValue": false, "checked": true}
+                ]
+            }))),
+            _ => None,
+        }),
+        None,
+    );
+    let (code, stdout, stderr) = run(preferences_cli(dir.path(), false), factory).await;
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(stdout.lines().count(), 1, "stdout: {stdout}");
+    assert!(
+        stdout.contains(r"title=Probe\nPREFERENCE kind=evil"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("\nPREFERENCE kind=evil"),
         "stdout: {stdout}"
     );
 }

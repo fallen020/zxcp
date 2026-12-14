@@ -6,28 +6,33 @@ mod common;
 
 use std::{
     fs,
-    io::Write as _,
+    io::{self, Write as _},
     path::{Path, PathBuf},
+    pin::Pin,
     process::Command as StdCommand,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    task::{Context, Poll},
+    time::Duration,
 };
 
 use flate2::{Compression, write::GzEncoder};
 use prost::Message;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex},
-    net::TcpListener,
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, ReadBuf, duplex},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
     task::JoinHandle,
 };
 use zxcp_bridge::{BoxedTransport, SpawnTransport};
 use zxcp_cli::{
     Cli, Command, Confirmation, ExtCommand, RepoCommand, no_confirmation, run_with_streams,
 };
-use zxcp_core::{EXIT_BRIDGE_UNAVAILABLE, EXIT_TRUST_CONFIRMATION_REQUIRED};
+use zxcp_core::{EXIT_BRIDGE_UNAVAILABLE, EXIT_ERROR, EXIT_TRUST_CONFIRMATION_REQUIRED};
 use zxcp_ext::{
     ExtensionRecord, Repository, Store,
     index::{Extension, ExtensionList, Index, Resources, Source},
@@ -47,6 +52,102 @@ fn cli(data_dir: &Path) -> StdCommand {
     let mut command = StdCommand::new(env!("CARGO_BIN_EXE_zxcp"));
     command.arg("--data-dir").arg(data_dir);
     command
+}
+
+/// Cap on request-head bytes read before replying; a test client sends
+/// a small head, so this only bounds a trickling peer.
+const MAX_REQUEST_HEAD_BYTES: usize = 64 * 1024;
+
+/// Reads a request head before the handler replies: closing a socket
+/// with unread data can RST and discard the response, so the whole head
+/// must be consumed. Stops at the blank line ending the head
+/// (`\r\n\r\n` or `\n\n`), at EOF, or at [`MAX_REQUEST_HEAD_BYTES`].
+async fn read_request_head<R>(socket: &mut R) -> Vec<u8>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 1024];
+    loop {
+        let read = socket.read(&mut buffer).await.expect("read request");
+        if read == 0 {
+            break;
+        }
+        request.extend_from_slice(&buffer[..read]);
+        if request.windows(4).any(|w| w == b"\r\n\r\n")
+            || request.windows(2).any(|w| w == b"\n\n")
+            || request.len() >= MAX_REQUEST_HEAD_BYTES
+        {
+            break;
+        }
+    }
+    request
+}
+
+/// Signals once the first bytes have been read, so the trickle test can
+/// wait for the server's first read instead of waiting a fixed interval.
+struct SignalFirstRead {
+    inner: TcpStream,
+    signal: Option<oneshot::Sender<()>>,
+}
+
+impl AsyncRead for SignalFirstRead {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = result
+            && buf.filled().len() > before
+            && let Some(signal) = self.signal.take()
+        {
+            let _ = signal.send(());
+        }
+        result
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_request_head_collects_a_head_trickled_across_writes() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test server");
+    let address = listener.local_addr().expect("local address");
+    let (first_read_tx, mut first_read_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.expect("accept client");
+        let _ = socket.set_nodelay(true);
+        let mut signalling = SignalFirstRead {
+            inner: socket,
+            signal: Some(first_read_tx),
+        };
+        read_request_head(&mut signalling).await
+    });
+    let mut client = TcpStream::connect(address)
+        .await
+        .expect("connect test server");
+    let _ = client.set_nodelay(true);
+    client
+        .write_all(b"GET /zebra/index.pb HTTP/1.1\r\nHo")
+        .await
+        .expect("write first head chunk");
+    client.flush().await.expect("flush first head chunk");
+    tokio::time::timeout(Duration::from_secs(5), &mut first_read_rx)
+        .await
+        .expect("server reads the first head chunk")
+        .expect("first-read signal arrives");
+    client
+        .write_all(b"st: example\r\n\r\n")
+        .await
+        .expect("write second head chunk");
+    client.flush().await.expect("flush second head chunk");
+    let request = server.await.expect("server task");
+    assert_eq!(
+        request,
+        b"GET /zebra/index.pb HTTP/1.1\r\nHost: example\r\n\r\n"
+    );
 }
 
 fn index_bytes(key: &str, entries: &[(&str, i64, &str, Option<&str>)]) -> Vec<u8> {
@@ -98,8 +199,7 @@ async fn serve_indices(payloads: Vec<Vec<u8>>) -> (String, JoinHandle<()>) {
                 .cloned()
                 .unwrap_or_default();
             tokio::spawn(async move {
-                let mut buffer = [0u8; 4096];
-                let _ = socket.read(&mut buffer).await;
+                let _ = read_request_head(&mut socket).await;
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     payload.len()
@@ -113,6 +213,68 @@ async fn serve_indices(payloads: Vec<Vec<u8>>) -> (String, JoinHandle<()>) {
     (format!("http://{address}/index.pb"), handle)
 }
 
+/// Like `serve_indices`, except the request numbered `gate_at` (0-based)
+/// signals `arrived` and waits for `release` before its payload is sent, so a
+/// test can land a concurrent store write between a fetch and its apply.
+async fn serve_gated_indices(
+    payloads: Vec<Vec<u8>>,
+    gate_at: usize,
+) -> (
+    String,
+    JoinHandle<()>,
+    oneshot::Receiver<()>,
+    oneshot::Sender<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test server");
+    let address = listener.local_addr().expect("local address");
+    let (arrived_tx, arrived_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let gate = Arc::new(Mutex::new(Some((arrived_tx, release_rx))));
+    let requests = Arc::new(Mutex::new(0usize));
+    let handle = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let index = {
+                let mut counter = requests.lock().expect("request counter");
+                let index = *counter;
+                *counter += 1;
+                index
+            };
+            let gate_here = if index == gate_at {
+                gate.lock().expect("gate").take()
+            } else {
+                None
+            };
+            let payload = payloads
+                .get(index)
+                .or_else(|| payloads.last())
+                .cloned()
+                .unwrap_or_default();
+            tokio::spawn(async move {
+                if let Some((arrived, release)) = gate_here {
+                    let _ = arrived.send(());
+                    let _ = release.await;
+                }
+                let _ = read_request_head(&mut socket).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&payload).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (
+        format!("http://{address}/index.pb"),
+        handle,
+        arrived_rx,
+        release_tx,
+    )
+}
+
 async fn serve_artifact(body: Vec<u8>) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -122,8 +284,7 @@ async fn serve_artifact(body: Vec<u8>) -> (String, JoinHandle<()>) {
         while let Ok((mut socket, _)) = listener.accept().await {
             let body = body.clone();
             tokio::spawn(async move {
-                let mut buffer = [0u8; 4096];
-                let _ = socket.read(&mut buffer).await;
+                let _ = read_request_head(&mut socket).await;
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
@@ -178,6 +339,64 @@ fn verifying(digests: &[&str]) -> SpawnTransport {
                         "extensionLibVersions": [6],
                     }),
                     Some("verifyJar") => json!({ "signerDigests": digests }),
+                    _ => continue,
+                };
+                let frame = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                let mut bytes = serde_json::to_vec(&frame).expect("serialize response");
+                bytes.push(b'\n');
+                let _ = write.write_all(&bytes).await;
+                let _ = write.flush().await;
+            }
+        });
+        Box::pin(async move { Ok(Box::new(client_side) as BoxedTransport) })
+    })
+}
+
+fn verifying_after_committing_v3(data_dir: &Path) -> SpawnTransport {
+    let database = data_dir.join("zxcp.sqlite3");
+    let v3_jar = data_dir.join("extensions/alpha-106003.jar");
+    Box::new(move || {
+        let database = database.clone();
+        let v3_jar = v3_jar.clone();
+        let (client_side, bridge_side) = duplex(64 * 1024);
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(bridge_side);
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let Some(id) = message.get("id").cloned() else {
+                    continue;
+                };
+                let result = match message.get("method").and_then(Value::as_str) {
+                    Some("initialize") => json!({
+                        "protocolVersion": 1,
+                        "bridgeVersion": "0.1.0",
+                        "extensionLibVersions": [6],
+                    }),
+                    Some("verifyJar") => {
+                        // Staging is already downloaded; commit the racing
+                        // v3 install before answering verification, so the
+                        // update publishes only after v3 landed.
+                        if let Some(parent) = v3_jar.parent() {
+                            fs::create_dir_all(parent).expect("create artifact directory");
+                        }
+                        fs::write(&v3_jar, b"v3 artifact").expect("write racing artifact");
+                        Store::open(&database)
+                            .expect("open database")
+                            .insert_installed(&InstalledExtension {
+                                package: "dev.example.alpha".to_owned(),
+                                version_code: 106_003,
+                                version_name: "1.6.106003".to_owned(),
+                                jar_path: v3_jar.to_string_lossy().into_owned(),
+                                signer_fingerprint: FINGERPRINT.to_owned(),
+                                extension_lib: "1.6".to_owned(),
+                                origin_index_url: None,
+                            })
+                            .expect("commit racing v3");
+                        json!({ "signerDigests": [FINGERPRINT] })
+                    }
                     _ => continue,
                 };
                 let frame = json!({ "jsonrpc": "2.0", "id": id, "result": result });
@@ -294,6 +513,7 @@ fn seed_installed(data_dir: &Path, package: &str, code: i64, library: &str, jar:
             jar_path: jar.to_string_lossy().into_owned(),
             signer_fingerprint: FINGERPRINT.to_owned(),
             extension_lib: library.to_owned(),
+            origin_index_url: None,
         })
         .expect("seed installed extension");
 }
@@ -491,6 +711,102 @@ async fn repo_update_reports_added_removed_and_changed_and_keeps_installed_rows(
             .signing_key,
         FINGERPRINT
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_update_diffs_against_the_rows_it_replaces_when_rows_land_during_fetch() {
+    let old = index_bytes(
+        FINGERPRINT,
+        &[
+            ("dev.example.alpha", 106_001, "1.6", None),
+            ("dev.example.beta", 106_001, "1.6", None),
+        ],
+    );
+    // The fetched index keeps only alpha, already at the concurrent writer's
+    // version below.
+    let new = index_bytes(FINGERPRINT, &[("dev.example.alpha", 106_002, "1.6", None)]);
+    // Request 0 is the add; request 1 is the update fetch, held at the gate.
+    let (url, server, mut arrived, release) = serve_gated_indices(vec![old, new], 1).await;
+    let dir = test_dir("diff-replaced-rows");
+    assert_eq!(add_repo(dir.path(), &url).await, 0);
+
+    let update_dir = dir.path().to_path_buf();
+    let update = tokio::spawn(async move {
+        dispatch(repo_update(&update_dir, true, false), no_confirmation()).await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), &mut arrived)
+        .await
+        .expect("update fetch reaches the gate")
+        .expect("gate signal");
+
+    // A concurrent writer lands between the fetch and the apply: alpha is
+    // already at v2, and delta exists only in this landed state.
+    {
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .add_repository_with_extensions(
+                &repository(&url),
+                &[],
+                &[
+                    extension("dev.example.alpha", 106_002, "1.6", None),
+                    extension("dev.example.beta", 106_001, "1.6", None),
+                    extension("dev.example.delta", 106_001, "1.6", None),
+                ],
+            )
+            .expect("concurrent writer replaces rows");
+    }
+    release.send(()).expect("release the gated fetch");
+
+    let (code, stdout, stderr) = tokio::time::timeout(std::time::Duration::from_secs(20), update)
+        .await
+        .expect("update completes")
+        .expect("update task");
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let row = &parse_json(&stdout)["repositories"][0];
+    // Both removals this apply performs are reported, including delta, which
+    // was in neither the pre-fetch snapshot nor the fetched index. Alpha is
+    // not reported changed: the landed rows already held v2.
+    assert_eq!(
+        row["removed"],
+        json!(["dev.example.beta", "dev.example.delta"])
+    );
+    assert_eq!(row["added"], json!([]));
+    assert_eq!(row["changed"], json!([]));
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let rows = store
+        .list_indexed_by_repository(&url)
+        .expect("final index rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].package, "dev.example.alpha");
+    assert_eq!(rows[0].version_code, 106_002);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_update_with_no_changes_reports_an_empty_diff() {
+    let index = index_bytes(FINGERPRINT, &[("dev.example.alpha", 106_001, "1.6", None)]);
+    let (url, server) = serve_indices(vec![index]).await;
+    let dir = test_dir("diff-no-changes");
+    assert_eq!(add_repo(dir.path(), &url).await, 0);
+
+    let (code, stdout, stderr) =
+        dispatch(repo_update(dir.path(), true, false), no_confirmation()).await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let row = &parse_json(&stdout)["repositories"][0];
+    for field in [
+        "added",
+        "removed",
+        "changed",
+        "sourcesAdded",
+        "sourcesRemoved",
+        "sourcesChanged",
+    ] {
+        assert_eq!(row[field], json!([]), "{field}");
+        assert_eq!(row["signingKeyAccepted"], false);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -720,6 +1036,7 @@ fn a_repository_removal_without_a_tty_fails_instead_of_hanging() {
                 jar_path: jar.to_string_lossy().into_owned(),
                 signer_fingerprint: FINGERPRINT.to_owned(),
                 extension_lib: "1.6".to_owned(),
+                origin_index_url: Some("http://127.0.0.1:1/index.pb".to_owned()),
             })
             .expect("seed installed extension");
     }
@@ -765,6 +1082,7 @@ async fn a_quiet_interactive_removal_declines_without_asking() {
                 jar_path: jar.to_string_lossy().into_owned(),
                 signer_fingerprint: FINGERPRINT.to_owned(),
                 extension_lib: "1.6".to_owned(),
+                origin_index_url: Some("http://127.0.0.1:1/index.pb".to_owned()),
             })
             .expect("seed installed extension");
     }
@@ -821,6 +1139,7 @@ async fn removing_a_repository_keeps_installed_extensions_after_confirmation() {
                 jar_path: jar.to_string_lossy().into_owned(),
                 signer_fingerprint: FINGERPRINT.to_owned(),
                 extension_lib: "1.6".to_owned(),
+                origin_index_url: Some("http://127.0.0.1:1/index.pb".to_owned()),
             })
             .expect("seed installed extension");
     }
@@ -858,6 +1177,154 @@ async fn removing_a_repository_keeps_installed_extensions_after_confirmation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn removing_a_non_origin_repository_does_not_count_the_installed_extension() {
+    let dir = test_dir("remove-non-origin");
+    let jar = dir.path().join("extensions/alpha.jar");
+    fs::create_dir_all(jar.parent().expect("artifact directory")).expect("create directory");
+    fs::write(&jar, b"artifact").expect("write artifact");
+    let origin_url = "http://127.0.0.1:1/index.pb";
+    {
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .add_repository_with_extensions(
+                &repository(origin_url),
+                &[],
+                &[extension(
+                    "dev.example.alpha",
+                    1,
+                    "1.6",
+                    Some("http://files.test/a.jar"),
+                )],
+            )
+            .expect("seed origin repository");
+        let mut other = repository("http://127.0.0.1:2/index.pb");
+        other.name = "Other Repository".to_owned();
+        store
+            .add_repository_with_extensions(
+                &other,
+                &[],
+                &[extension(
+                    "dev.example.alpha",
+                    1,
+                    "1.6",
+                    Some("http://files.test/a.jar"),
+                )],
+            )
+            .expect("seed other repository publishing the same package");
+        store
+            .insert_installed(&InstalledExtension {
+                package: "dev.example.alpha".to_owned(),
+                version_code: 1,
+                version_name: "1.6.1".to_owned(),
+                jar_path: jar.to_string_lossy().into_owned(),
+                signer_fingerprint: FINGERPRINT.to_owned(),
+                extension_lib: "1.6".to_owned(),
+                origin_index_url: Some(origin_url.to_owned()),
+            })
+            .expect("seed installed extension from the origin repository");
+    }
+
+    let (code, stdout, stderr) = dispatch(
+        repo_remove(dir.path(), "Other Repository", true, false),
+        no_confirmation(),
+    )
+    .await;
+
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let data = parse_json(&stdout);
+    assert_eq!(data["keptInstalledExtensions"], 0);
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    assert_eq!(
+        store
+            .list_repositories()
+            .expect("list repositories")
+            .iter()
+            .map(|repository| repository.index_url.as_str())
+            .collect::<Vec<_>>(),
+        [origin_url]
+    );
+    assert!(
+        store
+            .find_installed("dev.example.alpha")
+            .expect("find installed")
+            .is_some()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removal_refuses_when_the_registration_changes_after_inspection() {
+    let dir = test_dir("remove-changed");
+    let jar = dir.path().join("extensions/alpha.jar");
+    fs::create_dir_all(jar.parent().expect("artifact directory")).expect("create directory");
+    fs::write(&jar, b"artifact").expect("write artifact");
+    let url = "http://127.0.0.1:1/index.pb";
+    {
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .add_repository_with_extensions(
+                &repository(url),
+                &[],
+                &[extension(
+                    "dev.example.alpha",
+                    1,
+                    "1.6",
+                    Some("http://files.test/a.jar"),
+                )],
+            )
+            .expect("seed repository");
+        store
+            .insert_installed(&InstalledExtension {
+                package: "dev.example.alpha".to_owned(),
+                version_code: 1,
+                version_name: "1.6.1".to_owned(),
+                jar_path: jar.to_string_lossy().into_owned(),
+                signer_fingerprint: FINGERPRINT.to_owned(),
+                extension_lib: "1.6".to_owned(),
+                origin_index_url: Some("http://127.0.0.1:1/index.pb".to_owned()),
+            })
+            .expect("seed installed extension");
+    }
+
+    // The confirmation prompt runs after the repository was inspected; answering
+    // it replaces that registration with a different one at the same URL.
+    let database = dir.path().join("zxcp.sqlite3");
+    let confirmation: Confirmation = Box::new(move |_| {
+        let mut store = Store::open(&database).expect("open database");
+        store
+            .remove_repository_by_index_url(url)
+            .expect("remove inspected repository");
+        let mut replacement = repository(url);
+        replacement.name = "Replacement Repository".to_owned();
+        replacement.signing_key = OTHER.to_owned();
+        store
+            .add_repository_with_extensions(&replacement, &[], &[])
+            .expect("store replacement repository");
+        true
+    });
+
+    let (code, stdout, stderr) = dispatch(
+        repo_remove(dir.path(), "Comic Repository", true, false),
+        confirmation,
+    )
+    .await;
+
+    assert_eq!(code, 1, "stderr: {stderr}");
+    let error = parse_json(&stdout);
+    assert_eq!(error["code"], "error");
+    let message = error["message"].as_str().expect("error message");
+    assert!(
+        message.contains("changed since it was inspected"),
+        "{message}"
+    );
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let remaining = store.find_repository(url).expect("find repository");
+    assert_eq!(
+        remaining.expect("replacement survives").name,
+        "Replacement Repository"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn yes_bypasses_the_repository_removal_confirmation() {
     let dir = test_dir("remove-yes");
     let jar = dir.path().join("extensions/alpha.jar");
@@ -881,6 +1348,7 @@ async fn yes_bypasses_the_repository_removal_confirmation() {
                 jar_path: jar.to_string_lossy().into_owned(),
                 signer_fingerprint: FINGERPRINT.to_owned(),
                 extension_lib: "1.6".to_owned(),
+                origin_index_url: Some("http://127.0.0.1:1/index.pb".to_owned()),
             })
             .expect("seed installed extension");
     }
@@ -1088,6 +1556,51 @@ async fn a_higher_version_code_is_updated_and_recorded() {
     assert_eq!(stored.extension_lib, "1.6");
     assert_eq!(stored.signer_fingerprint, FINGERPRINT);
     assert!(Path::new(&stored.jar_path).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_staged_over_v1_fails_stale_when_v3_commits_before_publish() {
+    let dir = test_dir("stale-after-staging");
+    let (url, server) = serve_artifact(b"new artifact".to_vec()).await;
+    seed_catalog(
+        dir.path(),
+        &[extension("dev.example.alpha", 106_002, "1.6", Some(&url))],
+    );
+    let old_jar = dir.path().join("extensions/old.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &old_jar);
+
+    let (code, stdout, stderr) = dispatch_with(
+        ext_update(dir.path(), Some("dev.example.alpha"), false, true, false),
+        verifying_after_committing_v3(dir.path()),
+        no_confirmation(),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, EXIT_ERROR, "stderr: {stderr}");
+    let data = parse_json(&stdout);
+    assert_eq!(data["code"], "error");
+    assert_eq!(data["details"]["results"][0]["ok"], false);
+    let message = data["details"]["results"][0]["message"]
+        .as_str()
+        .expect("failure message");
+    assert!(
+        message.contains("changed during the update"),
+        "message: {message}"
+    );
+    let stored = installed_row(dir.path(), "dev.example.alpha");
+    assert_eq!(stored.version_code, 106_003);
+    assert_eq!(
+        fs::read(Path::new(&stored.jar_path)).expect("read racing artifact"),
+        b"v3 artifact"
+    );
+    let staging = dir.path().join("extensions/staging");
+    let staging_empty = !staging.exists()
+        || fs::read_dir(&staging)
+            .expect("read staging")
+            .next()
+            .is_none();
+    assert!(staging_empty, "stale update left staging bytes behind");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1344,6 +1857,73 @@ async fn updating_all_reports_each_outcome_and_exits_one_when_any_fails() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn updating_all_records_an_ambiguous_package_and_updates_the_rest() {
+    let dir = test_dir("all-ambiguous-first");
+    let (url, server) = serve_artifact(b"new artifact".to_vec()).await;
+    {
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        let mut second = repository("http://127.0.0.1:2/index.pb");
+        second.name = "Second Repository".to_owned();
+        store
+            .add_repository_with_extensions(
+                &repository("http://127.0.0.1:1/index.pb"),
+                &[],
+                &[
+                    extension("dev.example.alpha", 106_002, "1.6", Some(&url)),
+                    extension("dev.example.beta", 106_002, "1.6", Some(&url)),
+                ],
+            )
+            .expect("seed first repository");
+        store
+            .add_repository_with_extensions(
+                &second,
+                &[],
+                &[extension("dev.example.alpha", 106_002, "1.6", Some(&url))],
+            )
+            .expect("seed second repository");
+    }
+    let alpha_jar = dir.path().join("extensions/alpha.jar");
+    let beta_jar = dir.path().join("extensions/beta.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &alpha_jar);
+    seed_installed(dir.path(), "dev.example.beta", 106_001, "1.6", &beta_jar);
+
+    let (code, stdout, stderr) = dispatch_with(
+        ext_update(dir.path(), None, true, true, false),
+        verifying(&[FINGERPRINT]),
+        no_confirmation(),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, 1, "stderr: {stderr}");
+    let data = parse_json(&stdout);
+    assert_eq!(data["code"], "error");
+    let results = data["details"]["results"].as_array().expect("results");
+    assert_eq!(results.len(), 2, "results: {results:?}");
+    assert_eq!(results[0]["package"], "dev.example.alpha");
+    assert_eq!(results[0]["ok"], false);
+    let message = results[0]["message"].as_str().expect("ambiguous message");
+    assert!(
+        message.contains("multiple repositories"),
+        "message: {message}"
+    );
+    assert!(message.contains("Second Repository"), "message: {message}");
+    assert_eq!(results[1]["package"], "dev.example.beta");
+    assert_eq!(results[1]["ok"], true);
+    assert_eq!(results[1]["versionCode"], 106_002);
+    assert!(stderr.contains("dev.example.alpha"), "stderr: {stderr}");
+    assert!(stderr.contains("multiple repositories"), "stderr: {stderr}");
+    assert_eq!(
+        installed_row(dir.path(), "dev.example.alpha").version_code,
+        106_001
+    );
+    assert_eq!(
+        installed_row(dir.path(), "dev.example.beta").version_code,
+        106_002
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn removing_an_extension_deletes_its_row_and_jar() {
     let dir = test_dir("remove-extension");
     let jar = dir.path().join("extensions/alpha.jar");
@@ -1367,6 +1947,73 @@ async fn removing_an_extension_deletes_its_row_and_jar() {
             .expect("find installed")
             .is_none()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_committed_after_confirmation_is_not_removed() {
+    let dir = test_dir("remove-replaced-during-confirmation");
+    let v1_jar = dir.path().join("extensions/alpha-106001.jar");
+    let v2_jar = dir.path().join("extensions/alpha-106002.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &v1_jar);
+
+    // The confirmation callback runs after the CLI snapshot and before the
+    // removal lock, which is exactly where a replacement publish commits.
+    let data_dir = dir.path().to_path_buf();
+    let replacement_jar = v2_jar.clone();
+    let (code, stdout, stderr) = dispatch(
+        ext_remove(dir.path(), "dev.example.alpha", true, false),
+        Box::new(move |_prompt| {
+            seed_installed(
+                &data_dir,
+                "dev.example.alpha",
+                106_002,
+                "1.6",
+                &replacement_jar,
+            );
+            true
+        }),
+    )
+    .await;
+
+    assert_ne!(code, 0, "stdout: {stdout} stderr: {stderr}");
+    let error = parse_json(&stdout);
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("changed during confirmation")),
+        "unexpected error: {error}"
+    );
+    let replacement = installed_row(dir.path(), "dev.example.alpha");
+    assert_eq!(replacement.version_code, 106_002);
+    assert_eq!(replacement.jar_path, v2_jar.to_string_lossy());
+    assert!(v2_jar.exists(), "replacement artifact was deleted");
+    assert!(v1_jar.exists(), "checked artifact was deleted");
+
+    // A replacement at the same JAR path is still a new version row, so the
+    // identity recheck must refuse it as well.
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &v1_jar);
+    let data_dir = dir.path().to_path_buf();
+    let replacement_jar = v1_jar.clone();
+    let (code, stdout, stderr) = dispatch(
+        ext_remove(dir.path(), "dev.example.alpha", true, false),
+        Box::new(move |_prompt| {
+            seed_installed(
+                &data_dir,
+                "dev.example.alpha",
+                106_002,
+                "1.6",
+                &replacement_jar,
+            );
+            true
+        }),
+    )
+    .await;
+
+    assert_ne!(code, 0, "stdout: {stdout} stderr: {stderr}");
+    let replacement = installed_row(dir.path(), "dev.example.alpha");
+    assert_eq!(replacement.version_code, 106_002);
+    assert_eq!(replacement.jar_path, v1_jar.to_string_lossy());
+    assert!(v1_jar.exists(), "replacement artifact was deleted");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1394,6 +2041,61 @@ async fn an_artifact_path_outside_the_data_directory_is_not_deleted() {
     assert_eq!(
         installed_row(dir.path(), "dev.example.alpha").package,
         "dev.example.alpha"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inspection_failure_keeps_the_row_and_artifacts() {
+    let dir = test_dir("remove-inspection-failure");
+    let jar = dir.path().join("extensions/alpha.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &jar);
+    // A directory where a stale version artifact belongs fails inspection
+    // deterministically for any user; the current artifact stays a regular
+    // file so its bytes can be checked for survival.
+    let digest = Sha256::digest("dev.example.alpha".as_bytes());
+    let short: String = digest[..6]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let stale = dir
+        .path()
+        .join(format!("extensions/dev.example.alpha-{short}-106000.jar"));
+    fs::create_dir_all(&stale).expect("create stale artifact directory");
+
+    let (code, stdout, stderr) = dispatch(
+        ext_remove(dir.path(), "dev.example.alpha", true, true),
+        no_confirmation(),
+    )
+    .await;
+
+    assert_eq!(code, 1, "stdout: {stdout} stderr: {stderr}");
+    let error = parse_json(&stdout);
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("is not a regular file")),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        installed_row(dir.path(), "dev.example.alpha").package,
+        "dev.example.alpha",
+        "inspection failure unregistered the extension"
+    );
+    assert_eq!(
+        fs::read(&jar).expect("read current artifact"),
+        b"stored artifact",
+        "current artifact was mutated"
+    );
+    assert!(stale.is_dir(), "stale artifact directory was mutated");
+    let leftovers: Vec<String> = fs::read_dir(dir.path().join("extensions"))
+        .expect("read extensions")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".remove") || name.contains(".jar.backup-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "removal marker or backup litter survived: {leftovers:?}"
     );
 }
 
@@ -1736,9 +2438,8 @@ async fn a_changed_pin_is_detected_before_the_extension_list_is_fetched() {
             };
             let recorded = Arc::clone(&recorded);
             tokio::spawn(async move {
-                let mut buffer = [0u8; 4096];
-                let read = socket.read(&mut buffer).await.expect("read request");
-                let request = String::from_utf8_lossy(&buffer[..read]);
+                let request = read_request_head(&mut socket).await;
+                let request = String::from_utf8_lossy(&request);
                 let path = request.split_whitespace().nth(1).unwrap_or("/").to_owned();
                 recorded.lock().expect("recorded paths").push(path);
                 let header = format!(
@@ -1794,8 +2495,7 @@ async fn a_repository_removed_during_refresh_is_not_recreated() {
             }
             let payload = payload.clone();
             tokio::spawn(async move {
-                let mut buffer = [0u8; 4096];
-                let _ = socket.read(&mut buffer).await;
+                let _ = read_request_head(&mut socket).await;
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     payload.len()
@@ -2022,9 +2722,8 @@ async fn repo_update_trust_failure_wins_over_an_earlier_general_failure() {
             let changed = changed.clone();
             let refreshed = refreshed.clone();
             tokio::spawn(async move {
-                let mut buffer = [0u8; 4096];
-                let read = socket.read(&mut buffer).await.expect("read request");
-                let request = String::from_utf8_lossy(&buffer[..read]);
+                let request = read_request_head(&mut socket).await;
+                let request = String::from_utf8_lossy(&request);
                 let path = request.split_whitespace().nth(1).unwrap_or("/").to_owned();
                 let (status, payload) = if path.starts_with("/zebra") {
                     ("200 OK", changed)
@@ -2084,14 +2783,28 @@ async fn repo_update_trust_failure_wins_over_an_earlier_general_failure() {
 }
 
 fn relative_dir(name: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
-    let root = PathBuf::from("zxcp");
-    fs::create_dir_all(&root).expect("create relative test root");
+    // A tempdir under the test working directory makes the data
+    // directory relative without changing the process directory.
     let dir = tempfile::Builder::new()
         .prefix(&format!("relative-{name}-"))
-        .tempdir_in(&root)
-        .expect("create relative data directory");
-    let absolute = fs::canonicalize(dir.path()).expect("canonicalize relative directory");
-    let relative = dir.path().to_path_buf();
+        .tempdir_in(".")
+        .expect("create relative test root");
+    let root = dir.path().join("zxcp");
+    let data = root.join("data");
+    fs::create_dir_all(&data).expect("create relative data directory");
+    let absolute = fs::canonicalize(&data).expect("canonicalize relative directory");
+    let relative = PathBuf::from(dir.path().file_name().expect("temp dir name").to_owned())
+        .join("zxcp")
+        .join("data");
+    assert!(
+        relative.is_relative(),
+        "relative fixture path is not relative: {}",
+        relative.display()
+    );
+    assert!(
+        absolute.starts_with(fs::canonicalize(dir.path()).expect("canonicalize temp directory")),
+        "relative fixture escapes its temp directory"
+    );
     (dir, relative, absolute)
 }
 

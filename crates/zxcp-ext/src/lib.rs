@@ -18,5 +18,5 @@ pub use repository::{
     ExtensionSummary, LoadedRepository, extension_summaries, finish_loading_repository, load_index,
     resolve_index_url,
 };
-pub use store::{ExtensionRecord, Repository, SourceRecord, Store};
+pub use store::{ExtensionRecord, ReplacedRows, Repository, SourceRecord, Store};
 pub use update::{can_update, parse_library_version};
