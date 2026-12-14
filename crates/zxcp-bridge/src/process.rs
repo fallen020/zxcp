@@ -824,10 +824,15 @@ mod tests {
         // Spawn the looping shell directly with `sh -c`, never through a
         // script file: the waited child, the pid recorded below, and the
         // process running the loop are one and the same process by
-        // construction on every platform. A confirmed exit for that pid
-        // therefore confirms the loop itself has stopped, and no distinct
-        // looping process can recreate the directory afterwards.
-        let mut child = Command::new("sh")
+        // construction. Spawn it in its own process group, as production
+        // spawn does, so the tree kill signals
+        // the loop together with the external command it is currently running
+        // (for example `mkdir`): a direct-child kill alone would orphan
+        // that command, which could recreate the directory after the reap
+        // removed it.
+        let mut command = Command::new("sh");
+        command.process_group(0);
+        let mut child = command
             .arg("-c")
             .arg("while true; do mkdir -p \"$1\"; : > \"$1/alive\"; sleep 0.05; done")
             .arg("looping-child")

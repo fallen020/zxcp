@@ -3371,9 +3371,14 @@ mod tests {
         let (database, previous) = seeded_previous(dir.path(), &v1_path);
         let backup = v1_path.with_extension("jar.backup-42");
         fs::rename(&v1_path, &backup).expect("rename artifact aside");
-        // The stale pair's backup cannot be renamed back (cross-device), so
-        // restoring it always fails; the current artifact must still come back.
-        let stale_path = extensions.join(format!("{name}-106000.jar"));
+        // The stale pair's backup is a real file, but its original sits under
+        // a directory that does not exist, so renaming it back always fails;
+        // the current artifact must still come back first.
+        let stale_path = extensions
+            .join("missing")
+            .join(format!("{name}-106000.jar"));
+        let stale_backup = extensions.join(format!("{name}-106000.jar.backup-42"));
+        fs::write(&stale_backup, b"stale artifact").expect("write stale backup");
         let marker = removal_marker_path(&v1_path);
         write_removal_marker(
             &marker,
@@ -3381,7 +3386,7 @@ mod tests {
                 expected: previous.clone(),
                 pairs: vec![
                     (v1_path.clone(), backup.clone()),
-                    (stale_path, PathBuf::from("/dev/null")),
+                    (stale_path, stale_backup.clone()),
                 ],
             },
         )
@@ -3398,6 +3403,10 @@ mod tests {
         );
         assert!(!backup.exists(), "renamed backup survived recovery");
         assert!(marker.exists(), "removal marker was dropped before a retry");
+        assert!(
+            stale_backup.exists(),
+            "failed recovery discarded the stale backup"
+        );
         assert_eq!(
             store.find_installed("dev.example.alpha").expect("find row"),
             Some(previous),
