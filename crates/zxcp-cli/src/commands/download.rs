@@ -17,7 +17,7 @@ use tokio::{
 };
 use zxcp_bridge::{
     BridgeClient, BridgeError, Chapter, HttpFetcher, Page, SeriesUpdate, SourceInfo,
-    SpawnTransport, headers_for_cross_origin,
+    SpawnTransport, headers_for_cross_origin, origin_of,
 };
 use zxcp_core::library_version_supported;
 use zxcp_download::{
@@ -343,19 +343,49 @@ fn page_image_url(page: &Page) -> &str {
         .unwrap_or(&page.url)
 }
 
+fn effective_reference(chapter_url: &str, fallbacks: &[&str]) -> String {
+    if origin_of(chapter_url).is_some() {
+        return chapter_url.to_owned();
+    }
+    fallbacks
+        .iter()
+        .find(|url| origin_of(url).is_some())
+        .map_or_else(|| chapter_url.to_owned(), |url| (*url).to_owned())
+}
+
 /// Headers for a page fetch, filtered against the chapter origin so
 /// credential headers do not cross to another origin.
 fn page_fetch_headers(
     page: &Page,
-    chapter_url: &str,
+    reference_url: &str,
     source_wide: &[(String, String)],
 ) -> Vec<(String, String)> {
-    let pairs = page.header_pairs();
-    if pairs.is_empty() {
-        headers_for_cross_origin(page_image_url(page), chapter_url, source_wide)
-    } else {
-        headers_for_cross_origin(page_image_url(page), chapter_url, &pairs)
-    }
+    merged_fetch_headers(
+        page_image_url(page),
+        reference_url,
+        &page.header_pairs(),
+        source_wide,
+    )
+}
+
+fn merged_fetch_headers(
+    target: &str,
+    reference_url: &str,
+    explicit: &[(String, String)],
+    inherited: &[(String, String)],
+) -> Vec<(String, String)> {
+    let explicit = headers_for_cross_origin(target, reference_url, explicit);
+    let mut merged: Vec<(String, String)> =
+        headers_for_cross_origin(target, reference_url, inherited)
+            .into_iter()
+            .filter(|(name, _)| {
+                !explicit
+                    .iter()
+                    .any(|(explicit_name, _)| explicit_name.eq_ignore_ascii_case(name))
+            })
+            .collect();
+    merged.extend(explicit);
+    merged
 }
 
 /// Headers for a cover fallback from `page`, filtered against the
@@ -363,16 +393,20 @@ fn page_fetch_headers(
 fn choose_cover_fallback_headers(
     page: &Page,
     fallback: Vec<(String, String)>,
-    supplying_chapter_url: &str,
+    reference_url: &str,
 ) -> Vec<(String, String)> {
-    let pairs = page.header_pairs();
-    if pairs.is_empty() {
-        headers_for_cross_origin(page_image_url(page), supplying_chapter_url, &fallback)
-    } else {
-        headers_for_cross_origin(page_image_url(page), supplying_chapter_url, &pairs)
-    }
+    merged_fetch_headers(
+        page_image_url(page),
+        reference_url,
+        &page.header_pairs(),
+        &fallback,
+    )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one cover-selection pass over the resolved chapter"
+)]
 async fn select_cover_fallback(
     client: &BridgeClient,
     jar: &Path,
@@ -381,22 +415,25 @@ async fn select_cover_fallback(
     chapter: &Chapter,
     pages: &[Page],
     headers: &[(String, String)],
+    reference_url: &str,
 ) -> Result<(Option<String>, Option<String>, Vec<(String, String)>), PrepFailure> {
     let cover_url =
         (!update.manga.thumbnail_url.trim().is_empty()).then(|| update.manga.thumbnail_url.clone());
     let mut cover_fallback_headers = headers.to_vec();
     let cover_fallback_url = if cover_url.is_some() {
         if let Some(page) = pages.first() {
+            let reference = effective_reference(&chapter.url, &[reference_url]);
             cover_fallback_headers =
-                choose_cover_fallback_headers(page, headers.to_vec(), &chapter.url);
+                choose_cover_fallback_headers(page, headers.to_vec(), &reference);
         }
         pages.first().map(|page| page_image_url(page).to_owned())
     } else {
         match update.chapters.first() {
             Some(first) if first.url == chapter.url => {
                 if let Some(page) = pages.first() {
+                    let reference = effective_reference(&chapter.url, &[reference_url]);
                     cover_fallback_headers =
-                        choose_cover_fallback_headers(page, headers.to_vec(), &chapter.url);
+                        choose_cover_fallback_headers(page, headers.to_vec(), &reference);
                 }
                 pages.first().map(|page| page_image_url(page).to_owned())
             }
@@ -405,10 +442,12 @@ async fn select_cover_fallback(
                     .get_page_list_with_headers(jar, source_id, &first.url)
                     .await
                     .map_err(PrepFailure::Bridge)?;
+                let reference =
+                    effective_reference(&first.url, &[update.manga.url.as_str(), reference_url]);
                 cover_fallback_headers = first_list.pages.first().map_or_else(
                     || first_list.header_pairs(),
                     |page| {
-                        choose_cover_fallback_headers(page, first_list.header_pairs(), &first.url)
+                        choose_cover_fallback_headers(page, first_list.header_pairs(), &reference)
                     },
                 );
                 first_list
@@ -492,6 +531,9 @@ fn resolve_candidate<'a>(
             .find(|candidate| candidate.source.id == *id && candidate.jar_path == *jar);
     }
     if job.source_id.is_some() || job.jar_path.is_some() {
+        if catalog_incomplete && job.jar_path.is_none() {
+            return None;
+        }
         let field_matches: Vec<_> = catalog
             .iter()
             .filter(|candidate| {
@@ -537,6 +579,7 @@ fn resolve_candidate<'a>(
 struct ResolvedChapter {
     update: SeriesUpdate,
     chapter: Chapter,
+    reference_url: String,
     pages: Vec<Page>,
     headers: Vec<(String, String)>,
     cover_url: Option<String>,
@@ -660,12 +703,22 @@ async fn resolve_chapter(
             "chapter has no pages: {chapter_url}"
         )));
     }
-    let (cover_url, cover_fallback_url, cover_fallback_headers) =
-        select_cover_fallback(client, jar, source_id, &update, &chapter, &pages, &headers).await?;
+    let reference_url = effective_reference(&chapter.url, &[update.manga.url.as_str(), manga_url]);
+    let (cover_url, cover_fallback_url, cover_fallback_headers) = select_cover_fallback(
+        client,
+        jar,
+        source_id,
+        &update,
+        &chapter,
+        &pages,
+        &headers,
+        &reference_url,
+    )
+    .await?;
     // Page-list headers were authorized for the chapter origin; a thumbnail
     // on another origin receives only the cross-origin allowlist.
     let cover_headers = match &cover_url {
-        Some(url) => headers_for_cross_origin(url, &chapter.url, &headers),
+        Some(url) => headers_for_cross_origin(url, &reference_url, &headers),
         None => headers.clone(),
     };
     if cover_url.is_none() && cover_fallback_url.is_none() {
@@ -676,6 +729,7 @@ async fn resolve_chapter(
     Ok(ResolvedChapter {
         update,
         chapter,
+        reference_url,
         pages,
         headers,
         cover_url,
@@ -887,7 +941,7 @@ async fn run_source_group(
             page_headers: resolved
                 .pages
                 .iter()
-                .map(|page| page_fetch_headers(page, &resolved.chapter.url, &resolved.headers))
+                .map(|page| page_fetch_headers(page, &resolved.reference_url, &resolved.headers))
                 .collect(),
             cover_url: resolved.cover_url,
             cover_fallback_url: resolved.cover_fallback_url,
@@ -1872,6 +1926,7 @@ mod tests {
         assert_eq!(
             headers,
             vec![
+                ("Accept-Language".to_owned(), "en".to_owned()),
                 ("Accept".to_owned(), "image/webp".to_owned()),
                 ("Referer".to_owned(), "https://site.test:443".to_owned()),
                 ("User-Agent".to_owned(), "reader/1".to_owned()),
@@ -1893,7 +1948,107 @@ mod tests {
         assert_eq!(
             headers,
             vec![
+                ("X-Api-Key".to_owned(), "key-secret".to_owned()),
+                ("User-Agent".to_owned(), "reader/1".to_owned()),
+                ("Accept".to_owned(), "image/webp".to_owned()),
+                ("Accept-Language".to_owned(), "en".to_owned()),
+                (
+                    "Referer".to_owned(),
+                    "https://site.test/chapter?token=abc".to_owned()
+                ),
                 ("Authorization".to_owned(), "Bearer page-secret".to_owned()),
+                ("X-Page-Id".to_owned(), "0".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_page_delta_and_a_source_wide_credential_both_reach_a_same_origin_image() {
+        let page = header_page(
+            "https://site.test/0.webp",
+            None,
+            &[
+                ("X-Page-Id", "0"),
+                ("Referer", "https://site.test/chapter/1"),
+            ],
+        );
+        let source_wide = vec![
+            ("Authorization".to_owned(), "Bearer secret".to_owned()),
+            ("User-Agent".to_owned(), "reader/1".to_owned()),
+        ];
+
+        let headers = page_fetch_headers(&page, "https://site.test/chapter/1", &source_wide);
+
+        assert_eq!(
+            headers,
+            vec![
+                ("Authorization".to_owned(), "Bearer secret".to_owned()),
+                ("User-Agent".to_owned(), "reader/1".to_owned()),
+                (
+                    "Referer".to_owned(),
+                    "https://site.test/chapter/1".to_owned()
+                ),
+                ("X-Page-Id".to_owned(), "0".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn page_explicit_header_wins_over_source_wide_by_case_insensitive_name() {
+        let page = header_page(
+            "https://site.test/0.webp",
+            None,
+            &[("authorization", "Bearer page-secret")],
+        );
+        let source_wide = vec![("Authorization".to_owned(), "Bearer secret".to_owned())];
+
+        let headers = page_fetch_headers(&page, "https://site.test/chapter/1", &source_wide);
+
+        assert_eq!(
+            headers,
+            vec![("authorization".to_owned(), "Bearer page-secret".to_owned())]
+        );
+    }
+
+    #[test]
+    fn cross_origin_merge_keeps_only_the_allowlist_from_both_sets() {
+        let page = header_page(
+            "https://cdn.test/0.webp",
+            None,
+            &[
+                ("Authorization", "Bearer page-secret"),
+                ("X-Page-Id", "0"),
+                ("User-Agent", "page-reader"),
+            ],
+        );
+        let source_wide = vec![
+            ("Authorization".to_owned(), "Bearer secret".to_owned()),
+            ("Accept".to_owned(), "image/webp".to_owned()),
+        ];
+
+        let headers = page_fetch_headers(&page, "https://site.test/chapter/1", &source_wide);
+
+        assert_eq!(
+            headers,
+            vec![
+                ("Accept".to_owned(), "image/webp".to_owned()),
+                ("User-Agent".to_owned(), "page-reader".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn cover_fallback_merges_a_page_delta_with_fallback_credentials_same_origin() {
+        let page = header_page("https://first.test/first.webp", None, &[("X-Page-Id", "0")]);
+        let fallback = vec![("Authorization".to_owned(), "Bearer secret".to_owned())];
+
+        let headers =
+            choose_cover_fallback_headers(&page, fallback, "https://first.test/chapter/1");
+
+        assert_eq!(
+            headers,
+            vec![
+                ("Authorization".to_owned(), "Bearer secret".to_owned()),
                 ("X-Page-Id".to_owned(), "0".to_owned()),
             ]
         );
@@ -2074,6 +2229,102 @@ mod tests {
         let resolved = resolve_candidate(&job, &catalog, false).expect("recorded id resolves");
         assert_eq!(resolved.source.id, "201");
         assert_eq!(resolved.jar_path, "/second.jar");
+    }
+
+    #[test]
+    fn an_id_only_job_does_not_resolve_against_an_incomplete_catalog() {
+        let catalog = vec![candidate("201", "Same Source", "/surviving.jar")];
+        let job = job("Same Source", Some("201"), None);
+
+        assert!(
+            resolve_candidate(&job, &catalog, true).is_none(),
+            "the surviving match may belong to a different JAR than the failed listing"
+        );
+        assert!(
+            resolve_candidate(&job, &catalog, false).is_some(),
+            "an id-only job still resolves against a complete catalog"
+        );
+    }
+
+    #[test]
+    fn a_jar_only_job_still_resolves_against_an_incomplete_catalog() {
+        let catalog = vec![candidate("101", "Same Source", "/recorded.jar")];
+        let job = job("Same Source", None, Some("/recorded.jar"));
+
+        let resolved = resolve_candidate(&job, &catalog, true)
+            .expect("the recorded JAR pins the candidate even when another listing failed");
+        assert_eq!(resolved.source.id, "101");
+    }
+
+    #[test]
+    fn effective_reference_uses_the_series_origin_for_a_relative_chapter() {
+        assert_eq!(
+            effective_reference("/chapter/1", &["https://site.test/a"]),
+            "https://site.test/a"
+        );
+        assert_eq!(
+            effective_reference("https://site.test/chapter/1", &["https://other.test/a"]),
+            "https://site.test/chapter/1",
+            "an absolute chapter URL stands on its own origin"
+        );
+        assert_eq!(
+            effective_reference("/chapter/1", &["/series"]),
+            "/chapter/1",
+            "without any absolute fallback the relative chapter URL is kept"
+        );
+    }
+
+    #[test]
+    fn a_relative_chapter_keeps_page_credentials_on_the_series_origin() {
+        let page = header_page(
+            "https://site.test/0.webp",
+            None,
+            &[("Authorization", "Bearer page-secret")],
+        );
+        let reference = effective_reference("/chapter/1", &["https://site.test/a"]);
+
+        let headers = page_fetch_headers(&page, &reference, &source_wide_headers());
+
+        assert_eq!(
+            headers,
+            vec![
+                ("X-Api-Key".to_owned(), "key-secret".to_owned()),
+                ("User-Agent".to_owned(), "reader/1".to_owned()),
+                ("Accept".to_owned(), "image/webp".to_owned()),
+                ("Accept-Language".to_owned(), "en".to_owned()),
+                (
+                    "Referer".to_owned(),
+                    "https://site.test/chapter?token=abc".to_owned()
+                ),
+                ("Authorization".to_owned(), "Bearer page-secret".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_relative_chapter_strips_page_credentials_off_the_series_origin() {
+        let page = header_page(
+            "https://cdn.test/0.webp",
+            None,
+            &[
+                ("Authorization", "Bearer page-secret"),
+                ("User-Agent", "reader/1"),
+            ],
+        );
+        let reference = effective_reference("/chapter/1", &["https://site.test/a"]);
+
+        let headers = page_fetch_headers(&page, &reference, &source_wide_headers());
+
+        assert_eq!(
+            headers,
+            vec![
+                ("Accept".to_owned(), "image/webp".to_owned()),
+                ("Accept-Language".to_owned(), "en".to_owned()),
+                ("Referer".to_owned(), "https://site.test:443".to_owned()),
+                ("User-Agent".to_owned(), "reader/1".to_owned()),
+            ],
+            "cross-origin page credentials must still be stripped"
+        );
     }
 
     #[test]

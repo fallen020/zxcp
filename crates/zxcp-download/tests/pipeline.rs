@@ -1656,8 +1656,14 @@ async fn a_claim_loss_never_records_a_job_failure() {
     };
     let mut chapter = request(root.path());
     chapter.resume_staging = Some(staging);
-    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
-        Ok::<Vec<u8>, String>(PNG.to_vec())
+    let recovery_fetches = Arc::new(AtomicUsize::new(0));
+    let recovery_fetches_in_fetch = Arc::clone(&recovery_fetches);
+    let fetch = move |_url: String, _headers: Vec<(String, String)>| {
+        let recovery_fetches = Arc::clone(&recovery_fetches_in_fetch);
+        async move {
+            recovery_fetches.fetch_add(1, Ordering::SeqCst);
+            Err::<Vec<u8>, String>("recovery must not fetch".to_owned())
+        }
     };
 
     let failure = download_chapter(chapter, 3, fetch, &job, Retry::none(), page_slots())
@@ -1674,7 +1680,16 @@ async fn a_claim_loss_never_records_a_job_failure() {
         0,
         "job.fail was called on the recovered claim-lost path"
     );
+    assert_eq!(
+        recovery_fetches.load(Ordering::SeqCst),
+        0,
+        "the recovered archive was refetched instead of adopted"
+    );
     assert!(first.path.is_file(), "retained archive was removed");
+    assert!(
+        series.join("cover.png").is_file(),
+        "retained cover was removed by the claim-loss failure"
+    );
 }
 
 #[tokio::test]

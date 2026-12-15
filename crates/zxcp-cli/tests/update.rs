@@ -443,18 +443,23 @@ fn disconnecting_on_verify() -> SpawnTransport {
     })
 }
 
-fn failing_factory_after_staging(staging_dir: &Path) -> SpawnTransport {
+fn failing_factory_after_staging(staging_dir: &Path, expected: &[u8]) -> SpawnTransport {
     let staging_dir = staging_dir.to_path_buf();
+    let expected = expected.to_vec();
     Box::new(move || {
         let staging_dir = staging_dir.clone();
+        let expected = expected.clone();
         Box::pin(async move {
-            let staged = fs::read_dir(&staging_dir)
+            let staged: Vec<Vec<u8>> = fs::read_dir(&staging_dir)
                 .expect("read staging directory")
-                .next()
-                .is_some();
-            assert!(
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+                .map(|entry| fs::read(entry.path()).expect("read staged artifact"))
+                .collect();
+            assert_eq!(
                 staged,
-                "a prepared package must be staged before the bridge failure"
+                vec![expected],
+                "a prepared package must be staged with the served bytes before the bridge failure"
             );
             Err(BridgeError::JarNotEmbedded)
         })
@@ -2305,6 +2310,72 @@ async fn updating_all_records_an_ambiguous_package_and_updates_the_rest() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_named_ambiguous_update_escapes_repository_names_in_human_mode_only() {
+    let dir = test_dir("named-ambiguous-escape");
+    {
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        let mut second = repository("http://127.0.0.1:2/index.pb");
+        second.name = "Second\u{1b} Repository\nforged line".to_owned();
+        store
+            .add_repository_with_extensions(
+                &repository("http://127.0.0.1:1/index.pb"),
+                &[],
+                &[extension("dev.example.alpha", 106_002, "1.6", None)],
+            )
+            .expect("seed first repository");
+        store
+            .add_repository_with_extensions(
+                &second,
+                &[],
+                &[extension("dev.example.alpha", 106_002, "1.6", None)],
+            )
+            .expect("seed second repository");
+    }
+    let alpha_jar = dir.path().join("extensions/alpha.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &alpha_jar);
+
+    let (code, stdout, stderr) = dispatch(
+        ext_update(dir.path(), Some("dev.example.alpha"), false, false, false),
+        no_confirmation(),
+    )
+    .await;
+    assert_eq!(code, 1, "stderr: {stderr}");
+    assert!(
+        stdout.is_empty(),
+        "human mode reports on stderr only: {stdout}"
+    );
+    assert!(
+        !stderr.contains('\u{1b}'),
+        "stderr must not contain a raw escape: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("\\u{001b}"),
+        "stderr must contain the escaped repository name: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("forged line\n"),
+        "a newline in the repository name must not forge a line: {stderr:?}"
+    );
+
+    let (code, stdout, _) = dispatch(
+        ext_update(dir.path(), Some("dev.example.alpha"), false, true, false),
+        no_confirmation(),
+    )
+    .await;
+    assert_eq!(code, 1, "stdout: {stdout}");
+    let data = parse_json(&stdout);
+    let message = data["message"].as_str().expect("error message");
+    assert!(
+        message.contains('\u{1b}'),
+        "JSON mode keeps the raw structured message: {message:?}"
+    );
+    assert!(
+        message.contains("forged line"),
+        "JSON mode keeps the raw structured message: {message:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_bridge_connect_failure_after_preparation_keeps_recorded_package_outcomes() {
     let dir = test_dir("all-ambiguous-connect-failure");
     let (url, server) = serve_artifact(b"new artifact".to_vec()).await;
@@ -2345,7 +2416,7 @@ async fn a_bridge_connect_failure_after_preparation_keeps_recorded_package_outco
     // pending install must be discarded.
     let (code, stdout, stderr) = dispatch_with(
         ext_update(dir.path(), None, true, true, false),
-        failing_factory_after_staging(&dir.path().join("extensions/staging")),
+        failing_factory_after_staging(&dir.path().join("extensions/staging"), b"new artifact"),
         no_confirmation(),
     )
     .await;
@@ -2411,7 +2482,7 @@ async fn a_bridge_connect_failure_after_preparation_keeps_recorded_package_outco
     // bridge error on stderr.
     let (code, stdout, stderr) = dispatch_with(
         ext_update(dir.path(), None, true, false, false),
-        failing_factory_after_staging(&dir.path().join("extensions/staging")),
+        failing_factory_after_staging(&dir.path().join("extensions/staging"), b"new artifact"),
         no_confirmation(),
     )
     .await;

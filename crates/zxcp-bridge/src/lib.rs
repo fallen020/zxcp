@@ -29,7 +29,7 @@ pub use java::{
 pub use jre::{
     AssetFetcher, AssetQuery, HttpFetcher, JreError, ManagedJre, asset_query,
     headers_for_cross_origin, host_asset_query, install_jre, list_jre, managed_java_path,
-    read_manifest, remove_jre,
+    origin_of, read_manifest, remove_jre,
 };
 pub use process::{
     BoxedTransport, BridgeTransport, CHILD_SHUTDOWN_TIMEOUT, SpawnTransport, TransportFuture,

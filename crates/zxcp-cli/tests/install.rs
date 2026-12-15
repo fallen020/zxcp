@@ -494,7 +494,7 @@ async fn a_signer_mismatch_exits_four_without_a_prompt() {
 }
 
 #[tokio::test]
-async fn an_injected_confirmation_accepts_a_changed_signer_without_a_tty() {
+async fn an_injected_confirmation_cannot_accept_a_changed_signer() {
     let dir = test_dir("injected-confirmation");
     let (_jar, pinned) = signed_jar("injected-pinned-key", "signer");
     let (other, actual) = signed_jar("injected-other-key", "other");
@@ -511,12 +511,19 @@ async fn an_injected_confirmation_accepts_a_changed_signer_without_a_tty() {
     .await;
     server.abort();
 
-    assert_eq!(code, 0, "stdout: {stdout}");
-    assert_eq!(parse_json(&stdout)["signerFingerprint"], actual);
+    assert_eq!(code, EXIT_TRUST_CONFIRMATION_REQUIRED, "stdout: {stdout}");
+    assert_eq!(parse_json(&stdout)["code"], "trust_confirmation_required");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let repository = store
+        .find_repository("http://127.0.0.1:1/index.pb")
+        .expect("find repository")
+        .expect("repository exists");
+    assert_eq!(repository.signing_key, pinned, "install must not re-pin");
+    assert!(no_published_jar(dir.path()));
 }
 
 #[tokio::test]
-async fn yes_accepts_a_changed_signer_and_pins_it() {
+async fn yes_does_not_accept_a_changed_signer_or_repin_the_repository() {
     let dir = test_dir("changed-yes");
     let (_jar, pinned) = signed_jar("changed-pinned-key", "signer");
     let (other, actual) = signed_jar("changed-other-key", "other");
@@ -532,14 +539,16 @@ async fn yes_accepts_a_changed_signer_and_pins_it() {
     .await;
     server.abort();
 
-    assert_eq!(code, 0, "stdout: {stdout}");
-    assert_eq!(parse_json(&stdout)["signerFingerprint"], actual);
+    assert_eq!(code, EXIT_TRUST_CONFIRMATION_REQUIRED, "stdout: {stdout}");
+    assert_eq!(parse_json(&stdout)["code"], "trust_confirmation_required");
+    assert!(no_staging_files(dir.path()));
+    assert!(no_published_jar(dir.path()));
     let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     let repository = store
         .find_repository("http://127.0.0.1:1/index.pb")
         .expect("find repository")
         .expect("repository exists");
-    assert_eq!(repository.signing_key, actual);
+    assert_eq!(repository.signing_key, pinned, "install must not re-pin");
 }
 
 #[tokio::test]
@@ -582,6 +591,49 @@ async fn a_repository_without_a_pinned_key_needs_yes() {
     server.abort();
 
     assert_eq!(accepted, 0, "stdout: {accepted_stdout}");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    assert_eq!(
+        store
+            .find_repository("http://127.0.0.1:1/index.pb")
+            .expect("find repository")
+            .expect("repository exists")
+            .signing_key,
+        fingerprint
+    );
+}
+
+#[tokio::test]
+async fn a_pin_created_by_a_concurrent_install_with_the_same_signer_does_not_fail_the_loser() {
+    let dir = test_dir("no-key-concurrent-create");
+    let (jar, fingerprint) = signed_jar("no-key-concurrent-signer", "signer");
+    let (url, server) = serve_artifact(jar.clone()).await;
+    seed_store(dir.path(), &fingerprint, Some(&url));
+    unpin_store(dir.path());
+    let database = dir.path().join("zxcp.sqlite3");
+    let created_pin = fingerprint.clone();
+    let confirmation: Confirmation = Box::new(move |_prompt| {
+        let connection = rusqlite::Connection::open(&database).expect("open database");
+        connection
+            .execute(
+                "UPDATE repos SET signing_key = ?1 WHERE index_url = ?2",
+                rusqlite::params![created_pin, "http://127.0.0.1:1/index.pb"],
+            )
+            .expect("create the pin from the concurrent install");
+        true
+    });
+
+    let (code, stdout, stderr) = install_with_confirmation(
+        dir.path(),
+        true,
+        false,
+        verifying_factory(digest_map(&jar, &[&fingerprint])),
+        confirmation,
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    assert_eq!(parse_json(&stdout)["signerFingerprint"], fingerprint);
     let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(
         store

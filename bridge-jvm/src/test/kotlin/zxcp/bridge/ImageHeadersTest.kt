@@ -36,11 +36,20 @@ class ImageHeadersTest {
     private val secondPage = Page(1, "https://example.invalid/2.png", null, null)
 
     @Test
-    fun `image headers carry the source referer and a custom header`() {
+    fun `page headers exclude inherited source headers`() {
         val headers = dispatcher.pageHeaders(source, firstPage)
 
-        assertEquals("https://example.invalid", headers["Referer"]?.singleOrNull())
-        assertEquals("series", headers["X-Source-Tag"]?.singleOrNull())
+        assertEquals(null, headers["Referer"])
+        assertEquals(null, headers["X-Source-Tag"])
+        assertEquals("0", headers["X-Page-Id"]?.singleOrNull())
+    }
+
+    @Test
+    fun `a source without image overrides supplies only the host cache default`() {
+        val headers = dispatcher.pageHeaders(DefaultHeaderSource(), firstPage)
+
+        assertEquals(listOf("max-age=600"), headers["Cache-Control"])
+        assertEquals(1, headers.size)
     }
 
     @Test
@@ -179,6 +188,35 @@ private class HeaderSource : HttpSource() {
             .addHeader("X-Multi", "first")
             .addHeader("X-Multi", "second")
             .build()
+
+    override suspend fun getPopularManga(page: Int): MangasPage = unsupported()
+
+    override suspend fun getLatestUpdates(page: Int): MangasPage = unsupported()
+
+    override suspend fun getSearchManga(
+        page: Int,
+        query: String,
+        filters: FilterList,
+    ): MangasPage = unsupported()
+
+    override suspend fun getMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate = unsupported()
+
+    override suspend fun getPageList(chapter: SChapter): List<Page> = unsupported()
+
+    private fun unsupported(): Nothing = throw UnsupportedOperationException("test double")
+}
+
+private class DefaultHeaderSource : HttpSource() {
+    override val name: String = "Default Header Source"
+    override val lang: String = "en"
+    override val baseUrl: String = "https://example.invalid"
+
+    override fun headersBuilder(): Headers.Builder = super.headersBuilder().add("Authorization", "Bearer source-token")
 
     override suspend fun getPopularManga(page: Int): MangasPage = unsupported()
 

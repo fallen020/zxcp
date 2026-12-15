@@ -368,25 +368,24 @@ fn signal_pid(pid: u32, signal: &str) {
 /// Whether `pid` is live; `kill -0` also succeeds for zombies, so check
 /// the Linux `/proc` state.
 #[cfg(unix)]
-fn pid_is_live(pid: u32) -> bool {
+fn pid_is_live(pid: u32) -> std::io::Result<bool> {
     let exists = StdCommand::new("kill")
         .arg("-0")
         .arg(pid.to_string())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
+        .status()?
+        .success();
     if !exists {
-        return false;
+        return Ok(false);
     }
     if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
         && let Some(close) = stat.rfind(')')
         && let Some(state) = stat[close + 1..].trim_start().chars().next()
     {
-        return !matches!(state, 'Z' | 'X' | 'x');
+        return Ok(!matches!(state, 'Z' | 'X' | 'x'));
     }
-    true
+    Ok(true)
 }
 
 /// Bounded poll until the process is gone or only an unreaped zombie remains.
@@ -394,7 +393,7 @@ fn pid_is_live(pid: u32) -> bool {
 fn wait_until_pid_gone(pid: u32) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        if !pid_is_live(pid) {
+        if !pid_is_live(pid).expect("probe whether the grandchild is still live") {
             return true;
         }
         if std::time::Instant::now() >= deadline {
@@ -411,11 +410,15 @@ struct ProcessCleanup {
     child: Option<std::process::Child>,
     grandchild_pid: Option<u32>,
     grandchild_pid_path: std::path::PathBuf,
+    disarmed: bool,
 }
 
 #[cfg(unix)]
 impl ProcessCleanup {
     fn known_grandchild_pid(&self) -> Option<u32> {
+        if self.disarmed {
+            return None;
+        }
         self.grandchild_pid.or_else(|| {
             std::fs::read_to_string(&self.grandchild_pid_path)
                 .ok()
@@ -482,6 +485,7 @@ fn ctrl_c_during_a_blocked_probe_exits_130_and_kills_the_probe_group() {
         child: Some(child),
         grandchild_pid: None,
         grandchild_pid_path: grandchild_pid_path.clone(),
+        disarmed: false,
     };
 
     // Bounded wait until the probe wrapper is running and has recorded the
@@ -532,6 +536,7 @@ fn ctrl_c_during_a_blocked_probe_exits_130_and_kills_the_probe_group() {
     }
     // Verified gone; the guard must not signal a possibly reused pid.
     cleanup.grandchild_pid = None;
+    cleanup.disarmed = true;
 }
 
 struct RejectingFetcher;

@@ -829,6 +829,33 @@ impl Store {
             // Read before the delete: rows without a recorded origin count by
             // overlap with this repository's index, which the delete removes.
             let kept = installed_count(connection, &expected.index_url)?;
+            let current: Option<(String, String, String, String)> = connection
+                .query_row(
+                    "SELECT name, badge, website, signing_key \
+                     FROM repos WHERE index_url = ?1",
+                    params![expected.index_url],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            let expected_registration = (
+                expected.name.clone(),
+                expected.badge.clone(),
+                expected.website.clone(),
+                expected.signing_key.clone(),
+            );
+            match current {
+                None => {
+                    return Err(Error::RepositoryNotFound {
+                        url: expected.index_url.clone(),
+                    });
+                }
+                Some(registration) if registration != expected_registration => {
+                    return Err(Error::RepositoryChanged {
+                        url: expected.index_url.clone(),
+                    });
+                }
+                Some(_) => {}
+            }
             if approved_count.is_some_and(|approved| kept > approved) {
                 return Ok(kept);
             }
@@ -1812,5 +1839,102 @@ mod tests {
         store
             .finish_job_claimed(legacy, &token, "/tmp/staging-a", 1, 1)
             .expect("claimed worker still finishes its job");
+    }
+
+    #[test]
+    fn removal_recounts_when_an_install_commits_during_lock_acquisition() {
+        const FINGERPRINT: &str =
+            "9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d671a5a75d4da2";
+        const INDEX_URL: &str = "http://127.0.0.1:1/index.pb";
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let database = dir.path().join("zxcp.sqlite3");
+        let installed = |package: &str| InstalledExtension {
+            package: package.to_owned(),
+            version_code: 1,
+            version_name: "1.6.1".to_owned(),
+            jar_path: format!("/extensions/{package}.jar"),
+            signer_fingerprint: FINGERPRINT.to_owned(),
+            extension_lib: "1.6".to_owned(),
+            origin_index_url: Some(INDEX_URL.to_owned()),
+        };
+        let inspected;
+        {
+            let mut store = Store::open(&database).expect("open database");
+            store
+                .add_repository(
+                    &Repository {
+                        name: "Comic Repository".to_owned(),
+                        index_url: INDEX_URL.to_owned(),
+                        badge: String::new(),
+                        website: String::new(),
+                        signing_key: FINGERPRINT.to_owned(),
+                    },
+                    &[],
+                )
+                .expect("store repository");
+            store
+                .insert_installed(&installed("dev.example.alpha"))
+                .expect("record first installation");
+            inspected = store
+                .find_repository(INDEX_URL)
+                .expect("find repository")
+                .expect("repository exists");
+        }
+
+        let holder = Connection::open(&database).expect("open holder connection");
+        holder
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("hold write lock");
+        let (blocked_tx, blocked_rx) = std::sync::mpsc::channel::<()>();
+        let mut remover = Store::open(&database).expect("open remover database");
+        remover
+            .connection
+            .busy_handler(Some(move |_| {
+                let _ = blocked_tx.send(());
+                true
+            }))
+            .expect("install busy handler");
+        let remover_thread = std::thread::spawn(move || {
+            remover.remove_repository_if_unchanged_within_approved_count(&inspected, Some(1))
+        });
+        blocked_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("remover reached delete-lock acquisition");
+
+        holder
+            .execute(
+                "INSERT INTO installed_extensions \
+                 (package, version_code, version_name, jar_path, signer_fingerprint, \
+                  extension_lib, origin_index_url) \
+                 VALUES (?1, 1, '1.6.1', ?2, ?3, '1.6', ?4)",
+                params![
+                    "dev.example.beta",
+                    "/extensions/dev.example.beta.jar",
+                    FINGERPRINT,
+                    INDEX_URL
+                ],
+            )
+            .expect("insert concurrent install");
+        holder.execute_batch("COMMIT;").expect("release write lock");
+
+        let kept = remover_thread
+            .join()
+            .expect("remover thread finishes")
+            .expect("removal recounts inside the delete transaction");
+        assert_eq!(kept, 2);
+        let store = Store::open(&database).expect("reopen database");
+        assert!(
+            store
+                .find_repository(INDEX_URL)
+                .expect("find repository")
+                .is_some(),
+            "repository was removed despite growth past the approved count"
+        );
+        assert_eq!(
+            store
+                .installed_count_for_index_url(INDEX_URL)
+                .expect("installed count"),
+            2
+        );
     }
 }

@@ -164,7 +164,20 @@ class SourceDispatcher {
     ): Map<String, List<String>> {
         val httpSource = source as? HttpSource ?: return emptyMap()
         return try {
-            httpSource.imageRequestHeaders(page).toMultimap()
+            val image = httpSource.imageRequestHeaders(page).toMultimap()
+            val inherited = mutableMapOf<String, MutableList<String>>()
+            for ((name, values) in httpSource.headers.toMultimap()) {
+                inherited.getOrPut(name.lowercase()) { mutableListOf() }.addAll(values)
+            }
+            val explicit = java.util.TreeMap<String, List<String>>(String.CASE_INSENSITIVE_ORDER)
+            for ((name, values) in image) {
+                val inheritedValues = inherited[name.lowercase()]
+                val pageValues = values.filter { inheritedValues?.remove(it) != true }
+                if (pageValues.isNotEmpty()) {
+                    explicit[name] = pageValues
+                }
+            }
+            explicit
         } catch (_: IllegalArgumentException) {
             // An image request built from an unresolvable URL must not discard the
             // page, but no image request was built, so no per-page headers exist.

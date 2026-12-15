@@ -441,6 +441,8 @@ fn flush_blocking(
                 if code == 0 {
                     Failure::Error.report_write_failure(stderr, &error.to_string(), json)
                 } else {
+                    let _ = stderr.write_all(&stdout_bytes);
+                    let _ = stderr.flush();
                     code
                 }
             }
@@ -449,6 +451,8 @@ fn flush_blocking(
             if code == 0 {
                 Failure::Error.report_write_failure(stderr, &error.to_string(), json)
             } else {
+                let _ = stderr.write_all(&stdout_bytes);
+                let _ = stderr.flush();
                 code
             }
         }
@@ -1117,6 +1121,48 @@ mod tests {
         assert_eq!(stdout.written, b"result\n");
         let errors = String::from_utf8_lossy(&stderr);
         assert!(errors.contains("flush failed"), "stderr: {errors}");
+    }
+
+    #[test]
+    fn a_json_failure_is_forwarded_to_stderr_when_stdout_write_fails() {
+        let mut stdout = FailFirstWriter {
+            attempts: 0,
+            written: Vec::new(),
+        };
+        let mut stderr = Vec::new();
+        let failure = b"{\"ok\":false,\"code\":\"error\"}\n".to_vec();
+
+        let code = super::flush_blocking(
+            (2, failure.clone(), Vec::new()),
+            &mut stdout,
+            &mut stderr,
+            true,
+        );
+
+        assert_eq!(code, 2, "the original failure code is preserved");
+        assert_eq!(stdout.attempts, 1, "stdout delivery was attempted once");
+        assert_eq!(
+            stderr, failure,
+            "stderr receives the buffered JSON failure object"
+        );
+    }
+
+    #[test]
+    fn a_failure_is_forwarded_to_stderr_when_stdout_flush_fails() {
+        let mut stdout = FlushFailingWriter {
+            written: Vec::new(),
+        };
+        let mut stderr = Vec::new();
+
+        let code = super::flush_blocking(
+            (3, b"update failed\n".to_vec(), Vec::new()),
+            &mut stdout,
+            &mut stderr,
+            false,
+        );
+
+        assert_eq!(code, 3, "the original failure code is preserved");
+        assert_eq!(stderr, b"update failed\n");
     }
 
     #[test]

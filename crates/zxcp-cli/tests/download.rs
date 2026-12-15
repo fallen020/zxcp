@@ -1148,3 +1148,109 @@ async fn a_claim_lost_mid_download_is_a_json_and_human_failure_publishing_nothin
         "claim-lost run published its GIF cover"
     );
 }
+
+async fn recording_image_server() -> (String, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local server");
+    let address = listener.local_addr().expect("local address");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let handle = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let recorded = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                let (reader, mut writer) = socket.split();
+                let mut lines = BufReader::new(reader);
+                let mut head = Vec::new();
+                let mut line = Vec::new();
+                if lines.read_until(b'\n', &mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                head.extend_from_slice(&line);
+                loop {
+                    line.clear();
+                    match lines.read_until(b'\n', &mut line).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) if line == b"\r\n" || line == b"\n" => break,
+                        Ok(_) => head.extend_from_slice(&line),
+                    }
+                }
+                recorded
+                    .lock()
+                    .expect("recorded requests")
+                    .push(String::from_utf8_lossy(&head).into_owned());
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    PNG.len()
+                );
+                let _ = writer.write_all(header.as_bytes()).await;
+                let _ = writer.write_all(PNG).await;
+                let _ = writer.flush().await;
+            });
+        }
+    });
+    (format!("http://{address}"), seen, handle)
+}
+
+fn relative_chapter_factory(base: &str, series_url: &str) -> SpawnTransport {
+    let sources: Value = serde_json::from_str(SOURCES).expect("source result");
+    let mut info = details("");
+    info["manga"]["url"] = json!(series_url);
+    info["chapters"] = json!([{
+        "url": "/chapter/1",
+        "name": "Chapter 1",
+        "chapterNumber": 1.0,
+        "scanlator": "Alpha Scanlator",
+        "dateUpload": 1_700_000_000_000_i64
+    }]);
+    let page_headers = json!({"Authorization": ["Bearer page-secret"], "User-Agent": ["reader/1"]});
+    let pages = json!([{
+        "index": 0,
+        "url": format!("{base}/page1.bin"),
+        "imageUrl": null,
+        "headers": page_headers
+    }]);
+    respond::responding_with(
+        Arc::new(move |method, _message| match method {
+            "source.list" => Some(Reply::Result(sources.clone())),
+            "getMangaUpdate" => Some(Reply::Result(info.clone())),
+            "getPageList" => Some(Reply::Result(pages.clone())),
+            _ => None,
+        }),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn a_relative_chapter_url_filters_page_credentials_by_the_series_origin() {
+    for (case, same_origin) in [("same-origin", true), ("cross-origin", false)] {
+        let dir = test_dir(&format!("relative-chapter-{case}"));
+        seed_installed(dir.path());
+        let (base, seen, server) = recording_image_server().await;
+        let series_url = if same_origin {
+            format!("{base}/series")
+        } else {
+            "https://series.test/a".to_owned()
+        };
+        let output = dir.path().join("out");
+        let (code, stdout, stderr) = run(
+            download("/chapter/1", Some("123"), &output, dir.path()),
+            relative_chapter_factory(&base, &series_url),
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(code, 0, "case {case} stderr: {stderr}, stdout: {stdout}");
+        let requests = seen
+            .lock()
+            .expect("recorded requests")
+            .join("\n")
+            .to_lowercase();
+        assert_eq!(
+            requests.contains("bearer page-secret"),
+            same_origin,
+            "case {case} page credential reach: {requests}"
+        );
+    }
+}

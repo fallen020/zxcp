@@ -1892,7 +1892,39 @@ async fn a_package_qualified_queued_run_runs_a_partially_identified_job_by_its_r
     if let Command::Download { source, .. } = &mut cli.command {
         *source = Some("dev.example.source2:201".to_owned());
     }
-    let (code, stdout, stderr) = run(cli, factory(&base, specs, None)).await;
+    let strict_specs = specs.clone();
+    let strict_base = base.clone();
+    let strict_factory = respond::responding_with(
+        Arc::new(move |method, message| {
+            let jar = message["params"]["jarPath"].as_str().unwrap_or_default();
+            let url = message["params"]["url"].as_str().unwrap_or_default();
+            let source_id = message["params"]["sourceId"].as_str().unwrap_or_default();
+            let expected = &strict_specs[1];
+            let identity_ok = jar.ends_with(&expected.jar_path) && source_id == expected.source_id;
+            let spec = strict_specs.iter().find(|candidate| {
+                jar.ends_with(&candidate.jar_path)
+                    || url == candidate.series_url
+                    || url == candidate.chapter_url
+            });
+            match (method, spec) {
+                ("source.list", Some(spec)) => Some(Reply::Result(json!({
+                    "sources": [{"id": spec.source_id, "name": spec.name, "language": "en"}]
+                }))),
+                ("getMangaUpdate" | "getPageList", _) if !identity_ok => Some(Reply::Error {
+                    code: -32000,
+                    message: format!("identity mismatch: sourceId={source_id} jarPath={jar}"),
+                }),
+                ("getMangaUpdate", Some(spec)) => Some(Reply::Result(details(spec))),
+                ("getPageList", Some(_)) if url == expected.chapter_url => Some(Reply::Result(
+                    json!([{"index": 0, "url": format!("{strict_base}{}", expected.page_path), "imageUrl": null}]),
+                )),
+                ("getPageList", Some(_)) => Some(Reply::Result(json!([]))),
+                _ => None,
+            }
+        }),
+        None,
+    );
+    let (code, stdout, stderr) = run(cli, strict_factory).await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
@@ -1948,6 +1980,67 @@ async fn a_package_qualified_queued_run_runs_a_partially_identified_job_by_its_r
 }
 
 #[tokio::test]
+async fn an_id_only_job_is_not_dispatched_when_a_namesake_listing_fails() {
+    let dir = test_dir("partial-id-incomplete-catalog");
+    let mut routes = HashMap::new();
+    routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
+    routes.insert("/page-0.bin".to_owned(), PNG.to_vec());
+    routes.insert("/page-1.bin".to_owned(), PNG.to_vec());
+    let (base, server) = image_server(routes, None).await;
+    let mut first = Spec::new(0, &base, true);
+    let second = Spec::new(1, &base, true);
+    first.source_id = second.source_id.clone();
+    let specs = vec![first, second.clone()];
+    seed(dir.path(), &specs);
+    let job_id = {
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_job_with_source(
+                &second.chapter_url,
+                &second.series_url,
+                &second.name,
+                Some(&second.source_id),
+                None,
+            )
+            .expect("queue the id-only job")
+    };
+    let failing_jar = specs[1].jar_path.clone();
+    let output = dir.path().join("out");
+    let (code, stdout, stderr) = run(
+        queue_run(dir.path(), &output),
+        factory(&base, specs, Some(failing_jar)),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, 1, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    let failed = data["details"]["failed"].as_array().expect("failed items");
+    assert_eq!(failed.len(), 1, "data: {data}");
+    assert_eq!(
+        failed[0]["message"],
+        format!("no source is available for {}", second.name),
+        "data: {data}"
+    );
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let recorded = store
+        .find_job(job_id)
+        .expect("read job")
+        .expect("job exists");
+    assert_eq!(recorded.state, "error", "job: {recorded:?}");
+    assert_eq!(
+        recorded.error.as_deref(),
+        Some(format!("no source is available for {}", second.name).as_str()),
+        "job: {recorded:?}"
+    );
+    assert_eq!(
+        recorded.source_id.as_deref(),
+        Some(second.source_id.as_str()),
+        "job: {recorded:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_package_qualified_queued_run_does_not_run_a_job_recorded_for_a_different_source() {
     let dir = test_dir("legacy-partial-qualified-mismatch");
     let mut routes = HashMap::new();
@@ -1961,7 +2054,7 @@ async fn a_package_qualified_queued_run_does_not_run_a_job_recorded_for_a_differ
     second.name = first.name.clone();
     let specs = vec![first.clone(), second.clone()];
     seed(dir.path(), &specs);
-    {
+    let job_id = {
         let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         store
             .insert_job_with_source(
@@ -1971,8 +2064,8 @@ async fn a_package_qualified_queued_run_does_not_run_a_job_recorded_for_a_differ
                 Some(&first.source_id),
                 None,
             )
-            .expect("queue the mismatched job");
-    }
+            .expect("queue the mismatched job")
+    };
     let output = dir.path().join("out");
     let mut cli = queue_run(dir.path(), &output);
     if let Command::Download { source, .. } = &mut cli.command {
@@ -1990,6 +2083,13 @@ async fn a_package_qualified_queued_run_does_not_run_a_job_recorded_for_a_differ
         "a job recorded for a different source must not run: {data}"
     );
     let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let seeded = store
+        .find_job(job_id)
+        .expect("read job")
+        .expect("job exists");
+    assert_eq!(seeded.state, "queued", "job: {seeded:?}");
+    assert_eq!(seeded.attempts, 0, "job: {seeded:?}");
+    assert_eq!(seeded.error, None, "job: {seeded:?}");
     let unfinished = store.find_unfinished_jobs().expect("unfinished jobs");
     assert_eq!(unfinished.len(), 1, "the mismatched job must stay queued");
     assert_eq!(unfinished[0].chapter_url, second.chapter_url);
@@ -2646,6 +2746,97 @@ fn shared_jar_factory(base: &str, specs: Vec<Spec>) -> SpawnTransport {
     )
 }
 
+fn two_jar_factory(base: &str, specs: Vec<Spec>) -> SpawnTransport {
+    let base = base.to_owned();
+    respond::responding_with(
+        Arc::new(move |method, message| {
+            let jar = message["params"]["jarPath"].as_str().unwrap_or_default();
+            let url = message["params"]["url"].as_str().unwrap_or_default();
+            let source_id = message["params"]["sourceId"].as_str().unwrap_or_default();
+            let for_url = specs
+                .iter()
+                .find(|spec| url == spec.series_url || url == spec.chapter_url);
+            let owned = for_url.is_some_and(|spec| spec.source_id == source_id);
+            match method {
+                "source.list" if jar.ends_with("shared.jar") => Some(Reply::Result(json!({
+                    "sources": specs.iter().map(|spec| json!({
+                        "id": spec.source_id, "name": spec.name, "language": "en"
+                    })).collect::<Vec<_>>()
+                }))),
+                "source.list" if jar.ends_with("other.jar") => Some(Reply::Result(json!({
+                    "sources": [{"id": specs[1].source_id, "name": specs[1].name, "language": "en"}]
+                }))),
+                "getMangaUpdate" | "getPageList" if !jar.ends_with("shared.jar") => {
+                    Some(Reply::Error {
+                        code: -32000,
+                        message: format!("chapter RPC used the wrong JAR: {jar}"),
+                    })
+                }
+                "getMangaUpdate" if owned => Some(Reply::Result(details(
+                    for_url.expect("owned source has a URL"),
+                ))),
+                "getMangaUpdate" => {
+                    let mut info = details(for_url.unwrap_or(&specs[0]));
+                    info["chapters"] = json!([]);
+                    Some(Reply::Result(info))
+                }
+                "getPageList" if owned && url == for_url.expect("owned source").chapter_url => {
+                    let spec = for_url.expect("owned source");
+                    Some(Reply::Result(
+                        json!([{"index": 0, "url": format!("{base}{}", spec.page_path), "imageUrl": null}]),
+                    ))
+                }
+                "getPageList" => Some(Reply::Result(json!([]))),
+                _ => None,
+            }
+        }),
+        None,
+    )
+}
+
+fn seed_two_jars(data_dir: &Path) -> String {
+    let shared = data_dir.join("shared.jar");
+    let other = data_dir.join("other.jar");
+    fs::write(&shared, b"fixture artifact").expect("write shared fixture artifact");
+    fs::write(&other, b"fixture artifact").expect("write other fixture artifact");
+    let mut store = Store::open(data_dir.join("zxcp.sqlite3")).expect("open database");
+    for (package, jar) in [
+        ("dev.example.shared", &shared),
+        ("dev.example.other", &other),
+    ] {
+        store
+            .insert_installed(&InstalledExtension {
+                package: package.to_owned(),
+                version_code: 106_001,
+                version_name: "1.6.1".to_owned(),
+                jar_path: jar.to_string_lossy().into_owned(),
+                signer_fingerprint: FINGERPRINT.to_owned(),
+                extension_lib: "1.6".to_owned(),
+                origin_index_url: None,
+            })
+            .expect("store installed extension");
+    }
+    let repository = Repository {
+        name: "Repository 1".to_owned(),
+        index_url: "https://repo.test/0/index.pb".to_owned(),
+        badge: String::new(),
+        website: String::new(),
+        signing_key: FINGERPRINT.to_owned(),
+    };
+    let extension = ExtensionRecord {
+        package: "dev.example.shared".to_owned(),
+        name: "Extension 1".to_owned(),
+        version_code: 106_001,
+        version_name: "1.6.1".to_owned(),
+        extension_lib: "1.6".to_owned(),
+        jar_url: Some("https://repo.test/0/extension.jar".to_owned()),
+    };
+    store
+        .add_repository_with_extensions(&repository, &[] as &[SourceRecord], &[extension])
+        .expect("store index extension");
+    shared.to_string_lossy().into_owned()
+}
+
 #[tokio::test]
 async fn a_jar_only_job_resolves_to_the_same_jar_source_named_on_the_job() {
     let dir = test_dir("jar-only-same-jar");
@@ -2663,7 +2854,7 @@ async fn a_jar_only_job_resolves_to_the_same_jar_source_named_on_the_job() {
     )
     .await;
     let specs: Vec<_> = (0..2).map(|index| Spec::new(index, &base, true)).collect();
-    let jar = seed_shared_jar(dir.path());
+    let jar = seed_two_jars(dir.path());
     let second = &specs[1];
     let job_id = {
         let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
@@ -2680,7 +2871,7 @@ async fn a_jar_only_job_resolves_to_the_same_jar_source_named_on_the_job() {
     let output = dir.path().join("out");
     let (code, stdout, stderr) = run(
         queue_run(dir.path(), &output),
-        shared_jar_factory(&base, specs.clone()),
+        two_jar_factory(&base, specs.clone()),
     )
     .await;
     server.abort();
@@ -2723,7 +2914,7 @@ async fn a_jar_only_job_named_for_two_same_jar_sources_stays_unresolved() {
     }
     let jar = seed_shared_jar(dir.path());
     let second = specs[1].clone();
-    {
+    let job_id = {
         let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         store
             .insert_job_with_source(
@@ -2733,8 +2924,8 @@ async fn a_jar_only_job_named_for_two_same_jar_sources_stays_unresolved() {
                 None,
                 Some(&jar),
             )
-            .expect("queue the ambiguous jar-only job");
-    }
+            .expect("queue the ambiguous jar-only job")
+    };
     let output = dir.path().join("out");
     let (code, stdout, stderr) = run(
         queue_run(dir.path(), &output),
@@ -2754,6 +2945,16 @@ async fn a_jar_only_job_named_for_two_same_jar_sources_stays_unresolved() {
         "data: {data}"
     );
     let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let recorded = store
+        .find_job(job_id)
+        .expect("read job")
+        .expect("job exists");
+    assert_eq!(recorded.state, "error", "job: {recorded:?}");
+    assert_eq!(
+        recorded.error.as_deref(),
+        Some("no source is available for Same Source"),
+        "job: {recorded:?}"
+    );
     let unfinished = store.find_unfinished_jobs().expect("unfinished jobs");
     assert_eq!(
         unfinished.len(),

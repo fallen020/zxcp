@@ -613,6 +613,56 @@ fn publishing_after_the_repository_is_repinned_is_refused() {
 }
 
 #[test]
+fn publication_with_a_signer_differing_from_the_pin_is_refused_without_rewriting_it() {
+    let dir = test_dir("publish-differing-signer");
+    let (url, server) = serve_once(b"signed artifact".to_vec());
+    let database = store_with(dir.path(), FINGERPRINT, Some(url));
+    let pending = match install::prepare(dir.path(), &database, "dev.example.alpha")
+        .expect("stage artifact")
+    {
+        Preparation::Install(pending) => pending,
+        Preparation::AlreadyInstalled(_) => panic!("first install was a no-op"),
+    };
+    let final_path = pending.final_path.clone();
+    let index_url = repository(FINGERPRINT).index_url;
+
+    let error = install::finish(&database, pending, OTHER_FINGERPRINT)
+        .expect_err("publication under a differing signer is refused");
+    server.join().expect("server thread");
+
+    assert!(
+        matches!(&error, zxcp_ext::Error::FingerprintChanged { pinned, actual }
+            if pinned == FINGERPRINT && actual == OTHER_FINGERPRINT),
+        "{error:?}"
+    );
+    let store = Store::open(&database).expect("reopen database");
+    assert_eq!(
+        store
+            .find_repository(&index_url)
+            .expect("find repository")
+            .expect("repository exists")
+            .signing_key,
+        FINGERPRINT,
+        "publication rewrote the repository pin"
+    );
+    assert!(
+        store
+            .find_installed("dev.example.alpha")
+            .expect("find row")
+            .is_none(),
+        "a row was recorded under a differing signer"
+    );
+    assert!(
+        !final_path.exists(),
+        "artifact was published under a differing signer"
+    );
+    assert!(
+        staging_is_empty(dir.path()),
+        "staging file survived the refused publication"
+    );
+}
+
+#[test]
 fn an_update_prepared_after_a_repository_repin_cannot_downgrade_the_pin() {
     let dir = test_dir("update-after-repin");
     let database = store_with(dir.path(), FINGERPRINT, None);

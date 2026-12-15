@@ -764,3 +764,85 @@ async fn command_probe_runs_java_with_version_flag() {
 
     assert_eq!(java_major_version(&output), Some(21));
 }
+
+#[cfg(unix)]
+async fn assert_grandchild_dead(pid_path: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let pid = std::fs::read_to_string(pid_path)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        if let Some(pid) = pid
+            && grandchild_is_dead(pid).await
+        {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            if let Some(pid) = pid {
+                let _ = tokio::process::Command::new("kill")
+                    .arg("-KILL")
+                    .arg(pid.to_string())
+                    .status()
+                    .await;
+            }
+            panic!("wrapper grandchild survived the probe");
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+#[cfg(unix)]
+fn write_exiting_wrapper(directory: &TempDir, exit_code: i32) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = directory.path().join("java");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ndir=$(dirname \"$0\")\nsleep 30 >/dev/null 2>&1 &\nprintf '%s' \"$!\" > \"$dir/grandchild.pid\"\necho 'openjdk version \"21.0.13\"' >&2\nexit {exit_code}\n"
+        ),
+    )
+    .expect("write fake java wrapper");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake java wrapper executable");
+    script
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_probe_kills_a_redirected_helper_left_by_an_exiting_wrapper() {
+    let _guard = PROBE_TEST_LOCK.lock().await;
+
+    let directory = TempDir::new().expect("script directory");
+    let pid_path = directory.path().join("grandchild.pid");
+    let script = write_exiting_wrapper(&directory, 0);
+
+    let output = zxcp_bridge::CommandProbe::default()
+        .version(&script)
+        .await
+        .expect("a valid version from an exiting wrapper is accepted");
+
+    assert_eq!(java_major_version(&output), Some(21));
+    assert_grandchild_dead(&pid_path).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_probe_kills_a_redirected_helper_left_by_a_failing_wrapper() {
+    let _guard = PROBE_TEST_LOCK.lock().await;
+
+    let directory = TempDir::new().expect("script directory");
+    let pid_path = directory.path().join("grandchild.pid");
+    let script = write_exiting_wrapper(&directory, 1);
+
+    let error = zxcp_bridge::CommandProbe::default()
+        .version(&script)
+        .await
+        .expect_err("a failing wrapper reports its exit");
+
+    assert!(
+        matches!(error, JavaError::ProbeFailed { .. }),
+        "error: {error}"
+    );
+    assert_grandchild_dead(&pid_path).await;
+}

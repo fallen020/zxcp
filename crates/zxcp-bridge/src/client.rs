@@ -1837,11 +1837,11 @@ mod tests {
                 .request_with_id(42, "slow.request", json!({}))
                 .await
         });
-        let frame = lines
-            .next_line()
+        let frame = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
             .await
-            .expect("first frame read")
-            .expect("first frame present");
+            .expect("request 42 first frame settled instead of hanging")
+            .expect("request 42 first frame read")
+            .expect("request 42 first frame present");
         assert_eq!(
             serde_json::from_str::<Value>(&frame).expect("first frame json")["id"],
             json!(42)

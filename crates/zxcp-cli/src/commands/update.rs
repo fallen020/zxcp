@@ -305,7 +305,13 @@ pub(crate) async fn run_ext_update(
     {
         Ok(Ok(targets)) => targets,
         Ok(Err(error)) => {
-            return failure_for_ext_error(&error).report(stdout, stderr, &error.to_string(), json);
+            let message = error.to_string();
+            let message = if json {
+                message
+            } else {
+                escape_terminal(&message)
+            };
+            return failure_for_ext_error(&error).report(stdout, stderr, &message, json);
         }
         Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
     };

@@ -592,9 +592,9 @@ fn write_staging_owner(staging: &Path, request: &ChapterRequest) -> Result<(), S
 
 /// Restore displaced `.owner` before ownership decision; a crashed reclaim must not look unowned.
 /// Without this, staged pages in that container would be abandoned for fresh staging.
-fn restore_displaced_owner(container: &Path) {
+fn restore_displaced_owner(container: &Path) -> Result<(), String> {
     let Ok(entries) = fs::read_dir(container) else {
-        return;
+        return Ok(());
     };
     let mut displaced: Vec<PathBuf> = entries
         .flatten()
@@ -608,8 +608,9 @@ fn restore_displaced_owner(container: &Path) {
         .collect();
     displaced.sort();
     for temporary in displaced {
-        restore_reclaimed_owner(container, &temporary);
+        restore_reclaimed_owner(container, &temporary)?;
     }
+    Ok(())
 }
 
 fn prepare_paths(request: &ChapterRequest, padding_width: usize) -> Result<Paths, String> {
@@ -641,7 +642,7 @@ fn prepare_paths(request: &ChapterRequest, padding_width: usize) -> Result<Paths
             } else {
                 candidate.clone()
             };
-            restore_displaced_owner(&owner_container);
+            restore_displaced_owner(&owner_container)?;
             // An attempt directory supplied directly is normalized back to
             // its chapter container, which stays the recorded staging path;
             // the attempt binding itself is redone after the claim.
@@ -772,9 +773,23 @@ fn scan_staging_container(staging: &Path) -> Result<Option<ContainerScan>, Strin
 
 /// Hard link restores `.owner` only if absent; a recreated owner stands, temp drops.
 /// This keeps a rerun that bound while the owner was aside from losing its owner file.
-fn restore_reclaimed_owner(staging: &Path, temporary: &Path) {
-    let _ = fs::hard_link(temporary, staging.join(".owner"));
-    let _ = fs::remove_file(temporary);
+fn restore_reclaimed_owner(staging: &Path, temporary: &Path) -> Result<(), String> {
+    match fs::hard_link(temporary, staging.join(".owner")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot restore staging owner {}: {error}",
+                temporary.display()
+            ));
+        }
+    }
+    fs::remove_file(temporary).map_err(|error| {
+        format!(
+            "cannot remove displaced staging owner {}: {error}",
+            temporary.display()
+        )
+    })
 }
 
 /// Never unlink shared `.owner` on scan alone: rename aside, rescan, restore if a rerun bound.
@@ -790,7 +805,7 @@ fn reclaim_staging_container(staging: &Path) -> Result<(), String> {
     };
     if occupied {
         if !has_owner && let Some(temporary) = reclaim_temp {
-            restore_reclaimed_owner(staging, &temporary);
+            restore_reclaimed_owner(staging, &temporary)?;
         }
         return Ok(());
     }
@@ -823,14 +838,14 @@ fn reclaim_staging_container(staging: &Path) -> Result<(), String> {
             return Ok(());
         };
         if occupied || has_owner {
-            restore_reclaimed_owner(staging, temporary);
+            restore_reclaimed_owner(staging, temporary)?;
             return Ok(());
         }
         match fs::remove_file(temporary) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                restore_reclaimed_owner(staging, temporary);
+                restore_reclaimed_owner(staging, temporary)?;
                 return Err(error.to_string());
             }
         }
@@ -2676,6 +2691,56 @@ mod tests {
             "displaced owner was not restored for the live attempt"
         );
         assert!(!temporary.exists(), "reclaim temporary was left behind");
+    }
+
+    #[test]
+    fn reclaiming_an_unrestorable_displaced_owner_fails_and_keeps_the_temporary() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let staging = root.path().join(".staging");
+        let attempt = staging.join(".staging-attempt");
+        fs::create_dir_all(&attempt).expect("create attempt directory");
+        fs::write(attempt.join("001.png"), b"page").expect("write staged page");
+        let temporary = staging.join(".owner.reclaiming-999999-0");
+        fs::create_dir(&temporary).expect("create displaced owner directory");
+
+        let result = super::reclaim_staging_container(&staging);
+
+        assert!(
+            result.is_err(),
+            "unrestorable owner was treated as reclaimed"
+        );
+        assert!(
+            temporary.is_dir(),
+            "displaced owner temporary was deleted despite the failed restore"
+        );
+        assert!(
+            !staging.join(".owner").exists(),
+            "owner file appeared from a failed restore"
+        );
+    }
+
+    #[test]
+    fn preparation_refuses_fresh_staging_when_the_displaced_owner_cannot_be_restored() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let container = root.path().join(".staging");
+        let attempt = container.join(".staging-attempt");
+        fs::create_dir_all(&attempt).expect("create attempt directory");
+        fs::write(attempt.join("001.png"), b"page").expect("write staged page");
+        let temporary = container.join(".owner.reclaiming-999999-0");
+        fs::create_dir(&temporary).expect("create displaced owner directory");
+        let mut chapter = request(root.path());
+        chapter.resume_staging = Some(container.clone());
+
+        let result = super::prepare_paths(&chapter, 3);
+
+        assert!(
+            result.is_err(),
+            "preparation allocated fresh staging after a failed owner restore"
+        );
+        assert!(
+            temporary.is_dir(),
+            "displaced owner temporary was deleted despite the failed restore"
+        );
     }
 
     #[test]

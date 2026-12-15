@@ -518,7 +518,7 @@ const TASKKILL_TIMEOUT: Duration = Duration::from_secs(2);
 /// its id while members remain, so signalling it still reaches them;
 /// on Windows `taskkill` against an exited pid fails. Returns
 /// `false` when no tree could be signalled.
-async fn kill_tree_by_pid(pid: u32) -> bool {
+pub(crate) async fn kill_tree_by_pid(pid: u32) -> bool {
     #[cfg(unix)]
     let signalled = kill_process_group(pid);
     #[cfg(windows)]
@@ -663,8 +663,14 @@ async fn wait_for_child_exit(child: &mut Child, grace: Duration) -> bool {
 /// the bound expires unconfirmed, the directory is kept and a warning
 /// logged, rather than removed under a child that may still recreate
 /// it. Runs as its own task so shutdown does not wait on it directly.
-async fn reap_and_remove(mut child: Child, jar_dir: PathBuf, grace: Duration) {
+async fn reap_and_remove(
+    mut child: Child,
+    jar_dir: PathBuf,
+    grace: Duration,
+    child_group: Option<ChildGroupGuard>,
+) {
     if wait_for_child_exit(&mut child, grace).await {
+        drop(child_group);
         let _ = tokio::task::spawn_blocking(move || {
             let _ = fs::remove_dir_all(&jar_dir);
         })
@@ -890,10 +896,10 @@ impl Drop for ChildTransport {
             Ok(handle) => {
                 let grace = self.grace;
                 let task = handle.spawn(async move {
-                    let _child_group = child_group;
                     match jar_dir {
-                        Some(dir) => reap_and_remove(child, dir, grace).await,
+                        Some(dir) => reap_and_remove(child, dir, grace, child_group).await,
                         None => {
+                            let _child_group = child_group;
                             let mut child = child;
                             let _ = wait_for_child_exit(&mut child, grace).await;
                         }
@@ -910,7 +916,7 @@ impl Drop for ChildTransport {
                 let spawned = std::thread::Builder::new()
                     .name("zxcp-bridge-reap".to_owned())
                     .spawn(move || {
-                        let _child_group = child_group;
+                        let child_group = child_group;
                         // Poll against one deadline, re-sending the kill
                         // after every non-exit poll; remove only on a
                         // confirmed exit, otherwise keep the directory.
@@ -933,6 +939,7 @@ impl Drop for ChildTransport {
                             }
                         };
                         if confirmed {
+                            drop(child_group);
                             if let Some(dir) = jar_dir {
                                 let _ = fs::remove_dir_all(dir);
                             }
@@ -1278,10 +1285,6 @@ mod tests {
                 }
                 tokio::task::yield_now().await;
             }
-            assert!(
-                child_group_registered(child_pid),
-                "looping child group was unregistered while its owner still held it"
-            );
             drop(transport);
             child_pid
         });
@@ -1298,6 +1301,70 @@ mod tests {
             !dir_path.exists(),
             "jar directory survived interrupt plus reaps"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_child_groups_reaches_a_grandchild_of_a_registered_child() {
+        let _guard = reap_test_guard();
+        let directory = tempfile::TempDir::new().expect("jar directory");
+        let dir_path = directory.path().to_path_buf();
+        std::fs::write(dir_path.join("bridge.jar"), b"jar").expect("write jar file");
+        let pid_parent = tempfile::TempDir::new().expect("pid directory");
+        let pid_path = pid_parent.path().join("grandchild.pid");
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let transport_dir = dir_path.clone();
+        let leader_pid = runtime.block_on(async move {
+            let mut command = Command::new("sh");
+            command.process_group(0);
+            let mut child = command
+                .arg("-c")
+                .arg("sleep 30 & printf '%s' \"$!\" > \"$1\"; wait")
+                .arg("group-leader")
+                .arg(&pid_path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn group leader");
+            let leader_pid = child.id().expect("group leader pid");
+            let grandchild_pid = wait_for_grandchild_pid(&pid_path).await;
+            let stdin = child.stdin.take().expect("child stdin");
+            let stdout = child.stdout.take().expect("child stdout");
+            let stderr = child.stderr.take().expect("child stderr");
+            let transport = ChildTransport::new(
+                child,
+                stdin,
+                stdout,
+                drain_stderr(stderr),
+                transport_dir,
+                Duration::from_millis(200),
+            );
+            assert!(
+                child_group_registered(leader_pid),
+                "group leader was not registered before the interrupt signal"
+            );
+            terminate_child_groups();
+            if !wait_for_grandchild_death(grandchild_pid).await {
+                kill_grandchild(grandchild_pid).await;
+                panic!("grandchild survived terminate_child_groups");
+            }
+            drop(transport);
+            leader_pid
+        });
+        runtime.block_on(wait_for_reaps());
+        assert!(
+            !child_group_registered(leader_pid),
+            "group stayed registered after its reap finished"
+        );
+        assert!(!dir_path.exists(), "jar directory survived awaited reaps");
+        runtime.shutdown_timeout(Duration::from_secs(10));
     }
 
     #[cfg(unix)]
@@ -1765,7 +1832,7 @@ mod tests {
             .spawn()
             .expect("spawn fast child");
 
-        reap_and_remove(child, dir_path.clone(), Duration::from_secs(5)).await;
+        reap_and_remove(child, dir_path.clone(), Duration::from_secs(5), None).await;
 
         assert!(!dir_path.exists());
     }
@@ -1783,7 +1850,7 @@ mod tests {
             .expect("spawn hung child");
 
         let started = std::time::Instant::now();
-        reap_and_remove(child, dir_path.clone(), Duration::from_millis(100)).await;
+        reap_and_remove(child, dir_path.clone(), Duration::from_millis(100), None).await;
 
         assert!(!dir_path.exists());
         assert!(
@@ -1811,7 +1878,7 @@ mod tests {
             .spawn()
             .expect("spawn hung child");
 
-        reap_and_remove(child, dir_path.clone(), Duration::ZERO).await;
+        reap_and_remove(child, dir_path.clone(), Duration::ZERO, None).await;
 
         assert!(
             dir_path.exists(),
@@ -1897,7 +1964,7 @@ mod tests {
 
         // The pid file is written after the fork, so reap starts after the fork.
         let grandchild_pid = wait_for_grandchild_pid(&pid_path).await;
-        reap_and_remove(child, dir_path.clone(), Duration::from_secs(5)).await;
+        reap_and_remove(child, dir_path.clone(), Duration::from_secs(5), None).await;
         let grandchild_dead = wait_for_grandchild_death(grandchild_pid).await;
         if !grandchild_dead {
             kill_grandchild(grandchild_pid).await;

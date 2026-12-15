@@ -376,14 +376,6 @@ pub fn select_signer(pinned: &str, digests: &[String]) -> Result<String> {
 
 /// Publishes a verified artifact and records its metadata.
 ///
-/// Publication is recoverable after process death: an intent marker and a
-/// backup of the previous artifact make the move, the row write, and the
-/// trust pin one reconcilable sequence, and failed publication discards
-/// staging bytes. On success unfinished queued jobs are pointed at the
-/// new artifact, and the previous version's artifact is removed on a
-/// best-effort basis. A differing fingerprint confirms the new pin only
-/// after the caller obtained explicit confirmation for the signer change.
-///
 /// # Errors
 ///
 /// Returns [`Error::InstallIo`] when the move fails, [`Error::Database`] when a statement fails,
@@ -599,7 +591,7 @@ struct PublishFailure {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "publication is one backup, marker, rename, insert and trust-pin sequence"
+    reason = "publication is one backup, marker, rename and insert sequence"
 )]
 fn publish_locked(
     store: &Store,
@@ -701,7 +693,7 @@ fn publish_locked(
     }
     // An update must not rewrite the shared repository pin: refuse a signer
     // differing from the pin under this lock, before any write.
-    if expected.is_some() && fingerprint != current_repository.signing_key {
+    if fingerprint != current_repository.signing_key {
         return Err(fail(
             Error::FingerprintChanged {
                 pinned: current_repository.signing_key.clone(),
@@ -761,9 +753,6 @@ fn publish_locked(
         intended: installed.clone(),
         backup_path: backup_path.clone(),
         previous: previous.clone(),
-        index_url: pending.repository.index_url.clone(),
-        expected_pin: pending.repository.signing_key.clone(),
-        pin_change_approved: expected.is_none() && fingerprint != current_repository.signing_key,
     };
     if let Err(error) = write_publish_marker(&marker_path, &intent) {
         return Err(fail(
@@ -803,35 +792,6 @@ fn publish_locked(
             effective_path.clone(),
             true,
         ));
-    }
-    if pending.repository.signing_key != fingerprint {
-        match store.confirm_signing_key_if_expected(
-            &pending.repository.index_url,
-            &pending.repository.signing_key,
-            fingerprint,
-        ) {
-            Ok(()) => {}
-            Err(error @ (Error::FingerprintChanged { .. } | Error::RepositoryNotFound { .. })) => {
-                return Err(fail(
-                    error,
-                    PublishPhase::Row,
-                    previous_backup,
-                    effective_path.clone(),
-                    true,
-                ));
-            }
-            Err(error) => {
-                return Err(Box::new(PublishFailure {
-                    error,
-                    phase: PublishPhase::Row,
-                    leave_intent: true,
-                    previous_backup,
-                    marker_path,
-                    artifact_path: effective_path,
-                    artifact_published: true,
-                }));
-            }
-        }
     }
     Ok(LockedPublish {
         outcome: outcome(&installed, false),
@@ -923,9 +883,6 @@ struct PublishIntent {
     intended: InstalledExtension,
     backup_path: Option<PathBuf>,
     previous: Option<InstalledExtension>,
-    index_url: String,
-    expected_pin: String,
-    pin_change_approved: bool,
 }
 
 fn publish_marker_path(final_path: &Path) -> PathBuf {
@@ -976,8 +933,6 @@ fn write_publish_marker(marker_path: &Path, intent: &PublishIntent) -> Result<()
         &intent.intended.jar_path,
         &intent.intended.signer_fingerprint,
         &intent.intended.extension_lib,
-        &intent.index_url,
-        &intent.expected_pin,
         &backup_text,
         &previous.package,
         &previous.version_name,
@@ -996,7 +951,7 @@ fn write_publish_marker(marker_path: &Path, intent: &PublishIntent) -> Result<()
         create_dir(parent)?;
     }
     let text = format!(
-        "package={}\nversion_code={}\nversion_name={}\njar_path={}\nsigner_fingerprint={}\nextension_lib={}\norigin_index_url={}\nbackup_path={}\nprevious_present={}\nprevious_version_code={}\nprevious_version_name={}\nprevious_jar_path={}\nprevious_signer_fingerprint={}\nprevious_extension_lib={}\nprevious_origin_index_url={}\nrepository_index_url={}\nrepository_signing_key={}\npin_change_approved={}\n",
+        "package={}\nversion_code={}\nversion_name={}\njar_path={}\nsigner_fingerprint={}\nextension_lib={}\norigin_index_url={}\nbackup_path={}\nprevious_present={}\nprevious_version_code={}\nprevious_version_name={}\nprevious_jar_path={}\nprevious_signer_fingerprint={}\nprevious_extension_lib={}\nprevious_origin_index_url={}\n",
         intent.intended.package,
         intent.intended.version_code,
         intent.intended.version_name,
@@ -1012,9 +967,6 @@ fn write_publish_marker(marker_path: &Path, intent: &PublishIntent) -> Result<()
         previous.signer_fingerprint,
         previous.extension_lib,
         previous.origin_index_url.as_deref().unwrap_or(""),
-        intent.index_url,
-        intent.expected_pin,
-        intent.pin_change_approved,
     );
     fs::write(marker_path, text).map_err(|error| io_error(&error))?;
     sync_file(marker_path).map_err(|error| io_error(&error))?;
@@ -1067,10 +1019,6 @@ fn read_publish_marker(marker_path: &Path) -> Option<PublishIntent> {
             Some(path) => Some(PathBuf::from(path)),
         },
         previous,
-        index_url: value("repository_index_url")?.to_owned(),
-        expected_pin: value("repository_signing_key")?.to_owned(),
-        // No approval record on an older marker: never confirm a pin from it.
-        pin_change_approved: value("pin_change_approved") == Some("true"),
         intended,
     })
 }
@@ -1139,7 +1087,6 @@ fn reconcile_intent(store: &Store, intent: &PublishIntent) -> Result<()> {
         }
         // The intended row is durable, so publication committed before the
         // marker could be discarded; a surviving marker never rolls it back.
-        let _ = confirm_intent_pin(store, intent)?;
         return Ok(());
     }
     // A marker owns only the transition it recorded: the intended row, or the
@@ -1166,35 +1113,6 @@ fn reconcile_intent(store: &Store, intent: &PublishIntent) -> Result<()> {
         )?;
     }
     Ok(())
-}
-
-fn confirm_intent_pin(store: &Store, intent: &PublishIntent) -> Result<bool> {
-    let Some(repository) = store.find_repository(&intent.index_url)? else {
-        return Ok(false);
-    };
-    if intent.expected_pin == intent.intended.signer_fingerprint {
-        return Ok(repository.signing_key == intent.expected_pin);
-    }
-    if repository.signing_key == intent.intended.signer_fingerprint {
-        return Ok(true);
-    }
-    if repository.signing_key != intent.expected_pin {
-        return Ok(false);
-    }
-    // Only a recorded approved pin change may complete here; the committed
-    // row is kept either way and never rolled back by this result.
-    if !intent.pin_change_approved {
-        return Ok(false);
-    }
-    match store.confirm_signing_key_if_expected(
-        &intent.index_url,
-        &intent.expected_pin,
-        &intent.intended.signer_fingerprint,
-    ) {
-        Ok(()) => Ok(true),
-        Err(Error::FingerprintChanged { .. } | Error::RepositoryNotFound { .. }) => Ok(false),
-        Err(error) => Err(error),
-    }
 }
 
 /// Removes the installed extension matching `expected`, its artifacts, and its row.
@@ -1437,7 +1355,7 @@ struct RemovalIntent {
 }
 
 fn removal_marker_path(artifact: &Path) -> PathBuf {
-    marker_path_next_to(artifact, ".remove")
+    marker_path_next_to(artifact, &format!("-{}.remove", unique_id()))
 }
 
 fn write_removal_marker(marker_path: &Path, intent: &RemovalIntent) -> Result<()> {
@@ -1845,9 +1763,6 @@ mod tests {
             intended,
             backup_path: Some(backup.clone()),
             previous: Some(previous),
-            index_url: repository(FINGERPRINT).index_url,
-            expected_pin: FINGERPRINT.to_owned(),
-            pin_change_approved: false,
         };
         let marker = publish_marker_path(&new_path);
         write_publish_marker(&marker, &intent).expect("write publish marker");
@@ -1929,9 +1844,6 @@ mod tests {
             intended: intended.clone(),
             backup_path: Some(backup.clone()),
             previous: Some(previous),
-            index_url: repository(FINGERPRINT).index_url,
-            expected_pin: FINGERPRINT.to_owned(),
-            pin_change_approved: false,
         };
         let marker = publish_marker_path(&final_path);
         write_publish_marker(&marker, &intent).expect("write publish marker");
@@ -1994,9 +1906,6 @@ mod tests {
             intended,
             backup_path: None,
             previous: Some(previous),
-            index_url: repository(FINGERPRINT).index_url,
-            expected_pin: FINGERPRINT.to_owned(),
-            pin_change_approved: false,
         };
         let marker = publish_marker_path(&final_path);
         write_publish_marker(&marker, &intent).expect("write publish marker");
@@ -2155,9 +2064,6 @@ mod tests {
             intended,
             backup_path: Some(extensions.join("alpha.jar.backup-gone")),
             previous: Some(previous.clone()),
-            index_url: repository(FINGERPRINT).index_url,
-            expected_pin: FINGERPRINT.to_owned(),
-            pin_change_approved: false,
         };
         let marker = publish_marker_path(&final_path);
         write_publish_marker(&marker, &intent).expect("write publish marker");
@@ -2204,13 +2110,7 @@ mod tests {
         }
         let backup = extensions.join("alpha.jar.backup-3333");
         fs::write(&backup, b"v1 artifact").expect("write stale backup artifact");
-        let marker = write_intent(
-            &final_path,
-            &intended,
-            Some(&backup),
-            &previous,
-            FINGERPRINT,
-        );
+        let marker = write_intent(&final_path, &intended, Some(&backup), &previous);
         let store = Store::open(&database).expect("open database");
 
         recover(dir.path(), &store).expect("reconcile publish marker");
@@ -2237,10 +2137,23 @@ mod tests {
             publish_marker_path(jar),
             Path::new("/data/extensions/alpha.jar.publish")
         );
-        assert_eq!(
-            removal_marker_path(jar),
-            Path::new("/data/extensions/alpha.jar.remove")
+        let first_removal = removal_marker_path(jar);
+        let second_removal = removal_marker_path(jar);
+        assert_ne!(
+            first_removal, second_removal,
+            "two removals of one artifact must not share a marker pathname"
         );
+        for marker in [&first_removal, &second_removal] {
+            assert_eq!(marker.parent(), Some(Path::new("/data/extensions")));
+            let name = marker
+                .file_name()
+                .expect("marker file name")
+                .to_string_lossy();
+            assert!(
+                name.starts_with("alpha.jar-") && name.ends_with(".remove"),
+                "removal marker name: {name}"
+            );
+        }
         assert_eq!(
             publish_marker_path(Path::new("alpha.jar")),
             Path::new("alpha.jar.publish")
@@ -2281,9 +2194,6 @@ mod tests {
             intended,
             backup_path: Some(backup.clone()),
             previous: Some(previous.clone()),
-            index_url: repository(FINGERPRINT).index_url,
-            expected_pin: FINGERPRINT.to_owned(),
-            pin_change_approved: false,
         };
         write_publish_marker(&marker, &intent).expect("write publish marker");
 
@@ -2294,9 +2204,15 @@ mod tests {
         );
         let doubled = extensions.join(format!("{}.publish", final_path.display()));
         assert!(!doubled.exists(), "marker landed under the doubled path");
-        assert_eq!(
-            removal_marker_path(&final_path),
-            extensions.join("alpha.jar.remove")
+        let removal_marker = removal_marker_path(&final_path);
+        assert_eq!(removal_marker.parent(), Some(extensions.as_path()));
+        let removal_name = removal_marker
+            .file_name()
+            .expect("removal marker file name")
+            .to_string_lossy();
+        assert!(
+            removal_name.starts_with("alpha.jar-") && removal_name.ends_with(".remove"),
+            "removal marker is not next to the relative JAR: {removal_name}"
         );
 
         let store = Store::open(&database).expect("open database");
@@ -2367,16 +2283,12 @@ mod tests {
         intended: &InstalledExtension,
         backup: Option<&Path>,
         previous: &InstalledExtension,
-        expected_pin: &str,
     ) -> PathBuf {
         let marker = publish_marker_path(final_path);
         let intent = PublishIntent {
             intended: intended.clone(),
             backup_path: backup.map(Path::to_path_buf),
             previous: Some(previous.clone()),
-            index_url: repository(FINGERPRINT).index_url,
-            expected_pin: expected_pin.to_owned(),
-            pin_change_approved: false,
         };
         write_publish_marker(&marker, &intent).expect("write publish marker");
         marker
@@ -2391,13 +2303,7 @@ mod tests {
         let backup = final_path.with_extension("jar.backup-4242");
         fs::copy(&final_path, &backup).expect("copy previous artifact to backup");
         let intended = row("1.6.2", FINGERPRINT, &final_path);
-        let marker = write_intent(
-            &final_path,
-            &intended,
-            Some(&backup),
-            &previous,
-            FINGERPRINT,
-        );
+        let marker = write_intent(&final_path, &intended, Some(&backup), &previous);
         fs::rename(&pending.staging_path, &final_path).expect("publish new bytes");
 
         let restarted = prepare(dir.path(), &database, "dev.example.alpha").expect("restart");
@@ -2428,13 +2334,7 @@ mod tests {
         let backup = final_path.with_extension("jar.backup-4242");
         fs::copy(&final_path, &backup).expect("copy previous artifact to backup");
         let intended = row("1.6.2", FINGERPRINT, &final_path);
-        let marker = write_intent(
-            &final_path,
-            &intended,
-            Some(&backup),
-            &previous,
-            FINGERPRINT,
-        );
+        let marker = write_intent(&final_path, &intended, Some(&backup), &previous);
         fs::rename(&pending.staging_path, &final_path).expect("publish new bytes");
 
         // A listing command opens the store directly; no prepare runs first.
@@ -2590,7 +2490,7 @@ mod tests {
         fs::write(&generation_path, b"new artifact").expect("write uncommitted generation");
         let mut intended = row("1.6.2", FINGERPRINT, &generation_path);
         intended.version_code = 106_002;
-        let marker = write_intent(&final_path, &intended, None, &previous, FINGERPRINT);
+        let marker = write_intent(&final_path, &intended, None, &previous);
 
         let store = Store::open(&database).expect("open database for listing");
         let listed = store
@@ -2621,13 +2521,7 @@ mod tests {
         let backup = final_path.with_extension("jar.backup-6464");
         fs::copy(&final_path, &backup).expect("copy previous artifact to backup");
         let intended = row("1.6.2", FINGERPRINT, &final_path);
-        let marker = write_intent(
-            &final_path,
-            &intended,
-            Some(&backup),
-            &previous,
-            FINGERPRINT,
-        );
+        let marker = write_intent(&final_path, &intended, Some(&backup), &previous);
         fs::rename(&pending.staging_path, &final_path).expect("publish new bytes");
         let orphan = dir.path().join("extensions/orphan.jar.backup-777");
         fs::write(&orphan, b"orphaned artifact").expect("write orphaned aged backup");
@@ -2665,7 +2559,7 @@ mod tests {
     }
 
     #[test]
-    fn an_interrupted_approved_install_after_the_row_write_confirms_the_pin_on_recovery() {
+    fn an_interrupted_install_after_the_row_write_does_not_reapply_the_pin_on_recovery() {
         let dir = tempfile::tempdir().expect("temporary directory");
         let final_path = dir.path().join("extensions/alpha.jar");
         let (database, previous) = seeded_previous(dir.path(), &final_path);
@@ -2684,9 +2578,6 @@ mod tests {
             intended: intended.clone(),
             backup_path: Some(backup.clone()),
             previous: Some(previous),
-            index_url: repository(FINGERPRINT).index_url,
-            expected_pin: FINGERPRINT.to_owned(),
-            pin_change_approved: true,
         };
         let marker = publish_marker_path(&final_path);
         write_publish_marker(&marker, &intent).expect("write publish marker");
@@ -2708,8 +2599,8 @@ mod tests {
                 .expect("find repository")
                 .expect("repository exists")
                 .signing_key,
-            OTHER_FINGERPRINT,
-            "trust pin was not confirmed during recovery"
+            FINGERPRINT,
+            "marker replay rewrote the repository trust pin"
         );
     }
 
@@ -2728,13 +2619,7 @@ mod tests {
             .expect("reopen database")
             .insert_installed(&intended)
             .expect("insert intended row");
-        let marker = write_intent(
-            &final_path,
-            &intended,
-            Some(&backup),
-            &previous,
-            FINGERPRINT,
-        );
+        let marker = write_intent(&final_path, &intended, Some(&backup), &previous);
         fs::rename(&pending.staging_path, &final_path).expect("publish new bytes");
 
         let restarted = prepare(dir.path(), &database, "dev.example.alpha").expect("restart");
@@ -2787,13 +2672,7 @@ mod tests {
                 .insert_installed(&intended)
                 .expect("insert intended row");
         }
-        let marker = write_intent(
-            &final_path,
-            &intended,
-            Some(&backup),
-            &previous,
-            FINGERPRINT,
-        );
+        let marker = write_intent(&final_path, &intended, Some(&backup), &previous);
         fs::rename(&pending.staging_path, &final_path).expect("publish new bytes");
         (
             dir, database, final_path, marker, backup, previous, intended,
@@ -3009,9 +2888,6 @@ mod tests {
             intended: intended.clone(),
             backup_path: None,
             previous: None,
-            index_url: repository(FINGERPRINT).index_url,
-            expected_pin: FINGERPRINT.to_owned(),
-            pin_change_approved: false,
         };
         let marker = publish_marker_path(&final_path);
         write_publish_marker(&marker, &intent).expect("write publish marker");
@@ -3051,13 +2927,7 @@ mod tests {
         let backup = final_path.with_extension("jar.backup-5151");
         fs::copy(&final_path, &backup).expect("copy previous artifact to backup");
         let intended = row("1.6.2", FINGERPRINT, &final_path);
-        let marker = write_intent(
-            &final_path,
-            &intended,
-            Some(&backup),
-            &previous,
-            FINGERPRINT,
-        );
+        let marker = write_intent(&final_path, &intended, Some(&backup), &previous);
         fs::remove_file(&final_path).expect("remove destination");
 
         let restarted = prepare(dir.path(), &database, "dev.example.alpha").expect("restart");
@@ -4060,8 +3930,7 @@ mod tests {
     fn opening_the_store_restores_artifacts_after_a_crash_before_the_removal_commits() {
         // Store open must replay the removal marker, not wait for preparation.
         let dir = tempfile::tempdir().expect("temporary directory");
-        let (database, v1_path, backup) = crash_mid_removal(&dir, false);
-        let marker = removal_marker_path(&v1_path);
+        let (database, v1_path, backup, marker) = crash_mid_removal(&dir, false);
 
         let store = Store::open(&database).expect("reopen database");
 
@@ -4126,11 +3995,12 @@ mod tests {
     fn crash_mid_removal(
         dir: &tempfile::TempDir,
         row_committed: bool,
-    ) -> (PathBuf, PathBuf, PathBuf) {
+    ) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
         let name = artifact_name("dev.example.alpha");
         let extensions = dir.path().join("extensions");
         let v1_path = extensions.join(format!("{name}-106001.jar"));
         let (database, previous) = seeded_previous(dir.path(), &v1_path);
+        let store = row_committed.then(|| Store::open(&database).expect("open database"));
         let backup = v1_path.with_extension("jar.backup-42");
         fs::rename(&v1_path, &backup).expect("rename artifact aside");
         let marker = removal_marker_path(&v1_path);
@@ -4142,20 +4012,18 @@ mod tests {
             },
         )
         .expect("write removal marker");
-        if row_committed {
-            let store = Store::open(&database).expect("open database");
+        if let Some(store) = store {
             store
                 .remove_installed(&previous.package)
                 .expect("commit the row delete");
         }
-        (database, v1_path, backup)
+        (database, v1_path, backup, marker)
     }
 
     #[test]
     fn recovery_restores_artifacts_after_a_crash_before_the_removal_commits() {
         let dir = tempfile::tempdir().expect("temporary directory");
-        let (database, v1_path, backup) = crash_mid_removal(&dir, false);
-        let marker = removal_marker_path(&v1_path);
+        let (database, v1_path, backup, marker) = crash_mid_removal(&dir, false);
         let store = Store::open(&database).expect("reopen database");
 
         recover(dir.path(), &store).expect("run recovery");
@@ -4179,8 +4047,7 @@ mod tests {
     #[test]
     fn recovery_finishes_the_unlink_after_a_crash_once_the_removal_committed() {
         let dir = tempfile::tempdir().expect("temporary directory");
-        let (database, v1_path, backup) = crash_mid_removal(&dir, true);
-        let marker = removal_marker_path(&v1_path);
+        let (database, v1_path, backup, marker) = crash_mid_removal(&dir, true);
         let store = Store::open(&database).expect("reopen database");
 
         recover(dir.path(), &store).expect("run recovery");

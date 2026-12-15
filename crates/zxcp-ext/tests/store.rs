@@ -1016,6 +1016,99 @@ fn removing_a_changed_inspected_repository_keeps_the_new_registration() {
 }
 
 #[test]
+fn removal_within_an_approved_count_refuses_a_registration_changed_since_inspection() {
+    let (_temp_dir, path) = temp_db("remove-approved-changed");
+    let dir = path.parent().expect("test directory");
+    let jar = dir.join("alpha.jar");
+    fs::write(&jar, b"artifact").expect("write artifact");
+    let mut store = Store::open(&path).expect("open database");
+    store
+        .add_repository(&repository(INDEX_URL, FINGERPRINT), &[])
+        .expect("store repository");
+    store
+        .insert_installed(&installed_with_origin(
+            "dev.example.alpha",
+            &jar,
+            Some(INDEX_URL),
+        ))
+        .expect("record installation before inspection");
+    let inspected = store
+        .find_repository(INDEX_URL)
+        .expect("find repository")
+        .expect("repository exists");
+    let mut changed = repository(INDEX_URL, FINGERPRINT);
+    changed.badge = "unverified".to_owned();
+    store
+        .add_repository(&changed, &[])
+        .expect("replace registration");
+    let beta_jar = dir.join("beta.jar");
+    fs::write(&beta_jar, b"artifact").expect("write second artifact");
+    store
+        .insert_installed(&installed_with_origin(
+            "dev.example.beta",
+            &beta_jar,
+            Some(INDEX_URL),
+        ))
+        .expect("record installation after inspection");
+
+    let error = store
+        .remove_repository_if_unchanged_within_approved_count(&inspected, Some(1))
+        .expect_err("changed registration is refused before renewed approval");
+
+    assert!(
+        matches!(error, Error::RepositoryChanged { .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        store
+            .find_repository(INDEX_URL)
+            .expect("find repository")
+            .expect("replacement survives")
+            .badge,
+        "unverified"
+    );
+}
+
+#[test]
+fn removal_within_an_approved_count_returns_the_count_when_only_the_count_grew() {
+    let (_temp_dir, path) = temp_db("remove-approved-grown");
+    let dir = path.parent().expect("test directory");
+    let jar = dir.join("alpha.jar");
+    fs::write(&jar, b"artifact").expect("write artifact");
+    let mut store = Store::open(&path).expect("open database");
+    store
+        .add_repository(&repository(INDEX_URL, FINGERPRINT), &[])
+        .expect("store repository");
+    store
+        .insert_installed(&installed_with_origin(
+            "dev.example.alpha",
+            &jar,
+            Some(INDEX_URL),
+        ))
+        .expect("record installation before inspection");
+    let inspected = store
+        .find_repository(INDEX_URL)
+        .expect("find repository")
+        .expect("repository exists");
+    let beta_jar = dir.join("beta.jar");
+    fs::write(&beta_jar, b"artifact").expect("write second artifact");
+    store
+        .insert_installed(&installed_with_origin(
+            "dev.example.beta",
+            &beta_jar,
+            Some(INDEX_URL),
+        ))
+        .expect("record installation after inspection");
+
+    let kept = store
+        .remove_repository_if_unchanged_within_approved_count(&inspected, Some(1))
+        .expect("growth past the approved count asks for renewed approval");
+
+    assert_eq!(kept, 2);
+    assert_eq!(store.list_repositories().expect("list").len(), 1);
+}
+
+#[test]
 fn a_repository_can_be_found_by_name() {
     let (_temp_dir, path) = temp_db("find-by-name");
     let mut store = Store::open(&path).expect("open database");

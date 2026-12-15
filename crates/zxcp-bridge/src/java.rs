@@ -17,7 +17,7 @@ use tokio::{io::AsyncReadExt, process::Command};
 
 use crate::{
     jre::managed_java_path,
-    process::{ChildGroupGuard, kill_tree, kill_tree_blocking},
+    process::{ChildGroupGuard, kill_tree, kill_tree_blocking, kill_tree_by_pid},
 };
 
 /// The lowest Java version the CLI can use.
@@ -166,15 +166,18 @@ impl CommandProbe {
 struct ProbeChild {
     _group: Option<ChildGroupGuard>,
     child: tokio::process::Child,
+    pid: Option<u32>,
     cleaned: bool,
 }
 
 impl ProbeChild {
     fn new(child: tokio::process::Child) -> Self {
-        let group = child.id().map(ChildGroupGuard::new);
+        let pid = child.id();
+        let group = pid.map(ChildGroupGuard::new);
         Self {
             _group: group,
             child,
+            pid,
             cleaned: false,
         }
     }
@@ -184,7 +187,10 @@ impl ProbeChild {
         self.cleaned = true;
     }
 
-    fn mark_cleaned(&mut self) {
+    async fn cleanup_group(&mut self) {
+        if let Some(pid) = self.pid {
+            kill_tree_by_pid(pid).await;
+        }
         self.cleaned = true;
     }
 }
@@ -255,7 +261,7 @@ impl VersionProbe for CommandProbe {
         };
         let (status, stdout, stderr) = match tokio::time::timeout(self.timeout, run).await {
             Ok(Ok(result)) => {
-                probe.mark_cleaned();
+                probe.cleanup_group().await;
                 result
             }
             Ok(Err(error)) => {

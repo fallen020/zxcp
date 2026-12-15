@@ -250,7 +250,7 @@ fn parse_url(url: &str) -> Option<ParsedUrl> {
 
 /// Returns the origin (`scheme://host:port`) of `url`, when it parses.
 #[must_use]
-pub(crate) fn origin_of(url: &str) -> Option<String> {
+pub fn origin_of(url: &str) -> Option<String> {
     parse_url(url).map(|parsed| parsed.origin)
 }
 

@@ -6,7 +6,7 @@ use std::{fs, io::Write, path::Path, sync::Arc};
 
 use serde_json::{Value, json};
 use zxcp_bridge::{FilterDefinition, PreferenceInfo, SourceInfo, SpawnTransport};
-use zxcp_ext::{BrowseExtension, Store, install as ext_install};
+use zxcp_ext::{BrowseExtension, Store, index::NO_SIGNING_KEY, install as ext_install};
 
 use crate::{
     bridge::{connect_client, sources_for_installed, verify_artifact_with},
@@ -545,7 +545,7 @@ pub(crate) async fn run_install(
         ext_install::prepare(&prepare_dir, &prepare_database, &prepare_package)
     })
     .await;
-    let pending = match prepared {
+    let mut pending = match prepared {
         Ok(Ok(ext_install::Preparation::Install(pending))) => pending,
         Ok(Ok(ext_install::Preparation::AlreadyInstalled(row))) => {
             return emit_install(&ext_install::outcome(&row, true), json, stdout, stderr);
@@ -575,11 +575,44 @@ pub(crate) async fn run_install(
                 zxcp_ext::Error::FingerprintChanged { actual, .. } => actual.clone(),
                 _ => digests.first().cloned().unwrap_or_default(),
             };
-            if identity_confirmed(&error, yes, stderr, confirmation).await {
-                proposed
-            } else {
+            if pending.repository.signing_key != NO_SIGNING_KEY {
                 discard_pending(pending).await;
                 return report_ext_error(&error, None, json, stdout, stderr);
+            }
+            if !identity_confirmed(&error, yes, stderr, confirmation).await {
+                discard_pending(pending).await;
+                return report_ext_error(&error, None, json, stdout, stderr);
+            }
+            let pin_database = database.clone();
+            let pin_url = pending.repository.index_url.clone();
+            let pin_fingerprint = proposed.clone();
+            let created = tokio::task::spawn_blocking(move || {
+                let store = Store::open(&pin_database)?;
+                store.confirm_signing_key_if_expected(&pin_url, NO_SIGNING_KEY, &pin_fingerprint)
+            })
+            .await;
+            match created {
+                Ok(Ok(())) => {
+                    pending.repository.signing_key = proposed.clone();
+                    proposed
+                }
+                Ok(Err(pin_error)) => {
+                    let already_created = matches!(
+                        &pin_error,
+                        zxcp_ext::Error::FingerprintChanged { actual, .. } if *actual == proposed
+                    );
+                    if already_created {
+                        pending.repository.signing_key = proposed.clone();
+                        proposed
+                    } else {
+                        discard_pending(pending).await;
+                        return report_ext_error(&pin_error, None, json, stdout, stderr);
+                    }
+                }
+                Err(join_error) => {
+                    discard_pending(pending).await;
+                    return Failure::Error.report(stdout, stderr, &join_error.to_string(), json);
+                }
             }
         }
         Err(error) => {
