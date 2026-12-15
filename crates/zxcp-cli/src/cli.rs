@@ -503,7 +503,6 @@ pub(crate) async fn run_with_streams_impl(
                 Ok(directory) => directory,
                 Err((failure, message)) => {
                     let code = failure.report(stdout, stderr, &message, json);
-                    let _ = stdout.flush();
                     let _ = stderr.flush();
                     return code;
                 }
@@ -513,13 +512,11 @@ pub(crate) async fn run_with_streams_impl(
                 Ok(Ok(directory)) => directory,
                 Ok(Err(error)) => {
                     let code = Failure::Error.report(stdout, stderr, &error.to_string(), json);
-                    let _ = stdout.flush();
                     let _ = stderr.flush();
                     return code;
                 }
                 Err(error) => {
                     let code = Failure::Error.report(stdout, stderr, &error.to_string(), json);
-                    let _ = stdout.flush();
                     let _ = stderr.flush();
                     return code;
                 }
@@ -1300,6 +1297,46 @@ mod tests {
         assert!(
             delivered.contains("\"usage\""),
             "usage result had not reached the buffered stdout before return: {delivered:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_data_dir_failure_falls_back_to_stderr_when_stdout_cannot_flush() {
+        let factory: SpawnTransport =
+            Box::new(|| Box::pin(async { Err(zxcp_bridge::BridgeError::JarNotEmbedded) }));
+        let mut cli = handshake_cli();
+        cli.data_dir = Some(std::path::PathBuf::from(""));
+        cli.json = true;
+        let mut stdout = FlushFailingWriter {
+            written: Vec::new(),
+        };
+        let mut stderr = Vec::new();
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(10),
+            super::run_with_streams_impl(
+                cli,
+                factory,
+                &mut stdout,
+                &mut stderr,
+                crate::confirmation::no_confirmation(),
+                None,
+            ),
+        )
+        .await
+        .expect("data-dir failure returns");
+
+        assert_eq!(code, zxcp_core::EXIT_USAGE);
+        let attempted = String::from_utf8_lossy(&stdout.written).into_owned();
+        assert_eq!(
+            attempted.matches("\"ok\":false").count(),
+            1,
+            "stdout must not receive the failure twice: {attempted:?}"
+        );
+        let errors = String::from_utf8_lossy(&stderr).into_owned();
+        assert!(
+            errors.contains("\"code\":\"usage\""),
+            "flush failure must fall back to stderr: {errors:?}"
         );
     }
 }

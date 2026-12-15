@@ -54,14 +54,15 @@ struct PendingState {
     /// Timed-out ids holding one expected late response each. The late
     /// response is dropped, and a reuse of the id waits until it has been
     /// dropped before its frame is sent, so the late response can never
-    /// complete the reuse. Entries leave when the late response arrives or
-    /// when the oldest exceeds [`MAX_RETIRED_RESPONSES`].
+    /// complete the reuse. Entries leave when the late response arrives;
+    /// exceeding [`MAX_RETIRED_RESPONSES`] invalidates the session instead
+    /// of forgetting an outstanding reply (see `evict_excess_retired`).
     retired: HashMap<u64, usize>,
     /// Guard-drop cancellations for retired ids whose cancel frame has
     /// not finished writing yet. A reuse waits for these too, so a queued
     /// cancellation cannot overtake its frame and cancel the reuse.
     cancel_pending: HashMap<u64, usize>,
-    /// Retired ids whose late reply arrived while a guard-drop
+    /// Retired ids whose late response arrived while a guard-drop
     /// cancellation was still queued; the queued cancellation is then
     /// skipped. Only counts while a cancellation is pending, so the
     /// map stays bounded by them.
@@ -72,9 +73,9 @@ struct PendingState {
     terminal: Option<BridgeError>,
 }
 
-/// Bound on expected late responses kept for timed-out ids. The oldest entry
-/// is evicted once the bound is exceeded, so a bridge that never answers
-/// timed-out requests cannot grow the quarantine without limit.
+/// Bound on expected late responses for timed-out ids, so a bridge that
+/// never answers cannot grow the quarantine without limit. Exceeding it
+/// invalidates the session rather than forgetting an outstanding reply.
 const MAX_RETIRED_RESPONSES: usize = 128;
 
 type Pending = Arc<std::sync::Mutex<PendingState>>;
@@ -109,19 +110,63 @@ fn operation_label(method: &str) -> String {
     .to_owned()
 }
 
+/// Backstop for [`write_bytes`]: drops first, while the writer lock is
+/// held, so a mid-frame drop poisons before a queued writer appends.
+struct WriteFinishGuard<'a> {
+    pending: &'a Pending,
+    failure: BridgeError,
+    active: bool,
+}
+
+impl Drop for WriteFinishGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            fail_pending(self.pending, &self.failure);
+        }
+    }
+}
+
+/// Backstop for the detached guard-drop cancellation task (`JoinHandle`
+/// discarded): if dropped while queued, complete the reservation or it leaks.
+struct CancelFinishGuard<'a> {
+    pending: &'a Pending,
+    id: u64,
+    write_started: &'a AtomicBool,
+    active: bool,
+}
+
+impl Drop for CancelFinishGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let wake = !self.write_started.load(Ordering::SeqCst);
+            for sender in complete_guard_cancel(self.pending, self.id, wake) {
+                let _ = sender.send(());
+            }
+        }
+    }
+}
+
 async fn write_bytes(
     writer: &ClientWriter,
     pending: &Pending,
     bytes: &[u8],
     write_started: Option<&AtomicBool>,
     guard_cancel_id: Option<u64>,
+    started_failure: BridgeError,
 ) -> Result<(), BridgeError> {
     let mut writer = writer.lock().await;
     // Recheck terminal state under the write lock: a writer queued behind
     // a failed frame must never append its own frame onto the partial
     // prefix once the lock frees.
     {
-        let mut state = lock_pending(pending)?;
+        let mut state = match lock_pending(pending) {
+            Ok(state) => state,
+            Err(error) => {
+                // Nothing written; record it so later writers fail alike.
+                fail_pending(pending, &error);
+                return Err(error);
+            }
+        };
         if let Some(terminal) = &state.terminal {
             return Err(terminal.clone());
         }
@@ -140,11 +185,27 @@ async fn write_bytes(
     if let Some(write_started) = write_started {
         write_started.store(true, Ordering::SeqCst);
     }
-    writer
-        .write_all(bytes)
-        .await
-        .map_err(|error| write_failure(&error))?;
-    writer.flush().await.map_err(|error| write_failure(&error))
+    // A started write records its failure here, or via the guard on drop,
+    // before the lock frees; a queued abort wrote nothing, poisons nothing.
+    let mut finish = WriteFinishGuard {
+        pending,
+        failure: started_failure,
+        active: true,
+    };
+    if let Err(error) = writer.write_all(bytes).await {
+        let error = write_failure(&error);
+        finish.active = false;
+        fail_pending(pending, &error);
+        return Err(error);
+    }
+    if let Err(error) = writer.flush().await {
+        let error = write_failure(&error);
+        finish.active = false;
+        fail_pending(pending, &error);
+        return Err(error);
+    }
+    finish.active = false;
+    Ok(())
 }
 
 /// Removes a pending entry when the owning request future is dropped, and
@@ -166,8 +227,11 @@ struct RequestGuard {
     /// about to begin; distinguishes a queued abort from a partial write.
     write_started: AtomicBool,
     /// Set while the timeout arm's own cancellation write is in flight;
-    /// interrupting it must poison here because that arm never resumes.
+    /// interrupting it once started must poison: that arm never resumes.
     cancel_write_in_progress: bool,
+    /// Set when the timeout arm's cancellation write starts; distinguishes
+    /// a queued abort (release reservation) from a mid-frame drop (poison).
+    cancel_write_started: AtomicBool,
 }
 
 impl RequestGuard {
@@ -181,13 +245,14 @@ enum GuardDropAction {
     Nothing,
     PoisonPartialFrame,
     PoisonCancelWrite,
+    ReleaseQueuedCancel,
     RetireAndCancel(Vec<oneshot::Sender<()>>),
 }
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
         // Removing the waiter and recording a retirement must be atomic
-        // under one lock: a late reply dispatched in between would
+        // under one lock: a late response dispatched in between would
         // otherwise be dropped as waiter-less and the retirement would
         // then wait for a second reply that never comes.
         let action = {
@@ -205,7 +270,13 @@ impl Drop for RequestGuard {
                     GuardDropAction::Nothing
                 }
             } else if self.cancel_write_in_progress {
-                GuardDropAction::PoisonCancelWrite
+                if self.cancel_write_started.load(Ordering::SeqCst) {
+                    GuardDropAction::PoisonCancelWrite
+                } else {
+                    // Queued abort wrote nothing, so release the
+                    // reservation instead of poisoning the session.
+                    GuardDropAction::ReleaseQueuedCancel
+                }
             } else if !removed {
                 // The reply already reached the waiter (or the session
                 // already failed): nothing is outstanding to cancel or
@@ -235,12 +306,21 @@ impl Drop for RequestGuard {
                     },
                 );
             }
+            GuardDropAction::ReleaseQueuedCancel => {
+                for sender in complete_guard_cancel(&self.pending, self.id, true) {
+                    let _ = sender.send(());
+                }
+            }
             GuardDropAction::RetireAndCancel(cleared) => {
                 for sender in cleared {
                     let _ = sender.send(());
                 }
                 let Ok(handle) = tokio::runtime::Handle::try_current() else {
-                    complete_guard_cancel(&self.pending, self.id, false);
+                    // Nothing written, no terminal: wake or the reuse
+                    // waiter for this clear id strands until its deadline.
+                    for sender in complete_guard_cancel(&self.pending, self.id, true) {
+                        let _ = sender.send(());
+                    }
                     return;
                 };
                 let writer = Arc::clone(&self.writer);
@@ -250,35 +330,45 @@ impl Drop for RequestGuard {
                 if let Ok(mut bytes) = serde_json::to_vec(&frame) {
                     bytes.push(b'\n');
                     handle.spawn(async move {
-                        match tokio::time::timeout(
+                        let write_started = AtomicBool::new(false);
+                        let mut finish = CancelFinishGuard {
+                            pending: &pending,
+                            id,
+                            write_started: &write_started,
+                            active: true,
+                        };
+                        let failure = BridgeError::Timeout {
+                            operation: operation_label("$/cancelRequest"),
+                            timeout: CANCEL_WRITE_TIMEOUT,
+                        };
+                        let outcome = tokio::time::timeout(
                             CANCEL_WRITE_TIMEOUT,
-                            write_bytes(&writer, &pending, &bytes, None, Some(id)),
+                            write_bytes(
+                                &writer,
+                                &pending,
+                                &bytes,
+                                Some(&write_started),
+                                Some(id),
+                                failure,
+                            ),
                         )
-                        .await
-                        {
-                            Ok(Ok(())) => {
-                                for sender in complete_guard_cancel(&pending, id, true) {
-                                    let _ = sender.send(());
-                                }
-                            }
-                            Ok(Err(error)) => {
-                                complete_guard_cancel(&pending, id, false);
-                                fail_pending(&pending, &error);
-                            }
-                            Err(_) => {
-                                complete_guard_cancel(&pending, id, false);
-                                fail_pending(
-                                    &pending,
-                                    &BridgeError::Timeout {
-                                        operation: operation_label("$/cancelRequest"),
-                                        timeout: CANCEL_WRITE_TIMEOUT,
-                                    },
-                                );
-                            }
+                        .await;
+                        finish.active = false;
+                        // A started write records its own terminal failure;
+                        // a queued deadline wrote nothing: release only.
+                        // The retired reply quarantine stays in place.
+                        let wake = match &outcome {
+                            Ok(Ok(())) => true,
+                            _ => !write_started.load(Ordering::SeqCst),
+                        };
+                        for sender in complete_guard_cancel(&pending, id, wake) {
+                            let _ = sender.send(());
                         }
                     });
                 } else {
-                    complete_guard_cancel(&self.pending, self.id, false);
+                    for sender in complete_guard_cancel(&self.pending, self.id, true) {
+                        let _ = sender.send(());
+                    }
                 }
             }
         }
@@ -854,11 +944,11 @@ impl BridgeClient {
             frame_completed: false,
             write_started: AtomicBool::new(false),
             cancel_write_in_progress: false,
+            cancel_write_started: AtomicBool::new(false),
         };
-        // A timed-out or failed write can leave a partial frame in the
-        // stream, so poison the session instead of writing the next frame
-        // onto the orphaned prefix.
-        let write_error = match tokio::time::timeout_at(
+        // A partial frame must poison before the lock frees, so no queued
+        // writer appends onto it; `write_bytes` owns that transition.
+        match tokio::time::timeout_at(
             deadline,
             write_bytes(
                 &writer,
@@ -866,24 +956,34 @@ impl BridgeClient {
                 &bytes,
                 Some(&guard.write_started),
                 None,
+                // Interrupted started frame leaves a partial prefix: report
+                // Disconnected; the caller returns its own error below.
+                BridgeError::Disconnected,
             ),
         )
         .await
         {
             Ok(Ok(())) => {
                 guard.frame_completed = true;
-                None
             }
-            Ok(Err(error)) => Some(error),
-            Err(_) => Some(BridgeError::Timeout {
-                operation: operation_label(method),
-                timeout: self.request_timeout,
-            }),
-        };
-        if let Some(error) = write_error {
-            guard.disarm();
-            fail_pending(&self.pending, &error);
-            return Err(error);
+            Ok(Err(error)) => {
+                guard.disarm();
+                return Err(error);
+            }
+            Err(_) => {
+                if !guard.write_started.load(Ordering::SeqCst)
+                    && let Ok(mut state) = lock_pending(&self.pending)
+                {
+                    // Deadline while queued: nothing written, no late
+                    // response expected, so the session stays usable.
+                    remove_own_waiter(&mut state, id, waiter_token);
+                }
+                guard.disarm();
+                return Err(BridgeError::Timeout {
+                    operation: operation_label(method),
+                    timeout: self.request_timeout,
+                });
+            }
         }
         match tokio::time::timeout_at(deadline, receiver).await {
             Ok(Ok(result)) => {
@@ -895,62 +995,42 @@ impl BridgeClient {
                 Err(BridgeError::Disconnected)
             }
             Err(_) => {
-                // The outer timeout can drop `write_frame` before its own
-                // timeout handling poisons the session, leaving a partial
-                // cancellation frame in the stream. Poison here, before the
-                // pending entry is retired, so no later frame can be read
-                // onto that prefix. An `Ok(Err(_))` outcome already poisoned
-                // the session inside `write_frame`. The guard flag makes
-                // an abort of this very await poison the session in
-                // `RequestGuard::drop`, since this arm never resumes.
+                // Reserve before writing: blocks same-id reuse until the
+                // cancel finishes, so it cannot cancel a reused retry.
+                // An abort never resumes here: the guard poisons only if
+                // the write started; a queued deadline wrote nothing.
                 guard.cancel_write_in_progress = true;
-                let cancel_outcome = tokio::time::timeout(
-                    CANCEL_WRITE_TIMEOUT,
-                    self.write_frame(
-                        &json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": id } }),
-                        "$/cancelRequest",
+                if let Some(cleared) = reserve_timeout_cancellation(&self.pending, id, waiter_token)
+                {
+                    for sender in cleared {
+                        let _ = sender.send(());
+                    }
+                    let cancel_outcome = tokio::time::timeout(
                         CANCEL_WRITE_TIMEOUT,
-                    ),
-                )
-                .await;
-                guard.cancel_write_in_progress = false;
-                match cancel_outcome {
-                    Ok(_) => {}
-                    Err(_) => fail_pending(
-                        &self.pending,
-                        &BridgeError::Timeout {
-                            operation: operation_label("$/cancelRequest"),
-                            timeout: CANCEL_WRITE_TIMEOUT,
-                        },
-                    ),
+                        self.write_frame(
+                            &json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": id } }),
+                            "$/cancelRequest",
+                            CANCEL_WRITE_TIMEOUT,
+                            Some(&guard.cancel_write_started),
+                            Some(id),
+                        ),
+                    )
+                    .await;
+                    let wake = match &cancel_outcome {
+                        Ok(Ok(())) => true,
+                        _ => !guard.cancel_write_started.load(Ordering::SeqCst),
+                    };
+                    for sender in complete_guard_cancel(&self.pending, id, wake) {
+                        let _ = sender.send(());
+                    }
                 }
+                guard.cancel_write_in_progress = false;
                 guard.disarm();
-                self.retire_pending(id, waiter_token);
                 Err(BridgeError::Timeout {
                     operation: operation_label(method),
                     timeout: self.request_timeout,
                 })
             }
-        }
-    }
-
-    /// Retires a timed-out id: its own waiter leaves, and one late response
-    /// for the id is expected and will be dropped if it arrives. When the
-    /// own waiter is already gone (its late response was dispatched while
-    /// the cancellation was being written) or the id has been reused, no
-    /// late response is outstanding for this request, so nothing retires.
-    fn retire_pending(&self, id: u64, waiter_token: u64) {
-        let mut cleared = Vec::new();
-        if let Ok(mut state) = lock_pending(&self.pending)
-            && remove_own_waiter(&mut state, id, waiter_token)
-        {
-            *state.retired.entry(id).or_insert(0) += 1;
-            state.retired_order.push_back(id);
-            state.retired_replied.remove(&id);
-            cleared.extend(evict_excess_retired(&mut state));
-        }
-        for sender in cleared {
-            let _ = sender.send(());
         }
     }
 
@@ -970,7 +1050,8 @@ impl BridgeClient {
     async fn notify(&self, method: &str, params: Value) -> Result<(), BridgeError> {
         self.terminal_error()?;
         let frame = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-        self.write_frame(&frame, method, self.request_timeout).await
+        self.write_frame(&frame, method, self.request_timeout, None, None)
+            .await
     }
 
     /// Ends the session: fails every waiter, closes the transport write side
@@ -1002,15 +1083,30 @@ impl BridgeClient {
         frame: &Value,
         operation: &str,
         budget: Duration,
+        write_started: Option<&AtomicBool>,
+        guard_cancel_id: Option<u64>,
     ) -> Result<(), BridgeError> {
         let mut bytes = serde_json::to_vec(frame).map_err(|error| {
             BridgeError::Protocol(format!("could not encode JSON-RPC frame: {error}"))
         })?;
         bytes.push(b'\n');
         let writer = self.writer.clone().ok_or(BridgeError::Disconnected)?;
-        let outcome = match tokio::time::timeout(
+        // `write_bytes` records a started write's failure before freeing
+        // the lock; a queued deadline wrote nothing and does not poison.
+        let failure = BridgeError::Timeout {
+            operation: operation_label(operation),
+            timeout: budget,
+        };
+        match tokio::time::timeout(
             budget,
-            write_bytes(&writer, &self.pending, &bytes, None, None),
+            write_bytes(
+                &writer,
+                &self.pending,
+                &bytes,
+                write_started,
+                guard_cancel_id,
+                failure,
+            ),
         )
         .await
         {
@@ -1019,13 +1115,7 @@ impl BridgeClient {
                 operation: operation_label(operation),
                 timeout: budget,
             }),
-        };
-        if let Err(error) = &outcome {
-            // A partial frame may already be in the stream; poison the
-            // session so no later frame is written onto its prefix.
-            fail_pending(&self.pending, error);
         }
-        outcome
     }
 }
 
@@ -1174,10 +1264,9 @@ fn drop_one_retired(
     reply_consumed: bool,
 ) -> (bool, Vec<oneshot::Sender<()>>) {
     let Some(count) = state.retired.get_mut(&id).filter(|count| **count > 0) else {
-        // The retirement was evicted at the bound (or already spent). A
-        // reuse cannot be inserted while a cancellation is pending, so a
-        // genuine reply here can only belong to the cancelled attempt:
-        // still mark it replied so its queued cancellation is skipped.
+        // Already spent (outstanding entries are never forgotten). No
+        // reuse can be pending, so this genuine reply is the cancelled
+        // attempt's: mark replied so its queued cancellation is skipped.
         if reply_consumed && state.cancel_pending.get(&id).copied().unwrap_or(0) > 0 {
             *state.retired_replied.entry(id).or_insert(0) += 1;
         }
@@ -1197,27 +1286,53 @@ fn drop_one_retired(
     (true, cleared)
 }
 
-/// Evicts the oldest retirements while the order exceeds
-/// [`MAX_RETIRED_RESPONSES`], returning the senders to wake.
+/// Brings the order within [`MAX_RETIRED_RESPONSES`], returning senders
+/// to wake. Stale entries are dropped; an outstanding one invalidates
+/// the session instead of being forgotten and handing its reply to a reuse.
 fn evict_excess_retired(state: &mut PendingState) -> Vec<oneshot::Sender<()>> {
     let mut cleared = Vec::new();
     while state.retired_order.len() > MAX_RETIRED_RESPONSES {
         let Some(evicted) = state.retired_order.front().copied() else {
             break;
         };
-        let (consumed, woken) = drop_one_retired(state, evicted, false);
-        cleared.extend(woken);
-        if !consumed {
-            // No live count backs this entry; drop it so eviction
-            // always makes progress.
-            state.retired_order.pop_front();
+        if state.retired.get(&evicted).copied().unwrap_or(0) > 0 {
+            cleared.extend(invalidate_pending_locked(
+                state,
+                BridgeError::Protocol(
+                    "bridge has too many timed-out requests awaiting late responses".to_owned(),
+                ),
+            ));
+            break;
         }
+        state.retired_order.pop_front();
     }
     cleared
 }
 
+/// Mirrors [`fail_pending`] for callers holding the lock: record the
+/// terminal error, fail waiters, and return reuse senders to wake.
+fn invalidate_pending_locked(
+    state: &mut PendingState,
+    error: BridgeError,
+) -> Vec<oneshot::Sender<()>> {
+    if state.terminal.is_none() {
+        state.terminal = Some(error);
+    }
+    let Some(terminal) = state.terminal.clone() else {
+        return Vec::new();
+    };
+    for (_, (_, sender)) in state.waiting.drain() {
+        let _ = sender.send(Err(terminal.clone()));
+    }
+    state
+        .retired_cleared
+        .drain()
+        .flat_map(|(_, waiters)| waiters.into_iter().map(|(_, sender)| sender))
+        .collect()
+}
+
 /// Drains the reuse waiters for `id` when nothing for the id is outstanding
-/// any more (no expected late reply and no unwritten cancellation).
+/// any more (no expected late response and no unwritten cancellation).
 fn wake_retired_waiters_if_clear(state: &mut PendingState, id: u64) -> Vec<oneshot::Sender<()>> {
     if state.retired.get(&id).copied().unwrap_or(0) > 0
         || state.cancel_pending.get(&id).copied().unwrap_or(0) > 0
@@ -1229,6 +1344,29 @@ fn wake_retired_waiters_if_clear(state: &mut PendingState, id: u64) -> Vec<onesh
         .remove(&id)
         .map(|waiters| waiters.into_iter().map(|(_, sender)| sender).collect())
         .unwrap_or_default()
+}
+
+/// Reserves the timeout cancellation under the lock before it is written:
+/// if the attempt still owns its waiter, retire the id and block reuse
+/// until the cancel finishes, returning bound-exceeded wakeups. If the
+/// waiter is already gone, nothing is outstanding: reserve nothing.
+fn reserve_timeout_cancellation(
+    pending: &Pending,
+    id: u64,
+    waiter_token: u64,
+) -> Option<Vec<oneshot::Sender<()>>> {
+    let mut state = match pending.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if !remove_own_waiter(&mut state, id, waiter_token) {
+        return None;
+    }
+    *state.retired.entry(id).or_insert(0) += 1;
+    state.retired_order.push_back(id);
+    state.retired_replied.remove(&id);
+    *state.cancel_pending.entry(id).or_insert(0) += 1;
+    Some(evict_excess_retired(&mut state))
 }
 
 /// Marks one guard-drop cancellation write for `id` as finished and, when
@@ -1348,7 +1486,119 @@ fn fail_pending(pending: &Pending, error: &BridgeError) {
 
 #[cfg(test)]
 mod tests {
+    use std::{future::Future, pin::Pin, task::Poll};
+
     use super::*;
+
+    /// Three-byte prefix then fail, unless preset to capture writes in full.
+    struct PrefixThenFailWriter {
+        captured: Arc<std::sync::Mutex<Vec<u8>>>,
+        failed: bool,
+    }
+
+    impl AsyncWrite for PrefixThenFailWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            let mut captured = this.captured.lock().expect("capture state poisoned");
+            if !this.failed {
+                this.failed = true;
+                captured.extend_from_slice(&buf[..3.min(buf.len())]);
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected write failure",
+                )));
+            }
+            captured.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn empty_pending() -> Pending {
+        Arc::new(std::sync::Mutex::new(PendingState {
+            waiting: HashMap::new(),
+            retired: HashMap::new(),
+            cancel_pending: HashMap::new(),
+            retired_replied: HashMap::new(),
+            retired_order: VecDeque::new(),
+            retired_cleared: HashMap::new(),
+            terminal: None,
+        }))
+    }
+
+    /// Accepts a three-byte prefix, then stays pending until dropped.
+    struct StallingWriter {
+        captured: Arc<std::sync::Mutex<Vec<u8>>>,
+        stalled: bool,
+    }
+
+    impl AsyncWrite for StallingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            let mut captured = this.captured.lock().expect("capture state poisoned");
+            if !this.stalled {
+                this.stalled = true;
+                captured.extend_from_slice(&buf[..3.min(buf.len())]);
+                return Poll::Pending;
+            }
+            captured.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn writer_of<W>(writer: W) -> ClientWriter
+    where
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
+        Arc::new(Mutex::new(
+            Box::new(writer) as Box<dyn AsyncWrite + Send + Unpin>
+        ))
+    }
+
+    async fn write_bridge_line<W>(write: &mut W, frame: Value)
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let mut bytes = serde_json::to_vec(&frame).expect("serialize bridge frame");
+        bytes.push(b'\n');
+        write.write_all(&bytes).await.expect("bridge frame written");
+        write.flush().await.expect("bridge frame flushed");
+    }
 
     #[tokio::test]
     async fn dropping_a_retry_waiting_for_a_retired_id_releases_its_subscription() {
@@ -1407,5 +1657,277 @@ mod tests {
                 state.retired_cleared.get(&77).map(Vec::len)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_queued_writer_never_appends_after_a_failed_prefix_write() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = writer_of(PrefixThenFailWriter {
+            captured: Arc::clone(&captured),
+            failed: false,
+        });
+        let pending = empty_pending();
+        // One poll each against the held lock: a pending poll proves FIFO
+        // enqueue order, so the failing writer is ahead. No spawn/yield races.
+        let held = writer.lock().await;
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        let mut first = Box::pin(write_bytes(
+            &writer,
+            &pending,
+            b"abcdef\n",
+            None,
+            None,
+            BridgeError::Disconnected,
+        ));
+        assert!(
+            first.as_mut().poll(&mut context).is_pending(),
+            "first writer did not queue on the held lock"
+        );
+        let mut second = Box::pin(write_bytes(
+            &writer,
+            &pending,
+            b"SECOND\n",
+            None,
+            None,
+            BridgeError::Disconnected,
+        ));
+        assert!(
+            second.as_mut().poll(&mut context).is_pending(),
+            "second writer did not queue behind the first"
+        );
+
+        drop(held);
+
+        let first_error = first.await.expect_err("prefix write fails");
+        let second_error = second
+            .await
+            .expect_err("queued writer must fail instead of appending to the prefix");
+        assert_eq!(
+            captured.lock().expect("capture state poisoned").as_slice(),
+            b"abc",
+            "only the failed prefix may reach the stream"
+        );
+        let state = pending.lock().expect("pending state poisoned");
+        assert!(
+            state.terminal.is_some(),
+            "failed prefix left no terminal state: first: {first_error}, second: {second_error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_write_releases_the_lock_without_poisoning() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = writer_of(PrefixThenFailWriter {
+            captured: Arc::clone(&captured),
+            failed: true,
+        });
+        let pending = empty_pending();
+
+        write_bytes(
+            &writer,
+            &pending,
+            b"first\n",
+            None,
+            None,
+            BridgeError::Disconnected,
+        )
+        .await
+        .expect("first write succeeds");
+        write_bytes(
+            &writer,
+            &pending,
+            b"second\n",
+            None,
+            None,
+            BridgeError::Disconnected,
+        )
+        .await
+        .expect("second write succeeds after a clean first write");
+
+        assert_eq!(
+            captured.lock().expect("capture state poisoned").as_slice(),
+            b"first\nsecond\n"
+        );
+        let state = pending.lock().expect("pending state poisoned");
+        assert!(
+            state.terminal.is_none(),
+            "clean writes poisoned the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_a_write_future_mid_frame_poisons_before_a_queued_writer_runs() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = writer_of(StallingWriter {
+            captured: Arc::clone(&captured),
+            stalled: false,
+        });
+        let pending = empty_pending();
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+
+        // First poll parks mid-frame: only `WriteFinishGuard` protects
+        // this path (a bare write future has no `RequestGuard`).
+        let mut first = Box::pin(write_bytes(
+            &writer,
+            &pending,
+            b"abcdef\n",
+            None,
+            None,
+            BridgeError::Disconnected,
+        ));
+        assert!(
+            first.as_mut().poll(&mut context).is_pending(),
+            "first writer did not park mid-frame"
+        );
+        assert_eq!(
+            captured.lock().expect("capture state poisoned").as_slice(),
+            b"abc",
+            "prefix was not accepted before the drop"
+        );
+
+        let mut second = Box::pin(write_bytes(
+            &writer,
+            &pending,
+            b"SECOND\n",
+            None,
+            None,
+            BridgeError::Disconnected,
+        ));
+        assert!(
+            second.as_mut().poll(&mut context).is_pending(),
+            "second writer did not queue behind the first"
+        );
+
+        // Dropping mid-frame must record terminal failure before lock frees.
+        drop(first);
+        let second_error = second
+            .await
+            .expect_err("queued writer must fail instead of appending to the prefix");
+        assert_eq!(
+            captured.lock().expect("capture state poisoned").as_slice(),
+            b"abc",
+            "queued writer appended to the dropped frame's prefix"
+        );
+        let state = pending.lock().expect("pending state poisoned");
+        assert!(
+            matches!(state.terminal.as_ref(), Some(BridgeError::Disconnected)),
+            "dropped mid-frame write left no terminal state: {second_error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn aborting_with_a_queued_timeout_cancel_releases_the_reservation_without_poisoning() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let (client_side, bridge_side) = tokio::io::duplex(64 * 1024);
+        let transport: BoxedTransport = Box::new(client_side) as BoxedTransport;
+        let client = Arc::new(BridgeClient::with_request_timeout(
+            transport,
+            None,
+            Duration::from_secs(2),
+        ));
+        let (bridge_read, mut bridge_write) = tokio::io::split(bridge_side);
+        let mut lines = BufReader::new(bridge_read).lines();
+
+        let first_client = Arc::clone(&client);
+        let first = tokio::spawn(async move {
+            first_client
+                .request_with_id(42, "slow.request", json!({}))
+                .await
+        });
+        let frame = lines
+            .next_line()
+            .await
+            .expect("first frame read")
+            .expect("first frame present");
+        assert_eq!(
+            serde_json::from_str::<Value>(&frame).expect("first frame json")["id"],
+            json!(42)
+        );
+
+        // Hold the lock so the timeout cancel queues behind this test.
+        let held_writer = client.writer.clone().expect("writer present");
+        let held = held_writer.lock().await;
+
+        // Bounded poll for the reservation after the request deadline
+        // fires and the cancel write queues on the held lock.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let reserved = {
+                let state = client.pending.lock().expect("pending state poisoned");
+                state.cancel_pending.get(&42).copied().unwrap_or(0) == 1
+            };
+            if reserved {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timeout cancellation was never reserved"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        first.abort();
+        let join_error = first
+            .await
+            .expect_err("aborted request does not settle with a result");
+        assert!(join_error.is_cancelled(), "error: {join_error}");
+
+        {
+            let state = client.pending.lock().expect("pending state poisoned");
+            assert!(
+                state.terminal.is_none(),
+                "queued-cancel abort poisoned the session"
+            );
+            assert_eq!(
+                state.cancel_pending.get(&42).copied().unwrap_or(0),
+                0,
+                "cancellation reservation leaked"
+            );
+            assert_eq!(
+                state.retired.get(&42).copied().unwrap_or(0),
+                1,
+                "retired reply quarantine was cleared"
+            );
+        }
+        drop(held);
+
+        // Late response wakes the reuse, which sends its own frame.
+        let reuse_client = Arc::clone(&client);
+        let reuse = tokio::spawn(async move {
+            reuse_client
+                .request_with_id(42, "slow.request", json!({}))
+                .await
+        });
+        write_bridge_line(
+            &mut bridge_write,
+            json!({"jsonrpc": "2.0", "id": 42, "result": {"attempt": 1}}),
+        )
+        .await;
+        let frame = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .expect("reuse frame settled instead of hanging")
+            .expect("reuse frame read")
+            .expect("reuse frame present");
+        let sent: Value = serde_json::from_str(&frame).expect("reuse frame json");
+        assert_eq!(
+            sent["method"],
+            json!("slow.request"),
+            "a cancellation preceded the reuse frame: {sent}"
+        );
+        assert_eq!(sent["id"], json!(42));
+        write_bridge_line(
+            &mut bridge_write,
+            json!({"jsonrpc": "2.0", "id": 42, "result": {"attempt": 2}}),
+        )
+        .await;
+        let result = tokio::time::timeout(Duration::from_secs(10), reuse)
+            .await
+            .expect("reuse settled instead of hanging")
+            .expect("reuse task finishes")
+            .expect("reuse succeeds with its own response");
+        assert_eq!(result, json!({"attempt": 2}));
     }
 }

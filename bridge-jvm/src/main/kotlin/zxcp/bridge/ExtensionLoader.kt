@@ -61,7 +61,11 @@ object ExtensionLoader {
         validateVersion(declared)
     }
 
-    /** Loads and caches the sources of the extension at `jarPath`. */
+    /**
+     * Loads and caches the sources of the extension at `jarPath` for this JVM instance.
+     * Snapshot: sources loaded on first use stay for this bridge process; installing an
+     * update does not refresh a running bridge, and publication only acknowledges the file.
+     */
     fun load(jarPath: String): LoadedExtension {
         val cached = loaded.computeIfAbsent(jarPath) { path -> loadOnce(path) }
         return cached

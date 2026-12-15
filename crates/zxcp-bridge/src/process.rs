@@ -138,7 +138,8 @@ impl Drop for ChildGroupGuard {
 /// groups included, before the caller proceeds — so async callers should
 /// run it via `spawn_blocking`, and the total interrupt time is that
 /// taskkill time plus the usual reap bound that follows it.
-/// Descendants that `setsid` leave the group and are not reached.
+/// Descendants that `setsid` leave the group and are not reached. The lock
+/// releases before signaling; a PID recycled in that window is accepted.
 pub fn terminate_child_groups() {
     let pids = {
         let groups = match LIVE_CHILD_GROUPS.lock() {
@@ -979,6 +980,14 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    #[cfg(unix)]
+    fn child_group_registered(pid: u32) -> bool {
+        LIVE_CHILD_GROUPS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&pid)
+    }
+
     // The state field follows the parenthesised comm, which may itself
     // contain spaces or parens, so split after the last close paren.
     #[cfg(unix)]
@@ -1235,8 +1244,17 @@ mod tests {
             .expect("runtime");
         let transport_dir = dir_path.clone();
         let transport_pid = pid_path.clone();
-        runtime.block_on(async move {
+        let child_pid = runtime.block_on(async move {
             let mut transport = looping_child_transport(&transport_dir, &transport_pid).await;
+            let child_pid = transport
+                .child
+                .as_ref()
+                .and_then(tokio::process::Child::id)
+                .expect("looping child pid while the transport holds it");
+            assert!(
+                child_group_registered(child_pid),
+                "looping child group was not registered before the interrupt signal"
+            );
             // The interrupt path the CLI runs on Ctrl+C, signalled directly
             // at the seam instead of sending SIGINT to the test process.
             terminate_child_groups();
@@ -1260,9 +1278,18 @@ mod tests {
                 }
                 tokio::task::yield_now().await;
             }
+            assert!(
+                child_group_registered(child_pid),
+                "looping child group was unregistered while its owner still held it"
+            );
             drop(transport);
+            child_pid
         });
         runtime.block_on(wait_for_reaps());
+        assert!(
+            !child_group_registered(child_pid),
+            "looping child group stayed registered after its reap finished"
+        );
         assert!(!dir_path.exists(), "jar directory survived awaited reaps");
         runtime.block_on(wait_for_looping_child_exit(&pid_path));
         runtime.shutdown_timeout(Duration::from_secs(10));
@@ -1396,7 +1423,14 @@ mod tests {
                     tokio::time::timeout(Duration::from_secs(10), &mut spawn_task).await,
                     Ok(Ok(Err(BridgeError::Unavailable(_))))
                 );
-                let count_back_to_baseline = live_transports() == baseline;
+                // Poll with a bound: the guard can drop after the error is
+                // observed, so baseline + 1 may be transient.
+                let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                let mut count_back_to_baseline = live_transports() == baseline;
+                while !count_back_to_baseline && tokio::time::Instant::now() < settle_deadline {
+                    tokio::task::yield_now().await;
+                    count_back_to_baseline = live_transports() == baseline;
+                }
                 let reaps_prompt = tokio::time::timeout(Duration::from_secs(5), wait_for_reaps())
                     .await
                     .is_ok();
@@ -1961,13 +1995,24 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime");
-        let (entered_ok, counted, count_restored, waits_promptly) = runtime.block_on(async {
+        let (
+            entered_ok,
+            counted,
+            count_restored,
+            waits_promptly,
+            reap_pending_while_aborted,
+            reap_finished,
+        ) = runtime.block_on(async {
             let baseline = reaps_in_progress();
             let (entered_sender, entered_receiver) = oneshot::channel::<()>();
             let (release_sender, release_receiver) = oneshot::channel::<()>();
+            // Track the reap itself: aborting the forwarder detaches it.
+            let reap_completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reap_completed_flag = reap_completed.clone();
             register_reap(tokio::spawn(async move {
                 let _ = entered_sender.send(());
                 let _ = release_receiver.await;
+                reap_completed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             }));
             let entered_ok = tokio::time::timeout(Duration::from_secs(10), entered_receiver)
                 .await
@@ -1997,8 +2042,23 @@ mod tests {
             )
             .await
             .is_ok();
+            let reap_pending_while_aborted =
+                !reap_completed.load(std::sync::atomic::Ordering::SeqCst);
             let _ = release_sender.send(());
-            (entered_ok, counted, count_restored, waits_promptly)
+            let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let mut reap_finished = reap_completed.load(std::sync::atomic::Ordering::SeqCst);
+            while !reap_finished && tokio::time::Instant::now() < reap_deadline {
+                tokio::task::yield_now().await;
+                reap_finished = reap_completed.load(std::sync::atomic::Ordering::SeqCst);
+            }
+            (
+                entered_ok,
+                counted,
+                count_restored,
+                waits_promptly,
+                reap_pending_while_aborted,
+                reap_finished,
+            )
         });
         runtime.shutdown_timeout(Duration::from_secs(10));
 
@@ -2011,6 +2071,14 @@ mod tests {
         assert!(
             waits_promptly,
             "wait_for_reaps did not return promptly after its forwarder was dropped"
+        );
+        assert!(
+            reap_pending_while_aborted,
+            "detached reap finished before its latch was released"
+        );
+        assert!(
+            reap_finished,
+            "detached reap did not finish after its latch was released"
         );
     }
 
@@ -2027,38 +2095,56 @@ mod tests {
             .enable_all()
             .build()
             .expect("runtime");
-        let (counted, count_restored, waits_promptly) = runtime.block_on(async {
-            let baseline = reaps_in_progress();
-            let (release_sender, release_receiver) = oneshot::channel::<()>();
-            register_reap(tokio::spawn(async move {
-                let _ = release_receiver.await;
-            }));
-            let counted = reaps_in_progress() == baseline + 1;
-            let forwarder = REAP_TASKS
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .pop()
-                .expect("registered reap forwarder");
-            forwarder.abort();
-            drop(forwarder);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            let mut count_restored = false;
-            while tokio::time::Instant::now() < deadline {
-                if reaps_in_progress() == baseline {
-                    count_restored = true;
-                    break;
+        let (counted, count_restored, waits_promptly, reap_pending_while_aborted, reap_finished) =
+            runtime.block_on(async {
+                let baseline = reaps_in_progress();
+                let (release_sender, release_receiver) = oneshot::channel::<()>();
+                let reap_completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let reap_completed_flag = reap_completed.clone();
+                register_reap(tokio::spawn(async move {
+                    let _ = release_receiver.await;
+                    reap_completed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }));
+                let counted = reaps_in_progress() == baseline + 1;
+                let forwarder = REAP_TASKS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .pop()
+                    .expect("registered reap forwarder");
+                forwarder.abort();
+                drop(forwarder);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let mut count_restored = false;
+                while tokio::time::Instant::now() < deadline {
+                    if reaps_in_progress() == baseline {
+                        count_restored = true;
+                        break;
+                    }
+                    tokio::task::yield_now().await;
                 }
-                tokio::task::yield_now().await;
-            }
-            let waits_promptly = tokio::time::timeout(
-                Duration::from_secs(2),
-                wait_for_reaps_within(Duration::from_secs(5)),
-            )
-            .await
-            .is_ok();
-            let _ = release_sender.send(());
-            (counted, count_restored, waits_promptly)
-        });
+                let waits_promptly = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    wait_for_reaps_within(Duration::from_secs(5)),
+                )
+                .await
+                .is_ok();
+                let reap_pending_while_aborted =
+                    !reap_completed.load(std::sync::atomic::Ordering::SeqCst);
+                let _ = release_sender.send(());
+                let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                let mut reap_finished = reap_completed.load(std::sync::atomic::Ordering::SeqCst);
+                while !reap_finished && tokio::time::Instant::now() < reap_deadline {
+                    tokio::task::yield_now().await;
+                    reap_finished = reap_completed.load(std::sync::atomic::Ordering::SeqCst);
+                }
+                (
+                    counted,
+                    count_restored,
+                    waits_promptly,
+                    reap_pending_while_aborted,
+                    reap_finished,
+                )
+            });
         runtime.shutdown_timeout(Duration::from_secs(10));
 
         assert!(counted, "registered reap was not counted in progress");
@@ -2069,6 +2155,14 @@ mod tests {
         assert!(
             waits_promptly,
             "wait_for_reaps did not return promptly after its unpolled forwarder was dropped"
+        );
+        assert!(
+            reap_pending_while_aborted,
+            "detached reap finished before its latch was released"
+        );
+        assert!(
+            reap_finished,
+            "detached reap did not finish after its latch was released"
         );
     }
 

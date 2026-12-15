@@ -1509,8 +1509,10 @@ async fn a_stalled_write_times_out_once_and_poisons_the_session() {
     .await
     .expect("second request settles instead of hanging");
     let second_error = second.expect_err("poisoned session rejects later requests");
+    // The partial frame disconnects the session, unlike the
+    // interrupted request's own timeout.
     assert!(
-        matches!(second_error, BridgeError::Timeout { .. }),
+        matches!(second_error, BridgeError::Disconnected),
         "error: {second_error}"
     );
     assert!(
@@ -1537,16 +1539,84 @@ async fn second_oversized_frame_is_not_restarted() {
     assert_eq!(session.restarts(), 1);
 }
 
+const REQUEST_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn recv_request_matching(
     requests: &mut mpsc::UnboundedReceiver<Value>,
     predicate: impl Fn(&Value) -> bool,
+    expected: &str,
 ) -> Value {
+    recv_request_matching_within(requests, predicate, expected, REQUEST_FRAME_TIMEOUT).await
+}
+
+async fn recv_request_matching_within(
+    requests: &mut mpsc::UnboundedReceiver<Value>,
+    predicate: impl Fn(&Value) -> bool,
+    expected: &str,
+    timeout: std::time::Duration,
+) -> Value {
+    // One deadline spans the loop so unrelated frames cannot extend it.
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let message = requests.recv().await.expect("bridge frame present");
+        let message = match tokio::time::timeout_at(deadline, requests.recv()).await {
+            Ok(Some(message)) => message,
+            Ok(None) => panic!("bridge closed while waiting for {expected}"),
+            Err(_) => panic!("timed out after {timeout:?} waiting for {expected}"),
+        };
         if predicate(&message) {
             return message;
         }
     }
+}
+
+#[tokio::test]
+async fn recv_request_matching_fails_at_one_deadline_despite_unrelated_frames() {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let feeder = tokio::spawn(async move {
+        loop {
+            if tx
+                .send(json!({"jsonrpc": "2.0", "method": "progress", "params": {}}))
+                .is_err()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    let started = std::time::Instant::now();
+    let join = tokio::spawn(async move {
+        recv_request_matching_within(
+            &mut rx,
+            |message| is_slow_request(message, 9),
+            "slow.request with id 9",
+            std::time::Duration::from_millis(250),
+        )
+        .await
+    })
+    .await;
+    let elapsed = started.elapsed();
+    feeder.abort();
+    let _ = feeder.await;
+    let panic =
+        join.expect_err("helper fails at its deadline instead of hanging on unrelated frames");
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "helper was not bounded by its deadline: {elapsed:?}"
+    );
+    let payload = panic.into_panic();
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+        })
+        .unwrap_or_default();
+    assert!(
+        message.contains("slow.request with id 9"),
+        "timeout message does not name the expected frame: {message}"
+    );
 }
 
 fn is_slow_request(message: &Value, id: u64) -> bool {
@@ -1621,7 +1691,12 @@ async fn a_sent_aborted_request_retires_its_id_until_the_late_reply_arrives() {
             .request_with_id(9, "slow.request", json!({}))
             .await
     });
-    let sent = recv_request_matching(&mut requests_rx, |message| is_slow_request(message, 9)).await;
+    let sent = recv_request_matching(
+        &mut requests_rx,
+        |message| is_slow_request(message, 9),
+        "slow.request with id 9",
+    )
+    .await;
     assert_eq!(sent["id"], json!(9));
 
     first.abort();
@@ -1660,8 +1735,12 @@ async fn a_sent_aborted_request_retires_its_id_until_the_late_reply_arrives() {
         .expect("notification arrived instead of hanging")
         .expect("notification present");
 
-    let retry_sent =
-        recv_request_matching(&mut requests_rx, |message| is_slow_request(message, 9)).await;
+    let retry_sent = recv_request_matching(
+        &mut requests_rx,
+        |message| is_slow_request(message, 9),
+        "slow.request with id 9",
+    )
+    .await;
     assert_eq!(retry_sent["id"], json!(9));
     let _ = inject_tx.send(json!({"jsonrpc": "2.0", "id": 9, "result": {"attempt": 2}}));
     let result = tokio::time::timeout(std::time::Duration::from_secs(5), reuse)
@@ -1739,8 +1818,12 @@ async fn a_queued_cancel_is_not_written_after_the_late_reply_arrives() {
             .request_with_id(9, "slow.request", json!({}))
             .await
     });
-    let _sent =
-        recv_request_matching(&mut requests_rx, |message| is_slow_request(message, 9)).await;
+    let _sent = recv_request_matching(
+        &mut requests_rx,
+        |message| is_slow_request(message, 9),
+        "slow.request with id 9",
+    )
+    .await;
 
     // Another request then stalls mid-frame and holds the writer lock, so
     // the abort's cancellation frame queues behind it.
@@ -1784,10 +1867,18 @@ async fn a_queued_cancel_is_not_written_after_the_late_reply_arrives() {
         .expect("notification present");
 
     release_stalled_write(&transport_state);
-    let _stalled_sent =
-        recv_request_matching(&mut requests_rx, |message| is_slow_request(message, 42)).await;
-    let _retry_sent =
-        recv_request_matching(&mut requests_rx, |message| is_slow_request(message, 9)).await;
+    let _stalled_sent = recv_request_matching(
+        &mut requests_rx,
+        |message| is_slow_request(message, 42),
+        "slow.request with id 42",
+    )
+    .await;
+    let _retry_sent = recv_request_matching(
+        &mut requests_rx,
+        |message| is_slow_request(message, 9),
+        "slow.request with id 9",
+    )
+    .await;
     let _ = inject_tx.send(json!({"jsonrpc": "2.0", "id": 9, "result": {"attempt": 2}}));
     let result = tokio::time::timeout(std::time::Duration::from_secs(10), reuse)
         .await
@@ -1821,7 +1912,7 @@ async fn a_queued_cancel_is_not_written_after_the_late_reply_arrives() {
 }
 
 #[tokio::test]
-async fn a_queued_cancel_is_not_written_after_its_retirement_is_evicted() {
+async fn exceeding_the_retirement_bound_invalidates_the_session_instead_of_evicting() {
     // Same scripted bridge as the queued-cancel test above: report every
     // frame, answer only `initialize`, and write injected responses (each
     // followed by a notification proving the client dispatched it).
@@ -1881,9 +1972,8 @@ async fn a_queued_cancel_is_not_written_after_its_retirement_is_evicted() {
     client.initialize().await.expect("handshake succeeds");
     let client = Arc::new(client);
 
-    // 128 requests whose frames complete now. Aborting them while the writer
-    // is stalled retires each one, and the last retirement evicts the
-    // aborted attempt's retirement below at the 128 bound.
+    // 128 requests whose frames complete now; aborting them while stalled
+    // retires each and exceeds the 128 bound.
     let mut fillers = Vec::new();
     for offset in 0..128u64 {
         let id = 1000 + offset;
@@ -1893,8 +1983,12 @@ async fn a_queued_cancel_is_not_written_after_its_retirement_is_evicted() {
                 .request_with_id(id, "slow.request", json!({}))
                 .await
         });
-        let _sent =
-            recv_request_matching(&mut requests_rx, |message| is_slow_request(message, id)).await;
+        let _sent = recv_request_matching(
+            &mut requests_rx,
+            |message| is_slow_request(message, id),
+            &format!("slow.request with id {id}"),
+        )
+        .await;
         fillers.push(filler);
     }
 
@@ -1904,8 +1998,18 @@ async fn a_queued_cancel_is_not_written_after_its_retirement_is_evicted() {
             .request_with_id(9, "slow.request", json!({}))
             .await
     });
-    let _sent =
-        recv_request_matching(&mut requests_rx, |message| is_slow_request(message, 9)).await;
+    let _sent = recv_request_matching(
+        &mut requests_rx,
+        |message| is_slow_request(message, 9),
+        "slow.request with id 9",
+    )
+    .await;
+
+    let captured_before_reuse = transport_state
+        .lock()
+        .expect("interrupted-write state poisoned")
+        .captured
+        .len();
 
     // Another request then stalls mid-frame and holds the writer lock, so
     // the abort's cancellation frame queues behind it.
@@ -1927,8 +2031,8 @@ async fn a_queued_cancel_is_not_written_after_its_retirement_is_evicted() {
         .expect_err("aborted request does not settle with a result");
     assert!(join_error.is_cancelled(), "error: {join_error}");
 
-    // Retire every filler; the last retirement evicts id 9's retirement
-    // (the oldest entry) while its cancellation is still queued.
+    // Retire every filler; exceeding the bound with id 9 outstanding
+    // invalidates the session instead of freeing its id.
     for filler in &fillers {
         filler.abort();
     }
@@ -1943,9 +2047,8 @@ async fn a_queued_cancel_is_not_written_after_its_retirement_is_evicted() {
             .await
     });
 
-    // The aborted attempt's late reply arrives after its retirement was
-    // evicted, while its cancellation frame is still queued. The queued
-    // cancellation must not be written afterwards.
+    // The late response arrives while cancellation is queued; the dead
+    // session drops it and no reuse registers.
     let _ = inject_tx.send(json!({"jsonrpc": "2.0", "id": 9, "result": {"attempt": 1}}));
     tokio::time::timeout(std::time::Duration::from_secs(10), sink_rx.recv())
         .await
@@ -1953,17 +2056,35 @@ async fn a_queued_cancel_is_not_written_after_its_retirement_is_evicted() {
         .expect("notification present");
 
     release_stalled_write(&transport_state);
-    let _stalled_sent =
-        recv_request_matching(&mut requests_rx, |message| is_slow_request(message, 42)).await;
-    let _retry_sent =
-        recv_request_matching(&mut requests_rx, |message| is_slow_request(message, 9)).await;
-    let _ = inject_tx.send(json!({"jsonrpc": "2.0", "id": 9, "result": {"attempt": 2}}));
-    let result = tokio::time::timeout(std::time::Duration::from_secs(10), reuse)
+    let _stalled_sent = recv_request_matching(
+        &mut requests_rx,
+        |message| is_slow_request(message, 42),
+        "slow.request with id 42",
+    )
+    .await;
+    let reuse_error = tokio::time::timeout(std::time::Duration::from_secs(10), reuse)
         .await
         .expect("reuse settled instead of hanging")
         .expect("reuse task finishes")
-        .expect("reuse succeeds with its own response");
-    assert_eq!(result, json!({"attempt": 2}));
+        .expect_err("reuse fails on the invalidated session");
+    assert!(
+        matches!(
+            &reuse_error,
+            BridgeError::Protocol(message)
+                if message.contains("timed-out requests awaiting late responses")
+        ),
+        "error: {reuse_error}"
+    );
+    // Yield so a wrongly freed reuse would send its frame here.
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+        while let Ok(message) = requests_rx.try_recv() {
+            assert!(
+                !is_slow_request(&message, 9),
+                "reuse frame was sent after the bound was exceeded: {message}"
+            );
+        }
+    }
 
     let cancel_frame =
         json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": 9 } });
@@ -1988,7 +2109,16 @@ async fn a_queued_cancel_is_not_written_after_its_retirement_is_evicted() {
         !captured
             .windows(cancel_bytes.len())
             .any(|window| window == cancel_bytes.as_slice()),
-        "a cancellation was written after its attempt had already replied"
+        "a cancellation was written for id 9 after the session was invalidated"
+    );
+    let reuse_frame = json!({ "jsonrpc": "2.0", "id": 9, "method": "slow.request", "params": {} });
+    let mut reuse_bytes = serde_json::to_vec(&reuse_frame).expect("serialize reuse frame");
+    reuse_bytes.push(b'\n');
+    assert!(
+        !captured[captured_before_reuse..]
+            .windows(reuse_bytes.len())
+            .any(|window| window == reuse_bytes.as_slice()),
+        "reuse frame was written after the bound was exceeded"
     );
 
     stalled.abort();
@@ -2182,7 +2312,12 @@ async fn retire_by_timeout(
             .request_with_id(id, "slow.request", json!({}))
             .await
     });
-    let _sent = recv_request_matching(requests, |message| is_slow_request(message, id)).await;
+    let _sent = recv_request_matching(
+        requests,
+        |message| is_slow_request(message, id),
+        &format!("slow.request with id {id}"),
+    )
+    .await;
     tokio::time::advance(BRIDGE_REQUEST_TIMEOUT + std::time::Duration::from_secs(1)).await;
     let error = request
         .await
@@ -2284,10 +2419,14 @@ async fn a_consumed_retirement_cannot_evict_a_live_reretirement() {
     // Drain every reported frame up to a marker cancellation so the reuse
     // check below starts from an empty channel.
     client.cancel(9999).await.expect("drain marker was sent");
-    let _marker = recv_request_matching(&mut requests_rx, |message| {
-        message.get("method").and_then(Value::as_str) == Some("$/cancelRequest")
-            && message["params"]["id"] == json!(9999)
-    })
+    let _marker = recv_request_matching(
+        &mut requests_rx,
+        |message| {
+            message.get("method").and_then(Value::as_str) == Some("$/cancelRequest")
+                && message["params"]["id"] == json!(9999)
+        },
+        "$/cancelRequest with id 9999",
+    )
     .await;
 
     let reuse_client = Arc::clone(&client);
@@ -2314,8 +2453,12 @@ async fn a_consumed_retirement_cannot_evict_a_live_reretirement() {
         .recv()
         .await
         .expect("notification after the second late reply");
-    let _retry_sent =
-        recv_request_matching(&mut requests_rx, |message| is_slow_request(message, 77)).await;
+    let _retry_sent = recv_request_matching(
+        &mut requests_rx,
+        |message| is_slow_request(message, 77),
+        "slow.request with id 77",
+    )
+    .await;
     let result = reuse
         .await
         .expect("reuse task finishes")

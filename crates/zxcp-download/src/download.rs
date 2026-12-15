@@ -277,8 +277,102 @@ fn attempt_dirs(chapter: &Path) -> Vec<PathBuf> {
     dirs.into_iter().map(|(_, path)| path).collect()
 }
 
-/// Allocates a fresh attempt directory above the highest existing
-/// attempt suffix; `create_dir` makes allocation atomic.
+/// Sidecar beside the container, so removing the container does not discard the record.
+/// Read with markers as a maximum; rewriting it alone could let a stale writer lower the mark.
+fn attempt_high_water_path(chapter: &Path) -> PathBuf {
+    let container = chapter
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(".staging");
+    let file_name = format!(
+        ".attempt-high-water-{}",
+        container.strip_prefix('.').unwrap_or(container)
+    );
+    chapter.parent().map_or_else(
+        || chapter.join(&file_name),
+        |parent| parent.join(&file_name),
+    )
+}
+
+fn attempt_high_water_marker_path(chapter: &Path, suffix: u64) -> PathBuf {
+    let target = attempt_high_water_path(chapter);
+    let file_name = target.file_name().map_or_else(
+        || format!(".attempt-high-water-staging-{suffix}"),
+        |name| format!("{}-{suffix}", name.to_string_lossy()),
+    );
+    target.parent().map_or_else(
+        || chapter.join(&file_name),
+        |parent| parent.join(&file_name),
+    )
+}
+
+/// Maximum of the legacy sidecar and every per-suffix marker beside the container.
+fn recorded_attempt_high_water(chapter: &Path) -> Option<u64> {
+    let target = attempt_high_water_path(chapter);
+    let mut recorded = fs::read_to_string(&target)
+        .ok()
+        .and_then(|text| text.trim().parse().ok());
+    let Some(legacy_name) = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+    else {
+        return recorded;
+    };
+    let Some(parent) = target.parent() else {
+        return recorded;
+    };
+    let prefix = format!("{legacy_name}-");
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let Some(suffix) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix(&prefix))
+                .and_then(|rest| rest.parse().ok())
+            else {
+                continue;
+            };
+            let is_file = entry
+                .path()
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink());
+            if is_file {
+                recorded = Some(recorded.map_or(suffix, |best| best.max(suffix)));
+            }
+        }
+    }
+    recorded
+}
+
+/// Marker via `create_new`: stale writers add low markers only, never lower the maximum.
+/// Suffix is in the name, so marker counts even if the process stops mid-write.
+fn record_attempt_high_water(chapter: &Path, suffix: u64) -> Result<(), String> {
+    let marker = attempt_high_water_marker_path(chapter, suffix);
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+    {
+        Ok(mut file) => {
+            let written = file
+                .write_all(format!("{suffix}\n").as_bytes())
+                .and_then(|()| file.sync_all());
+            drop(file);
+            if let Err(error) = written {
+                let _ = fs::remove_file(&marker);
+                return Err(error.to_string());
+            }
+            let _ = sync_parent_dir(&marker);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Allocate above live, recorded, and wall-clock suffixes; record marker before returning.
+/// Discarding attempts never removes markers, so a clock step back cannot lower the next suffix.
 fn allocate_attempt(chapter: &Path) -> Result<PathBuf, String> {
     let highest = attempt_dirs(chapter)
         .iter()
@@ -288,12 +382,20 @@ fn allocate_attempt(chapter: &Path) -> Result<PathBuf, String> {
                 .and_then(attempt_suffix)
         })
         .max();
-    let first = match highest {
-        None => 0,
-        Some(suffix) => suffix
+    let mut first = 0u64;
+    for suffix in [highest, recorded_attempt_high_water(chapter)]
+        .into_iter()
+        .flatten()
+    {
+        let next = suffix
             .checked_add(1)
-            .ok_or_else(|| "could not allocate an attempt staging directory".to_owned())?,
-    };
+            .ok_or_else(|| "could not allocate an attempt staging directory".to_owned())?;
+        first = first.max(next);
+    }
+    if let Ok(elapsed) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+        let now = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        first = first.max(now);
+    }
     for suffix in first..=first.saturating_add(10_000) {
         let name = if suffix == 0 {
             ".staging-attempt".to_owned()
@@ -302,7 +404,13 @@ fn allocate_attempt(chapter: &Path) -> Result<PathBuf, String> {
         };
         let path = chapter.join(name);
         match fs::create_dir(&path) {
-            Ok(()) => return Ok(path),
+            Ok(()) => {
+                if let Err(error) = record_attempt_high_water(chapter, suffix) {
+                    let _ = fs::remove_dir(&path);
+                    return Err(error);
+                }
+                return Ok(path);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.to_string()),
         }
@@ -482,6 +590,28 @@ fn write_staging_owner(staging: &Path, request: &ChapterRequest) -> Result<(), S
     Ok(())
 }
 
+/// Restore displaced `.owner` before ownership decision; a crashed reclaim must not look unowned.
+/// Without this, staged pages in that container would be abandoned for fresh staging.
+fn restore_displaced_owner(container: &Path) {
+    let Ok(entries) = fs::read_dir(container) else {
+        return;
+    };
+    let mut displaced: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".owner.reclaiming-")
+        })
+        .map(|entry| entry.path())
+        .collect();
+    displaced.sort();
+    for temporary in displaced {
+        restore_reclaimed_owner(container, &temporary);
+    }
+}
+
 fn prepare_paths(request: &ChapterRequest, padding_width: usize) -> Result<Paths, String> {
     let source = sanitize_segment(&request.source).map_err(|error| error.to_string())?;
     let series = sanitize_segment(&request.series_title).map_err(|error| error.to_string())?;
@@ -500,6 +630,18 @@ fn prepare_paths(request: &ChapterRequest, padding_width: usize) -> Result<Paths
     {
         Some(path) => {
             let candidate = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let owner_container = if candidate
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| attempt_suffix(name).is_some())
+            {
+                candidate
+                    .parent()
+                    .map_or_else(|| candidate.clone(), Path::to_path_buf)
+            } else {
+                candidate.clone()
+            };
+            restore_displaced_owner(&owner_container);
             // An attempt directory supplied directly is normalized back to
             // its chapter container, which stays the recorded staging path;
             // the attempt binding itself is redone after the claim.
@@ -592,12 +734,132 @@ fn remove_entry_path_strict(path: &Path) -> Result<(), String> {
     }
 }
 
+struct ContainerScan {
+    has_owner: bool,
+    reclaim_temp: Option<PathBuf>,
+    occupied: bool,
+}
+
+fn scan_staging_container(staging: &Path) -> Result<Option<ContainerScan>, String> {
+    let entries = match fs::read_dir(staging) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "cannot list staging directory {}: {error}",
+                staging.display()
+            ));
+        }
+    };
+    let mut scan = ContainerScan {
+        has_owner: false,
+        reclaim_temp: None,
+        occupied: false,
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".owner" {
+            scan.has_owner = true;
+        } else if name.starts_with(".owner.reclaiming-") {
+            scan.reclaim_temp = Some(entry.path());
+        } else {
+            scan.occupied = true;
+        }
+    }
+    Ok(Some(scan))
+}
+
+/// Hard link restores `.owner` only if absent; a recreated owner stands, temp drops.
+/// This keeps a rerun that bound while the owner was aside from losing its owner file.
+fn restore_reclaimed_owner(staging: &Path, temporary: &Path) {
+    let _ = fs::hard_link(temporary, staging.join(".owner"));
+    let _ = fs::remove_file(temporary);
+}
+
+/// Never unlink shared `.owner` on scan alone: rename aside, rescan, restore if a rerun bound.
+/// Rerun after rename recreates `.owner`, so live attempts keep their owner file.
+fn reclaim_staging_container(staging: &Path) -> Result<(), String> {
+    let Some(ContainerScan {
+        has_owner,
+        reclaim_temp,
+        occupied,
+    }) = scan_staging_container(staging)?
+    else {
+        return Ok(());
+    };
+    if occupied {
+        if !has_owner && let Some(temporary) = reclaim_temp {
+            restore_reclaimed_owner(staging, &temporary);
+        }
+        return Ok(());
+    }
+    // Take the owner aside so the rescan can spot a binding rerun.
+    let temporary = match reclaim_temp {
+        Some(temporary) => Some(temporary),
+        None if has_owner => {
+            static RECLAIM_COUNTER: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let sequence = RECLAIM_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let temporary = staging.join(format!(
+                ".owner.reclaiming-{}-{sequence}",
+                std::process::id()
+            ));
+            match fs::rename(staging.join(".owner"), &temporary) {
+                Ok(()) => Some(temporary),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        None => None,
+    };
+    if let Some(temporary) = &temporary {
+        let Some(ContainerScan {
+            has_owner,
+            occupied,
+            ..
+        }) = scan_staging_container(staging)?
+        else {
+            return Ok(());
+        };
+        if occupied || has_owner {
+            restore_reclaimed_owner(staging, temporary);
+            return Ok(());
+        }
+        match fs::remove_file(temporary) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                restore_reclaimed_owner(staging, temporary);
+                return Err(error.to_string());
+            }
+        }
+    }
+    match fs::remove_dir(staging) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            // A rerun may have populated the container between the scan
+            // and this removal; that is the expected shared-container
+            // outcome, not a cleanup failure. An empty container that
+            // still cannot be removed is a real failure and surfaces.
+            let occupied = fs::read_dir(staging).is_ok_and(|mut entries| entries.next().is_some());
+            if occupied {
+                Ok(())
+            } else {
+                Err(error.to_string())
+            }
+        }
+    }
+}
+
 /// Removes a completed run's own staging after `finish` records the job.
 ///
 /// Non-flat: deletes `own` recursively. Flat (`own` is the container):
 /// deletes non-attempt container entries except `.owner`. The container
 /// and its `.owner` are removed only when nothing else remains in it, so
 /// a rerun attempt inside the container always survives this cleanup.
+/// See [`reclaim_staging_container`] for rerun-safe reclamation.
 fn remove_completed_staging(
     staging: &Path,
     own: &Path,
@@ -647,46 +909,7 @@ fn remove_completed_staging(
             }
         }
     }
-    // Reclaim the container only when a fresh scan shows nothing but the
-    // owner file: removing the shared `.owner` while a rerun attempt
-    // remains would orphan that attempt's staged pages.
-    let entries = match fs::read_dir(staging) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(format!(
-                "cannot list staging directory {}: {error}",
-                staging.display()
-            ));
-        }
-    };
-    for entry in entries {
-        let entry = entry.map_err(|error| error.to_string())?;
-        if entry.file_name().to_string_lossy() != ".owner" {
-            return Ok(());
-        }
-    }
-    match fs::remove_file(staging.join(".owner")) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.to_string()),
-    }
-    match fs::remove_dir(staging) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => {
-            // A rerun may have populated the container between the scan
-            // and this removal; that is the expected shared-container
-            // outcome, not a cleanup failure. An empty container that
-            // still cannot be removed is a real failure and surfaces.
-            let occupied = fs::read_dir(staging).is_ok_and(|mut entries| entries.next().is_some());
-            if occupied {
-                Ok(())
-            } else {
-                Err(error.to_string())
-            }
-        }
-    }
+    reclaim_staging_container(staging)
 }
 
 /// Discards every non-metadata staging entry. The old manifest is left in
@@ -1051,6 +1274,19 @@ fn remove_if_still_owned(path: &Path, identity: &Option<FileIdentity>) -> Result
     }
 }
 
+/// Bounded digest prefix leaves room for a temp even at the filename limit.
+/// Deterministic, so a later sweep derives the same prefix for this destination.
+fn adoption_temp_prefix(path: &Path) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.to_string_lossy().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!(".adopting-{hash:016x}-")
+}
+
+/// Exclusively owned adoption temp beside `path`.
+/// `create_new` steps past crashed leftovers instead of reusing them.
 fn adoption_temp(path: &Path) -> Result<PathBuf, String> {
     let parent = path
         .parent()
@@ -1061,7 +1297,30 @@ fn adoption_temp(path: &Path) -> Result<PathBuf, String> {
     if file_name.is_empty() {
         return Err(format!("published file has no name: {}", path.display()));
     }
-    Ok(parent.join(format!(".{file_name}.adopting-{}", std::process::id())))
+    static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let prefix = adoption_temp_prefix(path);
+    for _ in 0..10_000 {
+        let sequence = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(format!("{prefix}{}-{sequence}", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_file) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot create adoption temporary for {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "cannot allocate adoption temporary for {}",
+        path.display()
+    ))
 }
 
 /// Removes adoption temporaries left for this same file by a crashed
@@ -1077,12 +1336,15 @@ fn sweep_stale_adoption_temps(path: &Path) {
     else {
         return;
     };
-    let prefix = format!(".{file_name}.adopting-");
+    // Legacy prefix also heals leftovers from older builds.
+    let prefix = adoption_temp_prefix(path);
+    let legacy_prefix = format!(".{file_name}.adopting-");
     let Ok(entries) = fs::read_dir(parent) else {
         return;
     };
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&prefix) && !name.starts_with(&legacy_prefix) {
             continue;
         }
         let stale = entry.path();
@@ -1098,22 +1360,54 @@ fn sweep_stale_adoption_temps(path: &Path) {
 /// Copies one verified file to a synced sibling adoption temporary. A
 /// failed copy removes the temporary and leaves the original untouched,
 /// so the caller can prepare both copies before renaming either over
-/// its original.
+/// its original. Retry once with a fresh temporary if a sweep unlinked this one.
+/// Other errors are returned unchanged.
 fn copy_to_adoption_temp(path: &Path) -> Result<PathBuf, String> {
-    let temporary = adoption_temp(path)?;
-    sweep_stale_adoption_temps(path);
-    let copied = fs::copy(path, &temporary)
-        .map_err(|error| format!("cannot adopt {}: {error}", path.display()))
-        .and_then(|_| {
-            sync_file(&temporary)
-                .map_err(|error| format!("cannot adopt {}: {error}", path.display()))
-        });
-    match copied {
-        Ok(()) => Ok(temporary),
-        Err(message) => {
-            let _ = fs::remove_file(&temporary);
-            Err(message)
+    for attempt in 0..2 {
+        // Sweep before creating our own temporary, so the sweep cannot
+        // remove the live copy it is about to prepare.
+        sweep_stale_adoption_temps(path);
+        let temporary = adoption_temp(path)?;
+        let copied = fs::copy(path, &temporary)
+            .map_err(|error| format!("cannot adopt {}: {error}", path.display()))
+            .and_then(|_| {
+                sync_file(&temporary)
+                    .map_err(|error| format!("cannot adopt {}: {error}", path.display()))
+            });
+        match copied {
+            Ok(()) => return Ok(temporary),
+            Err(_) if attempt == 0 && !temporary.exists() => {}
+            Err(message) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(message);
+            }
         }
+    }
+    Err(format!(
+        "cannot adopt {}: adoption temporary vanished",
+        path.display()
+    ))
+}
+
+/// Retry once with a fresh copy if a sweep unlinked the temp before this rename.
+/// Other errors, and a failed retry, surface unchanged.
+fn rename_adoption_temp<F>(temporary: &Path, target: &Path, rename: &F) -> Result<(), String>
+where
+    F: Fn(&Path, &Path) -> Result<(), std::io::Error>,
+{
+    match rename(temporary, target) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !temporary.exists() => {
+            let retry_temp = copy_to_adoption_temp(target)?;
+            match rename(&retry_temp, target) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let _ = fs::remove_file(&retry_temp);
+                    Err(format!("cannot adopt {}: {error}", target.display()))
+                }
+            }
+        }
+        Err(error) => Err(format!("cannot adopt {}: {error}", target.display())),
     }
 }
 
@@ -1121,6 +1415,13 @@ fn copy_to_adoption_temp(path: &Path) -> Result<PathBuf, String> {
 /// predecessor recorded the originals' identities when it published, so
 /// its refused-finish cleanup will not match these paths.
 fn transfer_adopted_ownership(marker: &PublishedArchive) -> Result<(), String> {
+    transfer_adopted_ownership_with(marker, &|from, to| fs::rename(from, to))
+}
+
+fn transfer_adopted_ownership_with<F>(marker: &PublishedArchive, rename: &F) -> Result<(), String>
+where
+    F: Fn(&Path, &Path) -> Result<(), std::io::Error>,
+{
     // Both copies are prepared before either rename, so a failure while
     // copying leaves both originals (and the marker) untouched and a
     // rerun can adopt again cleanly.
@@ -1132,17 +1433,14 @@ fn transfer_adopted_ownership(marker: &PublishedArchive) -> Result<(), String> {
             return Err(message);
         }
     };
-    if let Err(error) = fs::rename(&destination_temp, &marker.destination) {
+    if let Err(message) = rename_adoption_temp(&destination_temp, &marker.destination, rename) {
         let _ = fs::remove_file(&destination_temp);
         let _ = fs::remove_file(&cover_temp);
-        return Err(format!(
-            "cannot adopt {}: {error}",
-            marker.destination.display()
-        ));
+        return Err(message);
     }
-    if let Err(error) = fs::rename(&cover_temp, &marker.cover) {
+    if let Err(message) = rename_adoption_temp(&cover_temp, &marker.cover, rename) {
         let _ = fs::remove_file(&cover_temp);
-        return Err(format!("cannot adopt {}: {error}", marker.cover.display()));
+        return Err(message);
     }
     sync_parent_dir(&marker.destination)
         .map_err(|error| format!("cannot adopt {}: {error}", marker.destination.display()))?;
@@ -1490,6 +1788,16 @@ fn flatten<T, E: std::fmt::Display>(
     }
 }
 
+/// Never record under a lost claim: gated stores refuse, ungated ones could hit the successor row.
+/// Retained-file diagnostics stay in `message`; valid-claim failures use [`fail_chapter`].
+fn claim_lost_failure(staging: &Path, message: String) -> ChapterFailure {
+    ChapterFailure {
+        message,
+        staging: Some(staging.to_path_buf()),
+        failed_pages: Vec::new(),
+    }
+}
+
 async fn fail_chapter<J>(
     job: &J,
     staging: Option<&Path>,
@@ -1639,15 +1947,7 @@ where
                     (false, false) => String::new(),
                 };
                 let message = format!("cannot record completed download job: {message}{retained}");
-                return Err(fail_chapter(
-                    job,
-                    Some(&paths.staging),
-                    published.total,
-                    published.pages,
-                    &message,
-                    Vec::new(),
-                )
-                .await);
+                return Err(claim_lost_failure(&paths.staging, message));
             }
             Err(FinishError::Other(message)) => {
                 warning = Some(format!("cannot record completed download job: {message}"));
@@ -1801,15 +2101,7 @@ where
         Ok(()) | Err(FinishError::Other(_)) => {}
         Err(FinishError::ClaimLost(message)) => {
             let message = format!("cannot verify download job claim before publishing: {message}");
-            return Err(fail_chapter(
-                job,
-                Some(&paths.staging),
-                total,
-                downloaded,
-                &message,
-                Vec::new(),
-            )
-            .await);
+            return Err(claim_lost_failure(&paths.staging, message));
         }
     }
     let cover_desired = paths.series_dir.join(format!("cover.{cover_extension}"));
@@ -1940,15 +2232,7 @@ where
                 message.push_str("; ");
                 message.push_str(&notes.join("; "));
             }
-            return Err(fail_chapter(
-                job,
-                Some(&paths.staging),
-                total,
-                downloaded,
-                &message,
-                Vec::new(),
-            )
-            .await);
+            return Err(claim_lost_failure(&paths.staging, message));
         }
         Err(FinishError::Other(message)) => {
             warning = Some(format!("cannot record completed download job: {message}"));
@@ -1980,7 +2264,10 @@ mod tests {
     use std::{
         fs,
         path::Path,
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
     use tokio::sync::Semaphore;
@@ -2238,6 +2525,157 @@ mod tests {
             adoption_temp_names(root.path()) == [".other.cbz.adopting-999999"],
             "adoption left its own temporaries behind"
         );
+    }
+
+    #[test]
+    fn adoption_retries_once_when_a_concurrent_sweep_unlinks_the_live_temporary() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let destination = root.path().join("Chapter 001.cbz");
+        let cover = root.path().join("cover.png");
+        fs::write(&destination, b"archive bytes").expect("write archive");
+        fs::write(&cover, b"cover bytes").expect("write cover");
+        // First rename loses its temp to a racing sweep; later renames proceed.
+        let renames = Arc::new(AtomicUsize::new(0));
+        let racing_rename = move |from: &Path, to: &Path| {
+            if renames.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = fs::remove_file(from);
+            }
+            fs::rename(from, to)
+        };
+
+        super::transfer_adopted_ownership_with(&adopted_marker(root.path()), &racing_rename)
+            .expect("adoption retries the vanished temporary once");
+
+        assert_eq!(
+            fs::read(&destination).expect("read archive"),
+            b"archive bytes"
+        );
+        assert_eq!(fs::read(&cover).expect("read cover"), b"cover bytes");
+        assert!(
+            adoption_temp_names(root.path()).is_empty(),
+            "retried adoption left temporaries behind"
+        );
+    }
+
+    #[test]
+    fn allocate_attempt_stays_above_the_recorded_high_water_after_live_dirs_are_discarded() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let chapter = root.path().join(".staging");
+        fs::create_dir(&chapter).expect("create staging container");
+        let live = super::allocate_attempt(&chapter).expect("allocate a live attempt");
+        // Seed above live dirs and wall clock, as discarded earlier attempts would leave it.
+        let seeded = 8_000_000_000_000_000_000u64;
+        let sidecar = root.path().join(".attempt-high-water-staging");
+        fs::write(&sidecar, format!("{seeded}\n")).expect("seed the high-water sidecar");
+
+        let next = super::allocate_attempt(&chapter).expect("allocate above the sidecar");
+        let suffix_of = |path: &Path| {
+            super::attempt_suffix(
+                path.file_name()
+                    .expect("attempt name")
+                    .to_str()
+                    .expect("utf8"),
+            )
+            .expect("attempt directory name")
+        };
+        assert!(
+            suffix_of(&next) > seeded,
+            "allocation reused a suffix at or below the recorded high water"
+        );
+        assert!(
+            super::attempt_suffix(".attempt-high-water-staging").is_none(),
+            "the sidecar was mistaken for an attempt directory"
+        );
+
+        fs::remove_dir_all(&live).expect("discard the live attempt");
+        fs::remove_dir_all(&next).expect("discard the next attempt");
+        let after_discard =
+            super::allocate_attempt(&chapter).expect("allocate after discarding every attempt");
+        assert!(
+            suffix_of(&after_discard) > seeded,
+            "discarding every attempt lowered the next suffix to the wall clock"
+        );
+        assert_eq!(
+            super::recorded_attempt_high_water(&chapter),
+            Some(suffix_of(&after_discard))
+        );
+    }
+
+    #[test]
+    fn a_stale_lower_suffix_recorded_after_a_higher_one_keeps_the_high_water() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let chapter = root.path().join(".staging");
+        fs::create_dir(&chapter).expect("create staging container");
+
+        super::record_attempt_high_water(&chapter, 100).expect("record the higher suffix");
+        super::record_attempt_high_water(&chapter, 50).expect("record the lower suffix");
+        assert_eq!(
+            super::recorded_attempt_high_water(&chapter),
+            Some(100),
+            "a lower suffix recorded afterward lowered the high-water mark"
+        );
+
+        // Stale writer renames its lower value over the legacy sidecar last.
+        fs::write(super::attempt_high_water_path(&chapter), "50\n")
+            .expect("write the stale legacy sidecar");
+        assert_eq!(
+            super::recorded_attempt_high_water(&chapter),
+            Some(100),
+            "a stale legacy overwrite lowered the high-water mark"
+        );
+    }
+
+    #[test]
+    fn reclaiming_a_quiet_container_removes_it() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let staging = root.path().join(".staging");
+        fs::create_dir(&staging).expect("create staging container");
+        fs::write(staging.join(".owner"), b"owner text\n").expect("write owner");
+
+        super::reclaim_staging_container(&staging).expect("reclaim quiet container");
+
+        assert!(!staging.exists(), "quiet container was not removed");
+    }
+
+    #[test]
+    fn reclaiming_a_container_with_a_live_attempt_preserves_its_owner() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let staging = root.path().join(".staging");
+        let attempt = staging.join(".staging-attempt");
+        fs::create_dir_all(&attempt).expect("create attempt directory");
+        fs::write(staging.join(".owner"), b"owner text\n").expect("write owner");
+        fs::write(attempt.join("001.png"), b"page").expect("write staged page");
+
+        super::reclaim_staging_container(&staging).expect("reclaim occupied container");
+
+        assert!(attempt.is_dir(), "live attempt was removed");
+        assert_eq!(
+            fs::read(staging.join(".owner")).expect("read owner"),
+            b"owner text\n",
+            "live attempt was left in a container with no owner file"
+        );
+    }
+
+    #[test]
+    fn reclaiming_restores_an_owner_displaced_by_a_racing_rerun_bind() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let staging = root.path().join(".staging");
+        let attempt = staging.join(".staging-attempt");
+        fs::create_dir_all(&attempt).expect("create attempt directory");
+        fs::write(attempt.join("001.png"), b"page").expect("write staged page");
+        // Racing bind left the attempt live, with no `.owner` and only the reclaim temp.
+        let temporary = staging.join(".owner.reclaiming-999999-0");
+        fs::write(&temporary, b"owner text\n").expect("write displaced owner");
+
+        super::reclaim_staging_container(&staging).expect("reclaim raced container");
+
+        assert!(attempt.is_dir(), "live attempt was removed");
+        assert_eq!(
+            fs::read(staging.join(".owner")).expect("read restored owner"),
+            b"owner text\n",
+            "displaced owner was not restored for the live attempt"
+        );
+        assert!(!temporary.exists(), "reclaim temporary was left behind");
     }
 
     #[test]

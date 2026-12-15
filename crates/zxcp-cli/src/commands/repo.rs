@@ -616,69 +616,52 @@ pub(crate) async fn run_repo_remove(
             json,
         );
     }
-    if !yes {
-        // Prompt with the inspected count, then re-read it before deleting and
-        // prompt again while the count grows past what was shown. An install can
-        // still commit between the last re-read and the delete transaction, so
-        // the prompt can lag by that install; the reported count always comes
-        // from inside the delete transaction.
-        let mut count = installed_count;
-        let mut shown_count = 0;
-        loop {
-            if count > shown_count {
-                let prompt = format!(
-                    "repository {} ({}) has {count} installed extension(s); remove it? [y/N]",
-                    escape_terminal(&target.name),
-                    target.index_url
+    // The delete transaction rechecks the approved count; growth reprompts.
+    // With --yes the approved count is unbounded.
+    let mut count = installed_count;
+    let mut approved_count = 0;
+    let installed_count = loop {
+        if !yes && count > approved_count {
+            let prompt = format!(
+                "repository {} ({}) has {count} installed extension(s); remove it? [y/N]",
+                escape_terminal(&target.name),
+                target.index_url
+            );
+            let accepted = confirm_prompt(&prompt, yes, stderr, confirmation).await;
+            if !accepted {
+                return Failure::ConfirmationRequired.report_with_details(
+                    stdout,
+                    stderr,
+                    "removal needs confirmation because installed extensions came from this repository; pass --yes or answer y at the prompt to confirm",
+                    json,
+                    &json!({
+                        "installedExtensions": count,
+                        "indexUrl": target.index_url,
+                    }),
                 );
-                let accepted = confirm_prompt(&prompt, yes, stderr, confirmation).await;
-                if !accepted {
-                    return Failure::ConfirmationRequired.report_with_details(
-                        stdout,
-                        stderr,
-                        "removal needs confirmation because installed extensions came from this repository; pass --yes or answer y at the prompt to confirm",
-                        json,
-                        &json!({
-                            "installedExtensions": count,
-                            "indexUrl": target.index_url,
-                        }),
-                    );
-                }
-                shown_count = count;
             }
-            let fresh_database = database.clone();
-            let fresh_url = target.index_url.clone();
-            let fresh = match tokio::task::spawn_blocking(move || {
-                let store = Store::open(&fresh_database)?;
-                store.installed_count_for_index_url(&fresh_url)
-            })
-            .await
-            {
-                Ok(Ok(fresh)) => fresh,
-                Ok(Err(error)) => {
-                    return Failure::Error.report(stdout, stderr, &error.to_string(), json);
-                }
-                Err(error) => {
-                    return Failure::Error.report(stdout, stderr, &error.to_string(), json);
-                }
-            };
-            if fresh <= shown_count {
-                break;
-            }
-            count = fresh;
+            approved_count = count;
         }
-    }
-    let remove_database = database.clone();
-    let inspected = target.clone();
-    let installed_count = match tokio::task::spawn_blocking(move || {
-        let store = Store::open(&remove_database)?;
-        store.remove_repository_if_unchanged(&inspected)
-    })
-    .await
-    {
-        Ok(Ok(kept)) => kept,
-        Ok(Err(error)) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
-        Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
+        let approved = if yes { None } else { Some(approved_count) };
+        let remove_database = database.clone();
+        let inspected = target.clone();
+        let kept = match tokio::task::spawn_blocking(move || {
+            let store = Store::open(&remove_database)?;
+            store.remove_repository_if_unchanged_within_approved_count(&inspected, approved)
+        })
+        .await
+        {
+            Ok(Ok(kept)) => kept,
+            Ok(Err(error)) => {
+                return Failure::Error.report(stdout, stderr, &error.to_string(), json);
+            }
+            Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
+        };
+        if !yes && kept > approved_count {
+            count = kept;
+            continue;
+        }
+        break kept;
     };
     let data = json!({
         "ok": true,

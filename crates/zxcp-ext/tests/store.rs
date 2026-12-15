@@ -1264,6 +1264,73 @@ fn reusing_a_legacy_job_preserves_the_explicit_source_identity() {
 }
 
 #[test]
+fn a_claimed_legacy_job_is_not_relabeled_by_an_explicit_identity() {
+    let (_dir, path) = temp_db("claimed-legacy-label");
+    let store = Store::open(&path).expect("open database");
+
+    let legacy = store
+        .insert_job(
+            "https://series.test/a/60",
+            "https://series.test/a",
+            "Shared Name",
+        )
+        .expect("queue legacy job");
+    let token = store
+        .mark_job_downloading(legacy, "/tmp/staging-a")
+        .expect("claim legacy job for source A");
+
+    let other = store
+        .insert_job_with_source(
+            "https://series.test/a/60",
+            "https://series.test/a",
+            "Shared Name",
+            Some("102"),
+            Some("/tmp/extension-2.jar"),
+        )
+        .expect("queue explicit identity over a claimed legacy job");
+
+    assert_ne!(
+        other, legacy,
+        "explicit identity for source B reused source A's claimed legacy job"
+    );
+    assert_eq!(store.find_unfinished_jobs().expect("list jobs").len(), 2);
+    let claimed = store
+        .find_job(legacy)
+        .expect("read claimed job")
+        .expect("claimed job exists");
+    assert_eq!(claimed.state, "downloading");
+    assert!(
+        claimed.source_id.is_none() && claimed.jar_path.is_none(),
+        "claimed legacy job was relabeled: {claimed:?}"
+    );
+
+    store
+        .finish_job_claimed(legacy, &token, "/tmp/staging-a", 1, 1)
+        .expect("source A worker still finishes its claimed job");
+
+    assert_eq!(
+        store
+            .find_unfinished_job_for("https://series.test/a/60", "102", "/tmp/extension-2.jar")
+            .expect("look up source B job")
+            .expect("source B job exists")
+            .id,
+        other,
+        "source B job was displaced by source A's finish"
+    );
+    assert!(
+        store
+            .find_latest_job_staging(
+                "https://series.test/a/60",
+                Some("102"),
+                Some("/tmp/extension-2.jar")
+            )
+            .expect("look up source B staging")
+            .is_none(),
+        "source A's result was recorded under source B's identity"
+    );
+}
+
+#[test]
 fn a_second_claim_on_a_downloading_job_is_refused() {
     let (_dir, path) = temp_db("second-claim");
     let store = Store::open(&path).expect("open database");

@@ -365,26 +365,84 @@ fn signal_pid(pid: u32, signal: &str) {
     assert!(status.success(), "kill {signal} {pid} failed");
 }
 
-/// Bounded poll until `kill -0 <pid>` reports the process is gone.
+/// Whether `pid` is live; `kill -0` also succeeds for zombies, so check
+/// the Linux `/proc` state.
+#[cfg(unix)]
+fn pid_is_live(pid: u32) -> bool {
+    let exists = StdCommand::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if !exists {
+        return false;
+    }
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        && let Some(close) = stat.rfind(')')
+        && let Some(state) = stat[close + 1..].trim_start().chars().next()
+    {
+        return !matches!(state, 'Z' | 'X' | 'x');
+    }
+    true
+}
+
+/// Bounded poll until the process is gone or only an unreaped zombie remains.
 #[cfg(unix)]
 fn wait_until_pid_gone(pid: u32) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        let gone = StdCommand::new("kill")
-            .arg("-0")
-            .arg(pid.to_string())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|status| !status.success())
-            .unwrap_or(false);
-        if gone {
+        if !pid_is_live(pid) {
             return true;
         }
         if std::time::Instant::now() >= deadline {
             return false;
         }
         std::thread::yield_now();
+    }
+}
+
+/// Kills the spawned CLI and probe grandchild on every exit path.
+/// Cleanup is best-effort on panics; the tested SIGINT uses `signal_pid`.
+#[cfg(unix)]
+struct ProcessCleanup {
+    child: Option<std::process::Child>,
+    grandchild_pid: Option<u32>,
+    grandchild_pid_path: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl ProcessCleanup {
+    fn known_grandchild_pid(&self) -> Option<u32> {
+        self.grandchild_pid.or_else(|| {
+            std::fs::read_to_string(&self.grandchild_pid_path)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+        })
+    }
+
+    fn kill_grandchild(&self) {
+        if let Some(pid) = self.known_grandchild_pid() {
+            let _ = StdCommand::new("kill")
+                .arg("-KILL")
+                .arg(pid.to_string())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessCleanup {
+    fn drop(&mut self) {
+        self.kill_grandchild();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -410,7 +468,7 @@ fn ctrl_c_during_a_blocked_probe_exits_130_and_kills_the_probe_group() {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
         .expect("make fake java executable");
 
-    let mut child = cli()
+    let child = cli()
         .args(["--data-dir"])
         .arg(data_dir.path())
         .arg("handshake")
@@ -420,6 +478,11 @@ fn ctrl_c_during_a_blocked_probe_exits_130_and_kills_the_probe_group() {
         .spawn()
         .expect("spawn zxcp");
     let cli_pid = child.id();
+    let mut cleanup = ProcessCleanup {
+        child: Some(child),
+        grandchild_pid: None,
+        grandchild_pid_path: grandchild_pid_path.clone(),
+    };
 
     // Bounded wait until the probe wrapper is running and has recorded the
     // grandchild pid; only then is the CLI certainly blocked in the probe
@@ -433,25 +496,25 @@ fn ctrl_c_during_a_blocked_probe_exits_130_and_kills_the_probe_group() {
             break pid;
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
             panic!("probe wrapper did not start");
         }
         std::thread::yield_now();
     };
+    cleanup.grandchild_pid = Some(grandchild_pid);
 
     signal_pid(cli_pid, "-INT");
 
-    // Bounded wait for the CLI to exit; kill it before panicking on a hang
-    // so the test does not leak the process (or its probe group).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let status = loop {
-        match child.try_wait().expect("poll zxcp exit") {
+        let waited = cleanup
+            .child
+            .as_mut()
+            .expect("child held by cleanup guard")
+            .try_wait()
+            .expect("poll zxcp exit");
+        match waited {
             Some(status) => break status,
             None if std::time::Instant::now() >= deadline => {
-                signal_pid(grandchild_pid, "-KILL");
-                let _ = child.kill();
-                let _ = child.wait();
                 panic!("zxcp did not exit within the bound after SIGINT");
             }
             None => std::thread::yield_now(),
@@ -465,9 +528,10 @@ fn ctrl_c_during_a_blocked_probe_exits_130_and_kills_the_probe_group() {
         status.code()
     );
     if !wait_until_pid_gone(grandchild_pid) {
-        signal_pid(grandchild_pid, "-KILL");
         panic!("probe grandchild survived SIGINT to zxcp");
     }
+    // Verified gone; the guard must not signal a possibly reused pid.
+    cleanup.grandchild_pid = None;
 }
 
 struct RejectingFetcher;

@@ -17,7 +17,7 @@ use tokio::{io::AsyncReadExt, process::Command};
 
 use crate::{
     jre::managed_java_path,
-    process::{ChildGroupGuard, kill_tree},
+    process::{ChildGroupGuard, kill_tree, kill_tree_blocking},
 };
 
 /// The lowest Java version the CLI can use.
@@ -160,6 +160,45 @@ impl CommandProbe {
     }
 }
 
+/// Owns a probe child and its group registration until cleanup completes.
+/// Dropping the future runs no awaited cleanup, so `Drop` signals the group.
+/// Field order releases the registration before the child handle drops.
+struct ProbeChild {
+    _group: Option<ChildGroupGuard>,
+    child: tokio::process::Child,
+    cleaned: bool,
+}
+
+impl ProbeChild {
+    fn new(child: tokio::process::Child) -> Self {
+        let group = child.id().map(ChildGroupGuard::new);
+        Self {
+            _group: group,
+            child,
+            cleaned: false,
+        }
+    }
+
+    async fn kill_tree(&mut self) {
+        kill_tree(&mut self.child).await;
+        self.cleaned = true;
+    }
+
+    fn mark_cleaned(&mut self) {
+        self.cleaned = true;
+    }
+}
+
+impl Drop for ProbeChild {
+    fn drop(&mut self) {
+        // Bounded: on Unix one syscall; on Windows the `taskkill` bound in
+        // process.rs. Only the cancellation path reaches this uncleaned.
+        if !self.cleaned {
+            kill_tree_blocking(&mut self.child);
+        }
+    }
+}
+
 impl VersionProbe for CommandProbe {
     async fn version(&self, java: &Path) -> Result<String, JavaError> {
         let path = java.to_path_buf();
@@ -170,40 +209,36 @@ impl VersionProbe for CommandProbe {
         // Descendants that setsid themselves are out of scope.
         #[cfg(unix)]
         command.process_group(0);
-        let mut child = command
-            .arg("-version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| JavaError::ProbeFailed {
-                path: probe_path.clone(),
-                message: error.to_string(),
-            })?;
-        // Registered for the whole probe so an interrupted CLI can kill
-        // this child's whole group (see terminate_child_groups). On the
-        // success path the guard drops right after the child is waited on
-        // and reaped (below). On the error and timeout paths it drops at
-        // scope exit, just after `kill_tree` has signalled the group and
-        // just before the still-unwaited child handle drops (kill-on-drop);
-        // an unwaited child keeps its pid from being reused either way.
-        let _child_group = child.id().map(ChildGroupGuard::new);
-        let Some(stdout) = child.stdout.take() else {
-            kill_tree(&mut child).await;
+        let mut probe = ProbeChild::new(
+            command
+                .arg("-version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|error| JavaError::ProbeFailed {
+                    path: probe_path.clone(),
+                    message: error.to_string(),
+                })?,
+        );
+        // Registered for the whole probe so an interrupted CLI can kill the group.
+        // Released after cleanup; a dropped future cleans up via `ProbeChild::drop`.
+        let Some(stdout) = probe.child.stdout.take() else {
+            probe.kill_tree().await;
             return Err(JavaError::ProbeFailed {
                 path: probe_path.clone(),
                 message: "could not capture version output".to_owned(),
             });
         };
-        let Some(stderr) = child.stderr.take() else {
-            kill_tree(&mut child).await;
+        let Some(stderr) = probe.child.stderr.take() else {
+            probe.kill_tree().await;
             return Err(JavaError::ProbeFailed {
                 path: probe_path.clone(),
                 message: "could not capture version output".to_owned(),
             });
         };
-        let child_ref = &mut child;
+        let child_ref = &mut probe.child;
         let run = async move {
             let (out, err) = tokio::try_join!(
                 read_capped(stdout, &probe_path),
@@ -220,18 +255,18 @@ impl VersionProbe for CommandProbe {
         };
         let (status, stdout, stderr) = match tokio::time::timeout(self.timeout, run).await {
             Ok(Ok(result)) => {
-                drop(_child_group);
+                probe.mark_cleaned();
                 result
             }
             Ok(Err(error)) => {
                 // The probe is abandoning a child that may still be
                 // running under a wrapper; kill the tree, not only the
                 // wrapper, before reporting the failure.
-                kill_tree(&mut child).await;
+                probe.kill_tree().await;
                 return Err(error);
             }
             Err(_) => {
-                kill_tree(&mut child).await;
+                probe.kill_tree().await;
                 return Err(JavaError::Timeout {
                     path,
                     timeout: self.timeout,

@@ -443,8 +443,22 @@ fn disconnecting_on_verify() -> SpawnTransport {
     })
 }
 
-fn failing_factory() -> SpawnTransport {
-    Box::new(|| Box::pin(async { Err(BridgeError::JarNotEmbedded) }))
+fn failing_factory_after_staging(staging_dir: &Path) -> SpawnTransport {
+    let staging_dir = staging_dir.to_path_buf();
+    Box::new(move || {
+        let staging_dir = staging_dir.clone();
+        Box::pin(async move {
+            let staged = fs::read_dir(&staging_dir)
+                .expect("read staging directory")
+                .next()
+                .is_some();
+            assert!(
+                staged,
+                "a prepared package must be staged before the bridge failure"
+            );
+            Err(BridgeError::JarNotEmbedded)
+        })
+    })
 }
 
 fn parse_json(stdout: &str) -> Value {
@@ -1056,6 +1070,111 @@ fn a_repository_removal_without_a_tty_fails_instead_of_hanging() {
     assert_eq!(error["code"], "confirmation_required");
     let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     assert_eq!(store.list_repositories().expect("list").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_removal_reprompts_when_an_install_commits_during_the_delete_transaction() {
+    let dir = test_dir("remove-count-grows-in-delete");
+    let url = "http://127.0.0.1:1/index.pb";
+    let alpha_jar = dir.path().join("extensions/alpha.jar");
+    let beta_jar = dir.path().join("extensions/beta.jar");
+    for jar in [&alpha_jar, &beta_jar] {
+        fs::create_dir_all(jar.parent().expect("artifact directory")).expect("create directory");
+        fs::write(jar, b"artifact").expect("write artifact");
+    }
+    {
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .add_repository_with_extensions(
+                &repository(url),
+                &[],
+                &[extension(
+                    "dev.example.alpha",
+                    1,
+                    "1.6",
+                    Some("http://files.test/a.jar"),
+                )],
+            )
+            .expect("seed repository");
+        store
+            .insert_installed(&InstalledExtension {
+                package: "dev.example.alpha".to_owned(),
+                version_code: 1,
+                version_name: "1.6.1".to_owned(),
+                jar_path: alpha_jar.to_string_lossy().into_owned(),
+                signer_fingerprint: FINGERPRINT.to_owned(),
+                extension_lib: "1.6".to_owned(),
+                origin_index_url: Some(url.to_owned()),
+            })
+            .expect("seed installed extension");
+    }
+    let database = dir.path().join("zxcp.sqlite3");
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let confirmation: Confirmation = {
+        let prompts = Arc::clone(&prompts);
+        let database = database.clone();
+        let beta_jar = beta_jar.to_string_lossy().into_owned();
+        let url = url.to_owned();
+        Box::new(move |_prompt| {
+            if prompts.fetch_add(1, Ordering::SeqCst) > 0 {
+                return false;
+            }
+            // Hold the write lock across approval so the delete transaction waits.
+            // The spawned install commits only after this callback signals it.
+            let connection = rusqlite::Connection::open(&database).expect("open database");
+            connection
+                .execute_batch("BEGIN IMMEDIATE;")
+                .expect("hold write lock");
+            let (commit_tx, commit_rx) = std::sync::mpsc::channel::<()>();
+            let beta_jar = beta_jar.clone();
+            let url = url.clone();
+            std::thread::spawn(move || {
+                commit_rx.recv().expect("receive commit signal");
+                connection
+                    .execute(
+                        "INSERT OR REPLACE INTO installed_extensions
+                            (package, version_code, version_name, jar_path, signer_fingerprint,
+                             extension_lib, origin_index_url)
+                         VALUES (?1, 2, '1.0', ?2, ?3, '1.6', ?4)",
+                        rusqlite::params!["dev.example.beta", beta_jar, FINGERPRINT, url],
+                    )
+                    .expect("commit concurrent install");
+                connection
+                    .execute_batch("COMMIT;")
+                    .expect("release write lock");
+            });
+            commit_tx.send(()).expect("signal concurrent install");
+            true
+        })
+    };
+
+    let (code, stdout, stderr) = tokio::time::timeout(
+        Duration::from_secs(10),
+        dispatch(
+            repo_remove(dir.path(), "Comic Repository", true, false),
+            confirmation,
+        ),
+    )
+    .await
+    .expect("repo removal settled before the deadline");
+
+    assert_eq!(code, EXIT_TRUST_CONFIRMATION_REQUIRED, "stderr: {stderr}");
+    let error = parse_json(&stdout);
+    assert_eq!(error["code"], "confirmation_required");
+    assert_eq!(error["details"]["installedExtensions"], 2);
+    assert_eq!(prompts.load(Ordering::SeqCst), 2, "stderr: {stderr}");
+    let store = Store::open(&database).expect("reopen database");
+    assert_eq!(
+        store.list_repositories().expect("list").len(),
+        1,
+        "repository must survive growth past the approved count"
+    );
+    assert_eq!(
+        store
+            .installed_count_for_index_url(url)
+            .expect("installed count"),
+        2
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2192,7 +2311,7 @@ async fn a_bridge_connect_failure_after_preparation_keeps_recorded_package_outco
     {
         let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         let mut second = repository("http://127.0.0.1:2/index.pb");
-        second.name = "Second Repository".to_owned();
+        second.name = "Second\u{1b}[31mRepository".to_owned();
         store
             .add_repository_with_extensions(
                 &repository("http://127.0.0.1:1/index.pb"),
@@ -2226,7 +2345,7 @@ async fn a_bridge_connect_failure_after_preparation_keeps_recorded_package_outco
     // pending install must be discarded.
     let (code, stdout, stderr) = dispatch_with(
         ext_update(dir.path(), None, true, true, false),
-        failing_factory(),
+        failing_factory_after_staging(&dir.path().join("extensions/staging")),
         no_confirmation(),
     )
     .await;
@@ -2248,6 +2367,10 @@ async fn a_bridge_connect_failure_after_preparation_keeps_recorded_package_outco
         message.contains("multiple repositories"),
         "message: {message}"
     );
+    assert!(
+        message.contains('\u{1b}'),
+        "structured JSON keeps the repository text: {message:?}"
+    );
     assert_eq!(results[1]["package"], "dev.example.gamma");
     assert_eq!(results[1]["ok"], false);
     let message = results[1]["message"].as_str().expect("no-newer message");
@@ -2256,6 +2379,14 @@ async fn a_bridge_connect_failure_after_preparation_keeps_recorded_package_outco
     assert!(stderr.contains("multiple repositories"), "stderr: {stderr}");
     assert!(stderr.contains("dev.example.gamma"), "stderr: {stderr}");
     assert!(stderr.contains("no newer version"), "stderr: {stderr}");
+    assert!(
+        !stderr.contains('\u{1b}'),
+        "stderr must not contain raw terminal controls: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("\\u{001b}"),
+        "stderr must contain the escaped repository name: {stderr:?}"
+    );
     assert_eq!(
         installed_row(dir.path(), "dev.example.alpha").version_code,
         106_001
@@ -2280,7 +2411,7 @@ async fn a_bridge_connect_failure_after_preparation_keeps_recorded_package_outco
     // bridge error on stderr.
     let (code, stdout, stderr) = dispatch_with(
         ext_update(dir.path(), None, true, false, false),
-        failing_factory(),
+        failing_factory_after_staging(&dir.path().join("extensions/staging")),
         no_confirmation(),
     )
     .await;
@@ -2296,6 +2427,14 @@ async fn a_bridge_connect_failure_after_preparation_keeps_recorded_package_outco
     assert!(
         outcome_at < bridge_at,
         "recorded outcome must precede the bridge message: {stderr}"
+    );
+    assert!(
+        !stderr.contains('\u{1b}'),
+        "stderr must not contain raw terminal controls: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("\\u{001b}"),
+        "stderr must contain the escaped repository name: {stderr:?}"
     );
     let staging = dir.path().join("extensions/staging");
     let staging_empty = !staging.exists()

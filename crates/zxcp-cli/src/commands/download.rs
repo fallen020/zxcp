@@ -343,10 +343,8 @@ fn page_image_url(page: &Page) -> &str {
         .unwrap_or(&page.url)
 }
 
-/// Headers for a page fetch. The page's own headers were built for its image
-/// URL, so they are trusted for that origin. Source-wide headers were
-/// authorized for the chapter origin, so the cross-origin allowlist applies
-/// when the image sits elsewhere.
+/// Headers for a page fetch, filtered against the chapter origin so
+/// credential headers do not cross to another origin.
 fn page_fetch_headers(
     page: &Page,
     chapter_url: &str,
@@ -356,13 +354,12 @@ fn page_fetch_headers(
     if pairs.is_empty() {
         headers_for_cross_origin(page_image_url(page), chapter_url, source_wide)
     } else {
-        pairs
+        headers_for_cross_origin(page_image_url(page), chapter_url, &pairs)
     }
 }
 
-/// Headers for a cover fallback taken from `page`. The supplying page's own
-/// headers were built for its image URL; the source-wide branch is filtered
-/// against the supplying chapter's origin.
+/// Headers for a cover fallback from `page`, filtered against the
+/// supplying chapter's origin so credentials stay on that origin.
 fn choose_cover_fallback_headers(
     page: &Page,
     fallback: Vec<(String, String)>,
@@ -372,7 +369,7 @@ fn choose_cover_fallback_headers(
     if pairs.is_empty() {
         headers_for_cross_origin(page_image_url(page), supplying_chapter_url, &fallback)
     } else {
-        pairs
+        headers_for_cross_origin(page_image_url(page), supplying_chapter_url, &pairs)
     }
 }
 
@@ -487,10 +484,41 @@ fn resolve_candidate<'a>(
     catalog: &'a [SourceCandidate],
     catalog_incomplete: bool,
 ) -> Option<&'a SourceCandidate> {
+    // Recorded identity resolves alone, surviving renames when unique.
+    // Shared-JAR matches also need the recorded name to leave one candidate.
     if let (Some(id), Some(jar)) = (&job.source_id, &job.jar_path) {
         return catalog
             .iter()
             .find(|candidate| candidate.source.id == *id && candidate.jar_path == *jar);
+    }
+    if job.source_id.is_some() || job.jar_path.is_some() {
+        let field_matches: Vec<_> = catalog
+            .iter()
+            .filter(|candidate| {
+                job.source_id
+                    .as_ref()
+                    .is_none_or(|id| candidate.source.id == *id)
+                    && job
+                        .jar_path
+                        .as_ref()
+                        .is_none_or(|jar| candidate.jar_path == *jar)
+            })
+            .collect();
+        if field_matches.len() == 1 {
+            return Some(field_matches[0]);
+        }
+        if field_matches.is_empty() {
+            return None;
+        }
+        let name_matches: Vec<_> = field_matches
+            .into_iter()
+            .filter(|candidate| candidate.source.name == job.source)
+            .collect();
+        return if name_matches.len() == 1 {
+            Some(name_matches[0])
+        } else {
+            None
+        };
     }
     if catalog_incomplete {
         return None;
@@ -1825,9 +1853,36 @@ mod tests {
     }
 
     #[test]
-    fn per_page_headers_are_kept_cross_origin_for_page_fetch() {
+    fn per_page_headers_are_filtered_cross_origin_for_page_fetch() {
         let page = header_page(
             "https://cdn.test/0.webp",
+            None,
+            &[
+                ("Authorization", "Bearer page-secret"),
+                ("X-Page-Id", "0"),
+                ("User-Agent", "reader/1"),
+                ("Accept", "image/webp"),
+                ("Referer", "https://site.test/chapter?token=abc"),
+            ],
+        );
+
+        let headers =
+            page_fetch_headers(&page, "https://site.test/chapter/1", &source_wide_headers());
+
+        assert_eq!(
+            headers,
+            vec![
+                ("Accept".to_owned(), "image/webp".to_owned()),
+                ("Referer".to_owned(), "https://site.test:443".to_owned()),
+                ("User-Agent".to_owned(), "reader/1".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn per_page_headers_are_kept_same_origin_for_page_fetch() {
+        let page = header_page(
+            "https://site.test/0.webp",
             None,
             &[("Authorization", "Bearer page-secret"), ("X-Page-Id", "0")],
         );
@@ -1877,9 +1932,33 @@ mod tests {
     }
 
     #[test]
-    fn cover_fallback_per_page_headers_are_kept_for_supplying_page() {
+    fn cover_fallback_per_page_headers_are_filtered_cross_origin() {
         let own_page = header_page(
             "https://cdn.test/first.webp",
+            None,
+            &[
+                ("Authorization", "Bearer page-secret"),
+                ("X-Page-Id", "0"),
+                ("User-Agent", "reader/1"),
+            ],
+        );
+
+        let headers = choose_cover_fallback_headers(
+            &own_page,
+            vec![("Authorization".to_owned(), "Bearer other".to_owned())],
+            "https://first.test/chapter/1",
+        );
+
+        assert_eq!(
+            headers,
+            vec![("User-Agent".to_owned(), "reader/1".to_owned())]
+        );
+    }
+
+    #[test]
+    fn cover_fallback_per_page_headers_are_kept_same_origin() {
+        let own_page = header_page(
+            "https://first.test/first.webp",
             None,
             &[("Authorization", "Bearer page-secret")],
         );
@@ -1918,6 +1997,166 @@ mod tests {
                 ("Accept-Language".to_owned(), "en".to_owned()),
                 ("Referer".to_owned(), "https://site.test:443".to_owned()),
             ]
+        );
+    }
+
+    fn candidate(id: &str, name: &str, jar_path: &str) -> SourceCandidate {
+        SourceCandidate {
+            package: format!("dev.example.{id}"),
+            jar_path: jar_path.to_owned(),
+            source: SourceInfo {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                language: "en".to_owned(),
+            },
+        }
+    }
+
+    fn job(source: &str, source_id: Option<&str>, jar_path: Option<&str>) -> DownloadJob {
+        DownloadJob {
+            id: 7,
+            chapter_url: "https://series.test/a/1".to_owned(),
+            manga_url: "https://series.test/a".to_owned(),
+            source: source.to_owned(),
+            state: "queued".to_owned(),
+            attempts: 0,
+            staging_path: None,
+            total_pages: None,
+            downloaded_pages: None,
+            error: None,
+            source_id: source_id.map(str::to_owned),
+            jar_path: jar_path.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_recorded_id_absent_from_the_catalog_does_not_fall_back_to_a_unique_name() {
+        let catalog = vec![candidate("123", "Alpha Source", "/alpha.jar")];
+        let job = job("Alpha Source", Some("999"), None);
+
+        assert!(
+            resolve_candidate(&job, &catalog, false).is_none(),
+            "a same-name source with a different id must not receive the job"
+        );
+    }
+
+    #[test]
+    fn a_recorded_jar_absent_from_the_catalog_does_not_fall_back_to_a_unique_name() {
+        let catalog = vec![candidate("123", "Alpha Source", "/other.jar")];
+        let job = job("Alpha Source", None, Some("/recorded.jar"));
+
+        assert!(
+            resolve_candidate(&job, &catalog, false).is_none(),
+            "a same-name source from a different jar must not receive the job"
+        );
+    }
+
+    #[test]
+    fn a_recorded_id_match_survives_a_source_rename() {
+        let catalog = vec![candidate("123", "Renamed Source", "/alpha.jar")];
+        let job = job("Alpha Source", Some("123"), Some("/alpha.jar"));
+
+        let resolved = resolve_candidate(&job, &catalog, false)
+            .expect("matching recorded id and jar resolve despite the rename");
+        assert_eq!(resolved.source.id, "123");
+        assert_eq!(resolved.source.name, "Renamed Source");
+        assert_eq!(resolved.jar_path, "/alpha.jar");
+    }
+
+    #[test]
+    fn a_recorded_id_resolves_to_its_candidate_past_a_same_name_source() {
+        let catalog = vec![
+            candidate("101", "Same Source", "/first.jar"),
+            candidate("201", "Same Source", "/second.jar"),
+        ];
+        let job = job("Same Source", Some("201"), None);
+
+        let resolved = resolve_candidate(&job, &catalog, false).expect("recorded id resolves");
+        assert_eq!(resolved.source.id, "201");
+        assert_eq!(resolved.jar_path, "/second.jar");
+    }
+
+    #[test]
+    fn a_recorded_jar_resolves_to_its_candidate_past_a_same_name_source() {
+        let catalog = vec![
+            candidate("101", "Same Source", "/first.jar"),
+            candidate("201", "Same Source", "/second.jar"),
+        ];
+        let job = job("Same Source", None, Some("/first.jar"));
+
+        let resolved = resolve_candidate(&job, &catalog, false).expect("recorded jar resolves");
+        assert_eq!(resolved.source.id, "101");
+        assert_eq!(resolved.jar_path, "/first.jar");
+    }
+
+    #[test]
+    fn a_job_with_neither_identity_field_keeps_the_unique_name_fallback() {
+        let catalog = vec![candidate("123", "Alpha Source", "/alpha.jar")];
+        let job = job("Alpha Source", None, None);
+
+        let resolved =
+            resolve_candidate(&job, &catalog, false).expect("unique name resolves in full catalog");
+        assert_eq!(resolved.source.id, "123");
+        assert!(
+            resolve_candidate(&job, &catalog, true).is_none(),
+            "a name cannot be proven unique against an incomplete catalog"
+        );
+    }
+
+    #[test]
+    fn a_job_with_neither_identity_field_does_not_resolve_an_ambiguous_name() {
+        let catalog = vec![
+            candidate("101", "Same Source", "/first.jar"),
+            candidate("201", "Same Source", "/second.jar"),
+        ];
+        let job = job("Same Source", None, None);
+
+        assert!(resolve_candidate(&job, &catalog, false).is_none());
+    }
+
+    #[test]
+    fn a_single_recorded_field_matching_one_candidate_survives_a_source_rename() {
+        let catalog = vec![candidate("123", "Renamed Source", "/alpha.jar")];
+
+        let id_only = job("Alpha Source", Some("123"), None);
+        let resolved = resolve_candidate(&id_only, &catalog, false)
+            .expect("unique recorded id resolves despite the rename");
+        assert_eq!(resolved.source.id, "123");
+        assert_eq!(resolved.source.name, "Renamed Source");
+
+        let jar_only = job("Alpha Source", None, Some("/alpha.jar"));
+        let resolved = resolve_candidate(&jar_only, &catalog, false)
+            .expect("unique recorded jar resolves despite the rename");
+        assert_eq!(resolved.source.id, "123");
+        assert_eq!(resolved.jar_path, "/alpha.jar");
+    }
+
+    #[test]
+    fn a_jar_only_job_resolves_only_when_the_name_disambiguates_shared_jar_sources() {
+        let catalog = vec![
+            candidate("101", "First Source", "/shared.jar"),
+            candidate("201", "Second Source", "/shared.jar"),
+        ];
+
+        let named_second = job("Second Source", None, Some("/shared.jar"));
+        let resolved = resolve_candidate(&named_second, &catalog, false)
+            .expect("recorded name selects the second source in the jar");
+        assert_eq!(resolved.source.id, "201");
+
+        let renamed = job("Renamed Source", None, Some("/shared.jar"));
+        assert!(
+            resolve_candidate(&renamed, &catalog, false).is_none(),
+            "several jar matches with no matching name must not resolve"
+        );
+
+        let same_name_catalog = vec![
+            candidate("101", "Same Source", "/shared.jar"),
+            candidate("201", "Same Source", "/shared.jar"),
+        ];
+        let ambiguous = job("Same Source", None, Some("/shared.jar"));
+        assert!(
+            resolve_candidate(&ambiguous, &same_name_catalog, false).is_none(),
+            "a name matching several jar candidates must not resolve"
         );
     }
 }

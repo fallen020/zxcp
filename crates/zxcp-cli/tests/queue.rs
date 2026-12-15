@@ -138,12 +138,22 @@ fn details(spec: &Spec) -> Value {
     })
 }
 
-fn factory(base: &str, specs: Vec<Spec>) -> SpawnTransport {
+fn factory(base: &str, specs: Vec<Spec>, failing_jar: Option<String>) -> SpawnTransport {
     let base = base.to_owned();
     respond::responding_with(
         Arc::new(move |method, message| {
             let jar = message["params"]["jarPath"].as_str().unwrap_or_default();
             let url = message["params"]["url"].as_str().unwrap_or_default();
+            if method == "source.list"
+                && failing_jar
+                    .as_deref()
+                    .is_some_and(|failing| jar.ends_with(failing))
+            {
+                return Some(Reply::Error {
+                    code: -32000,
+                    message: "namesake listing rejected".to_owned(),
+                });
+            }
             let spec = specs.iter().find(|spec| {
                 jar.ends_with(&spec.jar_path) || url == spec.series_url || url == spec.chapter_url
             });
@@ -297,7 +307,8 @@ async fn three_sources_run_at_the_same_time() {
         }
     }
     let output = dir.path().join("out");
-    let (code, stdout, stderr) = run(queue_run(dir.path(), &output), factory(&base, specs)).await;
+    let (code, stdout, stderr) =
+        run(queue_run(dir.path(), &output), factory(&base, specs, None)).await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
@@ -331,7 +342,8 @@ async fn a_mixed_run_exits_three_and_lists_the_failed_item() {
         }
     }
     let output = dir.path().join("out");
-    let (code, stdout, stderr) = run(queue_run(dir.path(), &output), factory(&base, specs)).await;
+    let (code, stdout, stderr) =
+        run(queue_run(dir.path(), &output), factory(&base, specs, None)).await;
     server.abort();
 
     assert_eq!(code, 3, "stderr: {stderr}, stdout: {stdout}");
@@ -362,8 +374,11 @@ async fn an_all_failed_run_exits_one() {
             .expect("queue chapter");
     }
     let output = dir.path().join("out");
-    let (code, stdout, stderr) =
-        run(queue_run(dir.path(), &output), factory(&base, vec![spec])).await;
+    let (code, stdout, stderr) = run(
+        queue_run(dir.path(), &output),
+        factory(&base, vec![spec], None),
+    )
+    .await;
     server.abort();
 
     assert_eq!(code, 1, "stderr: {stderr}, stdout: {stdout}");
@@ -418,7 +433,7 @@ async fn an_unfinished_job_resumes_its_staged_page() {
 
     let (code, stdout, stderr) = run(
         queue_run(dir.path(), &dir.path().join("out")),
-        factory(&base, vec![spec]),
+        factory(&base, vec![spec], None),
     )
     .await;
     server.abort();
@@ -480,8 +495,11 @@ async fn a_takeover_of_an_expired_claim_recovers_the_published_archive() {
     let job_id = seed_expired_downloading_job(dir.path(), &spec, &staging);
 
     let output = dir.path().join("out");
-    let (code, stdout, stderr) =
-        run(queue_run(dir.path(), &output), factory(&base, vec![spec])).await;
+    let (code, stdout, stderr) = run(
+        queue_run(dir.path(), &output),
+        factory(&base, vec![spec], None),
+    )
+    .await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
@@ -532,8 +550,11 @@ async fn a_takeover_with_an_unverifiable_marker_discards_stale_pages_strictly() 
     let job_id = seed_expired_downloading_job(dir.path(), &spec, &staging);
 
     let output = dir.path().join("out");
-    let (code, stdout, stderr) =
-        run(queue_run(dir.path(), &output), factory(&base, vec![spec])).await;
+    let (code, stdout, stderr) = run(
+        queue_run(dir.path(), &output),
+        factory(&base, vec![spec], None),
+    )
+    .await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
@@ -1524,7 +1545,8 @@ async fn two_sources_with_the_same_name_both_run() {
         }
     }
     let output = dir.path().join("out");
-    let (code, stdout, stderr) = run(queue_run(dir.path(), &output), factory(&base, specs)).await;
+    let (code, stdout, stderr) =
+        run(queue_run(dir.path(), &output), factory(&base, specs, None)).await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
@@ -1553,7 +1575,7 @@ async fn an_explicit_selection_reuses_a_legacy_job_for_a_same_named_source() {
     let output = dir.path().join("out");
     let (code, stdout, stderr) = run(
         url_run(dir.path(), &output, &second.chapter_url, &second.source_id),
-        factory(&base, specs),
+        factory(&base, specs, None),
     )
     .await;
     server.abort();
@@ -1589,7 +1611,8 @@ async fn a_queued_legacy_job_with_an_ambiguous_name_fails_without_a_selection() 
             .expect("queue the legacy job");
     }
     let output = dir.path().join("out");
-    let (code, stdout, stderr) = run(queue_run(dir.path(), &output), factory(&base, specs)).await;
+    let (code, stdout, stderr) =
+        run(queue_run(dir.path(), &output), factory(&base, specs, None)).await;
     server.abort();
 
     assert_eq!(code, 1, "stderr: {stderr}, stdout: {stdout}");
@@ -1640,7 +1663,7 @@ async fn a_package_qualified_queued_run_does_not_adopt_an_ambiguous_legacy_job()
     if let Command::Download { source, .. } = &mut cli.command {
         *source = Some("dev.example.source2:201".to_owned());
     }
-    let (code, stdout, stderr) = run(cli, factory(&base, specs)).await;
+    let (code, stdout, stderr) = run(cli, factory(&base, specs, None)).await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
@@ -1689,40 +1712,8 @@ async fn a_package_qualified_queued_run_does_not_adopt_a_legacy_job_when_a_names
             .insert_job(&second.chapter_url, &second.series_url, &second.name)
             .expect("queue the legacy job");
     }
-    let handler_specs = specs.clone();
-    let base_for_handler = base.clone();
-    let namesake_jar = handler_specs[0].jar_path.clone();
-    let soft_failing_factory = respond::responding_with(
-        Arc::new(move |method, message| {
-            let jar = message["params"]["jarPath"].as_str().unwrap_or_default();
-            let url = message["params"]["url"].as_str().unwrap_or_default();
-            if method == "source.list" && jar.ends_with(&namesake_jar) {
-                return Some(Reply::Error {
-                    code: -32000,
-                    message: "namesake listing rejected".to_owned(),
-                });
-            }
-            let spec = handler_specs.iter().find(|spec| {
-                jar.ends_with(&spec.jar_path) || url == spec.series_url || url == spec.chapter_url
-            });
-            match (method, spec) {
-                ("source.list", Some(spec)) => Some(Reply::Result(json!({
-                    "sources": [{"id": spec.source_id, "name": spec.name, "language": "en"}]
-                }))),
-                ("getMangaUpdate", Some(spec)) => Some(Reply::Result(details(spec))),
-                ("getPageList", Some(spec)) if url == spec.chapter_url => {
-                    Some(Reply::Result(json!([{
-                        "index": 0,
-                        "url": format!("{base_for_handler}{}", spec.page_path),
-                        "imageUrl": null
-                    }])))
-                }
-                ("getPageList", Some(_)) => Some(Reply::Result(json!([]))),
-                _ => None,
-            }
-        }),
-        None,
-    );
+    let namesake_jar = specs[0].jar_path.clone();
+    let soft_failing_factory = factory(&base, specs, Some(namesake_jar));
     let output = dir.path().join("out");
     let mut cli = queue_run(dir.path(), &output);
     if let Command::Download { source, .. } = &mut cli.command {
@@ -1780,40 +1771,8 @@ async fn an_unqualified_queued_run_does_not_adopt_a_legacy_job_when_a_namesake_l
             .insert_job(&second.chapter_url, &second.series_url, &second.name)
             .expect("queue the legacy job");
     }
-    let handler_specs = specs.clone();
-    let base_for_handler = base.clone();
-    let namesake_jar = handler_specs[0].jar_path.clone();
-    let soft_failing_factory = respond::responding_with(
-        Arc::new(move |method, message| {
-            let jar = message["params"]["jarPath"].as_str().unwrap_or_default();
-            let url = message["params"]["url"].as_str().unwrap_or_default();
-            if method == "source.list" && jar.ends_with(&namesake_jar) {
-                return Some(Reply::Error {
-                    code: -32000,
-                    message: "namesake listing rejected".to_owned(),
-                });
-            }
-            let spec = handler_specs.iter().find(|spec| {
-                jar.ends_with(&spec.jar_path) || url == spec.series_url || url == spec.chapter_url
-            });
-            match (method, spec) {
-                ("source.list", Some(spec)) => Some(Reply::Result(json!({
-                    "sources": [{"id": spec.source_id, "name": spec.name, "language": "en"}]
-                }))),
-                ("getMangaUpdate", Some(spec)) => Some(Reply::Result(details(spec))),
-                ("getPageList", Some(spec)) if url == spec.chapter_url => {
-                    Some(Reply::Result(json!([{
-                        "index": 0,
-                        "url": format!("{base_for_handler}{}", spec.page_path),
-                        "imageUrl": null
-                    }])))
-                }
-                ("getPageList", Some(_)) => Some(Reply::Result(json!([]))),
-                _ => None,
-            }
-        }),
-        None,
-    );
+    let namesake_jar = specs[0].jar_path.clone();
+    let soft_failing_factory = factory(&base, specs, Some(namesake_jar));
     let output = dir.path().join("out");
     let (code, stdout, stderr) = run(queue_run(dir.path(), &output), soft_failing_factory).await;
     server.abort();
@@ -1863,40 +1822,8 @@ async fn a_direct_run_does_not_adopt_a_source_when_a_namesake_listing_fails() {
     second.name = first.name.clone();
     let specs = vec![first, second.clone()];
     seed(dir.path(), &specs);
-    let handler_specs = specs.clone();
-    let base_for_handler = base.clone();
-    let namesake_jar = handler_specs[0].jar_path.clone();
-    let soft_failing_factory = respond::responding_with(
-        Arc::new(move |method, message| {
-            let jar = message["params"]["jarPath"].as_str().unwrap_or_default();
-            let url = message["params"]["url"].as_str().unwrap_or_default();
-            if method == "source.list" && jar.ends_with(&namesake_jar) {
-                return Some(Reply::Error {
-                    code: -32000,
-                    message: "namesake listing rejected".to_owned(),
-                });
-            }
-            let spec = handler_specs.iter().find(|spec| {
-                jar.ends_with(&spec.jar_path) || url == spec.series_url || url == spec.chapter_url
-            });
-            match (method, spec) {
-                ("source.list", Some(spec)) => Some(Reply::Result(json!({
-                    "sources": [{"id": spec.source_id, "name": spec.name, "language": "en"}]
-                }))),
-                ("getMangaUpdate", Some(spec)) => Some(Reply::Result(details(spec))),
-                ("getPageList", Some(spec)) if url == spec.chapter_url => {
-                    Some(Reply::Result(json!([{
-                        "index": 0,
-                        "url": format!("{base_for_handler}{}", spec.page_path),
-                        "imageUrl": null
-                    }])))
-                }
-                ("getPageList", Some(_)) => Some(Reply::Result(json!([]))),
-                _ => None,
-            }
-        }),
-        None,
-    );
+    let namesake_jar = specs[0].jar_path.clone();
+    let soft_failing_factory = factory(&base, specs, Some(namesake_jar));
     let output = dir.path().join("out");
     let (code, stdout, stderr) = run(
         url_run(dir.path(), &output, &second.chapter_url, &second.source_id),
@@ -1931,12 +1858,16 @@ async fn a_direct_run_does_not_adopt_a_source_when_a_namesake_listing_fails() {
 }
 
 #[tokio::test]
-async fn a_package_qualified_queued_run_does_not_adopt_a_partially_identified_legacy_job() {
+async fn a_package_qualified_queued_run_runs_a_partially_identified_job_by_its_recorded_source_id()
+{
     let dir = test_dir("legacy-partial-qualified");
     let mut routes = HashMap::new();
     routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
     routes.insert("/page-0.bin".to_owned(), PNG.to_vec());
-    routes.insert("/page-1.bin".to_owned(), PNG.to_vec());
+    routes.insert(
+        "/page-1.bin".to_owned(),
+        b"\x89PNG\r\n\x1a\nrecorded-source-page".to_vec(),
+    );
     let (base, server) = image_server(routes, None).await;
     let mut first = Spec::new(0, &base, true);
     let mut second = Spec::new(1, &base, true);
@@ -1944,7 +1875,7 @@ async fn a_package_qualified_queued_run_does_not_adopt_a_partially_identified_le
     second.name = first.name.clone();
     let specs = vec![first, second.clone()];
     seed(dir.path(), &specs);
-    {
+    let job_id = {
         let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
         store
             .insert_job_with_source(
@@ -1954,14 +1885,100 @@ async fn a_package_qualified_queued_run_does_not_adopt_a_partially_identified_le
                 Some(&second.source_id),
                 None,
             )
-            .expect("queue the partially identified job");
+            .expect("queue the partially identified job")
+    };
+    let output = dir.path().join("out");
+    let mut cli = queue_run(dir.path(), &output);
+    if let Command::Download { source, .. } = &mut cli.command {
+        *source = Some("dev.example.source2:201".to_owned());
+    }
+    let (code, stdout, stderr) = run(cli, factory(&base, specs, None)).await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["ok"], true, "data: {data}");
+    // A one-chapter success is the chapter object itself, with no list.
+    assert_eq!(
+        data["chapterUrl"], second.chapter_url,
+        "the job recorded for source2:201 must run under that selection: {data}"
+    );
+    assert_eq!(data["pages"], 1, "data: {data}");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    assert!(
+        store
+            .find_unfinished_jobs()
+            .expect("unfinished jobs")
+            .is_empty(),
+        "the partially identified job must have run"
+    );
+    let finished = store
+        .find_job(job_id)
+        .expect("read job")
+        .expect("job exists");
+    assert_eq!(finished.state, "downloaded", "job: {finished:?}");
+    assert_eq!(
+        finished.source_id.as_deref(),
+        Some(second.source_id.as_str()),
+        "the recorded source must handle the job"
+    );
+    // The archived bytes prove the second source's JAR served this page.
+    use std::io::Read as _;
+
+    let cbz = fs::File::open(data["path"].as_str().expect("archive path"))
+        .expect("open downloaded archive");
+    let mut archive = ZipArchive::new(cbz).expect("read downloaded archive");
+    let pages: Vec<Vec<u8>> = (0..archive.len())
+        .map(|index| {
+            let mut bytes = Vec::new();
+            archive
+                .by_index(index)
+                .expect("archive entry")
+                .read_to_end(&mut bytes)
+                .expect("read archive entry");
+            bytes
+        })
+        .collect();
+    assert!(
+        pages
+            .iter()
+            .any(|page| page == b"\x89PNG\r\n\x1a\nrecorded-source-page"),
+        "the recorded source's JAR must handle the chapter: {pages:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_package_qualified_queued_run_does_not_run_a_job_recorded_for_a_different_source() {
+    let dir = test_dir("legacy-partial-qualified-mismatch");
+    let mut routes = HashMap::new();
+    routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
+    routes.insert("/page-0.bin".to_owned(), PNG.to_vec());
+    routes.insert("/page-1.bin".to_owned(), PNG.to_vec());
+    let (base, server) = image_server(routes, None).await;
+    let mut first = Spec::new(0, &base, true);
+    let mut second = Spec::new(1, &base, true);
+    first.name = "Same Source".to_owned();
+    second.name = first.name.clone();
+    let specs = vec![first.clone(), second.clone()];
+    seed(dir.path(), &specs);
+    {
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_job_with_source(
+                &second.chapter_url,
+                &second.series_url,
+                &second.name,
+                Some(&first.source_id),
+                None,
+            )
+            .expect("queue the mismatched job");
     }
     let output = dir.path().join("out");
     let mut cli = queue_run(dir.path(), &output);
     if let Command::Download { source, .. } = &mut cli.command {
         *source = Some("dev.example.source2:201".to_owned());
     }
-    let (code, stdout, stderr) = run(cli, factory(&base, specs)).await;
+    let (code, stdout, stderr) = run(cli, factory(&base, specs, None)).await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
@@ -1970,23 +1987,20 @@ async fn a_package_qualified_queued_run_does_not_adopt_a_partially_identified_le
     assert_eq!(
         data["chapters"],
         json!([]),
-        "the partially identified job must not run: {data}"
+        "a job recorded for a different source must not run: {data}"
     );
     let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
     let unfinished = store.find_unfinished_jobs().expect("unfinished jobs");
-    assert_eq!(
-        unfinished.len(),
-        1,
-        "the partially identified job must stay queued"
-    );
+    assert_eq!(unfinished.len(), 1, "the mismatched job must stay queued");
+    assert_eq!(unfinished[0].chapter_url, second.chapter_url);
     assert_eq!(
         unfinished[0].source_id.as_deref(),
-        Some(second.source_id.as_str()),
-        "the recorded identity must be left as queued"
+        Some(first.source_id.as_str()),
+        "the recorded identity must be left unchanged"
     );
     assert_eq!(
         unfinished[0].jar_path, None,
-        "no artifact may be silently adopted for the ambiguous job"
+        "no artifact may be silently adopted for the mismatched job"
     );
 }
 
@@ -2029,7 +2043,7 @@ async fn a_package_qualified_queued_run_runs_a_stable_job_beside_an_ambiguous_le
     if let Command::Download { source, .. } = &mut cli.command {
         *source = Some("dev.example.source2:201".to_owned());
     }
-    let (code, stdout, stderr) = run(cli, factory(&base, specs)).await;
+    let (code, stdout, stderr) = run(cli, factory(&base, specs, None)).await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
@@ -2081,7 +2095,7 @@ async fn a_selector_on_a_queued_run_downloads_only_matching_jobs() {
     if let Command::Download { source, .. } = &mut cli.command {
         *source = Some("dev.example.source2:201".to_owned());
     }
-    let (code, stdout, stderr) = run(cli, factory(&base, specs.clone())).await;
+    let (code, stdout, stderr) = run(cli, factory(&base, specs.clone(), None)).await;
     server.abort();
 
     assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
@@ -2114,7 +2128,7 @@ async fn a_selector_matching_no_queued_source_is_a_usage_error() {
     if let Command::Download { source, .. } = &mut cli.command {
         *source = Some("missing".to_owned());
     }
-    let (code, stdout, stderr) = run(cli, factory(&base, specs)).await;
+    let (code, stdout, stderr) = run(cli, factory(&base, specs, None)).await;
     server.abort();
 
     assert_eq!(code, 2, "stderr: {stderr}, stdout: {stdout}");
@@ -2182,7 +2196,7 @@ async fn a_custom_retry_schedule_is_passed_to_the_pipeline() {
     // third attempt and succeed.
     let (code, stdout, stderr) = run(
         queue_run_with_delays(dir.path(), &output, "1"),
-        factory(&base, vec![spec]),
+        factory(&base, vec![spec], None),
     )
     .await;
     server.abort();
@@ -2262,7 +2276,7 @@ async fn a_rerun_reuses_the_staging_left_by_a_finished_job() {
     let output = dir.path().join("out");
     let (code, stdout, stderr) = run(
         url_run(dir.path(), &output, &spec.chapter_url, &spec.source_id),
-        factory(&base, vec![spec]),
+        factory(&base, vec![spec], None),
     )
     .await;
     server.abort();
@@ -2300,7 +2314,7 @@ async fn an_existing_cover_link_keeps_its_name() {
     let output = dir.path().join("out");
     let (code, stdout, stderr) = run(
         url_run(dir.path(), &output, &spec.chapter_url, &spec.source_id),
-        factory(&base, vec![spec]),
+        factory(&base, vec![spec], None),
     )
     .await;
     server.abort();
@@ -2550,5 +2564,209 @@ async fn a_source_rename_between_queue_and_run_keeps_one_group() {
             .expect("resolution arrives within 10s")
             .expect("second resolution"),
         spec.series_url
+    );
+}
+
+/// Installs one extension whose single JAR lists every given source, as a
+/// real multi-source package does. Returns the recorded JAR path.
+fn seed_shared_jar(data_dir: &Path) -> String {
+    let jar = data_dir.join("shared.jar");
+    fs::write(&jar, b"fixture artifact").expect("write fixture artifact");
+    let jar_text = jar.to_string_lossy().into_owned();
+    let mut store = Store::open(data_dir.join("zxcp.sqlite3")).expect("open database");
+    store
+        .insert_installed(&InstalledExtension {
+            package: "dev.example.shared".to_owned(),
+            version_code: 106_001,
+            version_name: "1.6.1".to_owned(),
+            jar_path: jar_text.clone(),
+            signer_fingerprint: FINGERPRINT.to_owned(),
+            extension_lib: "1.6".to_owned(),
+            origin_index_url: None,
+        })
+        .expect("store installed extension");
+    let repository = Repository {
+        name: "Repository 1".to_owned(),
+        index_url: "https://repo.test/0/index.pb".to_owned(),
+        badge: String::new(),
+        website: String::new(),
+        signing_key: FINGERPRINT.to_owned(),
+    };
+    let extension = ExtensionRecord {
+        package: "dev.example.shared".to_owned(),
+        name: "Extension 1".to_owned(),
+        version_code: 106_001,
+        version_name: "1.6.1".to_owned(),
+        extension_lib: "1.6".to_owned(),
+        jar_url: Some("https://repo.test/0/extension.jar".to_owned()),
+    };
+    store
+        .add_repository_with_extensions(&repository, &[] as &[SourceRecord], &[extension])
+        .expect("store index extension");
+    jar_text
+}
+
+/// Bridge for every source of the shared JAR; answers only for the owning
+/// `sourceId`, so wrong-source jobs fail instead of borrowing series data.
+fn shared_jar_factory(base: &str, specs: Vec<Spec>) -> SpawnTransport {
+    let base = base.to_owned();
+    respond::responding_with(
+        Arc::new(move |method, message| {
+            let url = message["params"]["url"].as_str().unwrap_or_default();
+            let source_id = message["params"]["sourceId"].as_str().unwrap_or_default();
+            let for_url = specs
+                .iter()
+                .find(|spec| url == spec.series_url || url == spec.chapter_url);
+            let owned = for_url.is_some_and(|spec| spec.source_id == source_id);
+            match method {
+                "source.list" => Some(Reply::Result(json!({
+                    "sources": specs.iter().map(|spec| json!({
+                        "id": spec.source_id, "name": spec.name, "language": "en"
+                    })).collect::<Vec<_>>()
+                }))),
+                "getMangaUpdate" if owned => Some(Reply::Result(details(
+                    for_url.expect("owned source has a URL"),
+                ))),
+                "getMangaUpdate" => {
+                    let mut info = details(for_url.unwrap_or(&specs[0]));
+                    info["chapters"] = json!([]);
+                    Some(Reply::Result(info))
+                }
+                "getPageList" if owned && url == for_url.expect("owned source").chapter_url => {
+                    let spec = for_url.expect("owned source");
+                    Some(Reply::Result(
+                        json!([{"index": 0, "url": format!("{base}{}", spec.page_path), "imageUrl": null}]),
+                    ))
+                }
+                "getPageList" => Some(Reply::Result(json!([]))),
+                _ => None,
+            }
+        }),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn a_jar_only_job_resolves_to_the_same_jar_source_named_on_the_job() {
+    let dir = test_dir("jar-only-same-jar");
+    let mut first_page = PNG.to_vec();
+    first_page.extend_from_slice(b"first source page");
+    let mut second_page = PNG.to_vec();
+    second_page.extend_from_slice(b"second source page");
+    let (base, server) = image_server(
+        HashMap::from([
+            ("/cover.jpg".to_owned(), b"GIF89acover".to_vec()),
+            ("/page-0.bin".to_owned(), first_page.clone()),
+            ("/page-1.bin".to_owned(), second_page.clone()),
+        ]),
+        None,
+    )
+    .await;
+    let specs: Vec<_> = (0..2).map(|index| Spec::new(index, &base, true)).collect();
+    let jar = seed_shared_jar(dir.path());
+    let second = &specs[1];
+    let job_id = {
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_job_with_source(
+                &second.chapter_url,
+                &second.series_url,
+                &second.name,
+                None,
+                Some(&jar),
+            )
+            .expect("queue the jar-only job for the second source")
+    };
+    let output = dir.path().join("out");
+    let (code, stdout, stderr) = run(
+        queue_run(dir.path(), &output),
+        shared_jar_factory(&base, specs.clone()),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["chapterUrl"], second.chapter_url, "data: {data}");
+    assert_eq!(data["source"], second.name, "data: {data}");
+    assert_eq!(data["job"], job_id, "data: {data}");
+    use std::io::Read as _;
+
+    let cbz = fs::File::open(data["path"].as_str().expect("archive path"))
+        .expect("open downloaded archive");
+    let mut archive = ZipArchive::new(cbz).expect("read downloaded archive");
+    let mut page = Vec::new();
+    archive
+        .by_name("001.png")
+        .expect("page entry")
+        .read_to_end(&mut page)
+        .expect("read page entry");
+    assert_eq!(
+        page, second_page,
+        "the second same-JAR source must handle its jar-only job"
+    );
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let finished = store
+        .find_job(job_id)
+        .expect("read job")
+        .expect("job exists");
+    assert_eq!(finished.state, "downloaded", "job: {finished:?}");
+}
+
+#[tokio::test]
+async fn a_jar_only_job_named_for_two_same_jar_sources_stays_unresolved() {
+    let dir = test_dir("jar-only-same-jar-ambiguous");
+    let (base, server) = image_server(HashMap::new(), None).await;
+    let mut specs: Vec<_> = (0..2).map(|index| Spec::new(index, &base, true)).collect();
+    for spec in &mut specs {
+        spec.name = "Same Source".to_owned();
+    }
+    let jar = seed_shared_jar(dir.path());
+    let second = specs[1].clone();
+    {
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_job_with_source(
+                &second.chapter_url,
+                &second.series_url,
+                &second.name,
+                None,
+                Some(&jar),
+            )
+            .expect("queue the ambiguous jar-only job");
+    }
+    let output = dir.path().join("out");
+    let (code, stdout, stderr) = run(
+        queue_run(dir.path(), &output),
+        shared_jar_factory(&base, specs),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, 1, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["ok"], false, "data: {data}");
+    let failed = data["details"]["failed"].as_array().expect("failed items");
+    assert_eq!(failed.len(), 1, "data: {data}");
+    assert_eq!(failed[0]["chapterUrl"], second.chapter_url, "data: {data}");
+    assert_eq!(
+        failed[0]["message"], "no source is available for Same Source",
+        "data: {data}"
+    );
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let unfinished = store.find_unfinished_jobs().expect("unfinished jobs");
+    assert_eq!(
+        unfinished.len(),
+        1,
+        "the ambiguous jar-only job must not be consumed"
+    );
+    assert_eq!(
+        unfinished[0].source_id, None,
+        "no source may be silently adopted for the ambiguous job"
+    );
+    assert_eq!(
+        unfinished[0].jar_path.as_deref(),
+        Some(jar.as_str()),
+        "the recorded artifact must be left unchanged"
     );
 }

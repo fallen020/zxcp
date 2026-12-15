@@ -16,7 +16,7 @@ use zxcp_ext::{
 use crate::{
     commands::install::discard_pending,
     config::DATABASE_FILE,
-    output::{Failure, failure_for_ext_error},
+    output::{Failure, escape_terminal, failure_for_ext_error},
 };
 
 struct UpdateTarget {
@@ -343,7 +343,7 @@ pub(crate) async fn run_ext_update(
                 }
                 let rows: Vec<Value> = recorded.iter().map(UpdateOutcome::json).collect();
                 for outcome in &recorded {
-                    let _ = writeln!(stderr, "{}", outcome.human());
+                    let _ = writeln!(stderr, "{}", escape_terminal(&outcome.human()));
                 }
                 return Failure::BridgeUnavailable.report_with_details(
                     stdout,
@@ -362,7 +362,10 @@ pub(crate) async fn run_ext_update(
     let outcomes: Vec<UpdateOutcome> = outcomes.into_iter().flatten().collect();
     let all_succeeded = outcomes.iter().all(|outcome| outcome.ok);
     let rows: Vec<Value> = outcomes.iter().map(UpdateOutcome::json).collect();
-    let human: Vec<String> = outcomes.iter().map(UpdateOutcome::human).collect();
+    let human: Vec<String> = outcomes
+        .iter()
+        .map(|outcome| escape_terminal(&outcome.human()))
+        .collect();
     let bridge_failed = outcomes.iter().any(|outcome| outcome.bridge_failure);
     let trust_failed = outcomes.iter().any(|outcome| outcome.trust_failure);
     let failure = if bridge_failed {

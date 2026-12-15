@@ -552,19 +552,10 @@ async fn terminating_child_groups_kills_a_running_probe() {
         let pid = std::fs::read_to_string(&pid_path)
             .ok()
             .and_then(|text| text.trim().parse::<u32>().ok());
-        if let Some(pid) = pid {
-            match tokio::process::Command::new("kill")
-                .arg("-0")
-                .arg(pid.to_string())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .await
-            {
-                Ok(status) if !status.success() => break,
-                Ok(_) => {}
-                Err(error) => panic!("could not probe grandchild pid {pid}: {error}"),
-            }
+        if let Some(pid) = pid
+            && grandchild_is_dead(pid).await
+        {
+            break;
         }
         if std::time::Instant::now() >= deadline {
             if let Some(pid) = pid {
@@ -575,6 +566,76 @@ async fn terminating_child_groups_kills_a_running_probe() {
                     .await;
             }
             panic!("wrapper grandchild survived terminate_child_groups");
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropping_a_running_probe_kills_its_wrapper_tree() {
+    let _guard = PROBE_TEST_LOCK.lock().await;
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = TempDir::new().expect("script directory");
+    let pid_path = directory.path().join("grandchild.pid");
+    let script = directory.path().join("java");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\ndir=$(dirname \"$0\")\nsleep 30 &\nprintf '%s' \"$!\" > \"$dir/grandchild.pid\"\nwait\n",
+    )
+    .expect("write fake java wrapper");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake java wrapper executable");
+
+    // Only dropping the future (as an outer deadline does) can end this probe.
+    let probe = zxcp_bridge::CommandProbe::new(std::time::Duration::from_secs(30));
+    let script_path = script.clone();
+    let probe_task = tokio::spawn(async move { probe.version(&script_path).await });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if std::fs::read_to_string(&pid_path)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .is_some()
+        {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            probe_task.abort();
+            panic!("probe wrapper did not start");
+        }
+        tokio::task::yield_now().await;
+    }
+
+    // Dropping the future must kill the whole wrapper tree, not only the child.
+    probe_task.abort();
+    let join_error = probe_task
+        .await
+        .expect_err("dropped probe does not settle with a result");
+    assert!(join_error.is_cancelled(), "error: {join_error}");
+
+    // Bounded poll: the grandchild must be dead, not merely orphaned. On
+    // failure, kill it before panicking so the test does not leak it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let pid = std::fs::read_to_string(&pid_path)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        if let Some(pid) = pid
+            && grandchild_is_dead(pid).await
+        {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            if let Some(pid) = pid {
+                let _ = tokio::process::Command::new("kill")
+                    .arg("-KILL")
+                    .arg(pid.to_string())
+                    .status()
+                    .await;
+            }
+            panic!("wrapper grandchild survived the probe future being dropped");
         }
         tokio::task::yield_now().await;
     }

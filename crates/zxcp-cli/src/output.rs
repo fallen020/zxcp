@@ -284,8 +284,13 @@ pub(crate) fn report_with_details(
         });
         // A failed stdout receives no second result. The same object goes
         // to stderr so the failure stays visible when stdout is closed.
-        if writeln!(stdout, "{object}").is_err() {
+        // Buffered stdout can accept a write yet fail flush, so check both.
+        if writeln!(stdout, "{object}")
+            .and_then(|()| stdout.flush())
+            .is_err()
+        {
             let _ = writeln!(stderr, "{object}");
+            let _ = stderr.flush();
         }
     } else {
         let _ = writeln!(stderr, "{message}");

@@ -389,22 +389,20 @@ impl Store {
     /// at the same file), while a genuinely missing JAR keeps its row and prints one
     /// warning per package to stderr per process.
     ///
-    /// Opening also replays leftover publish markers under this data
-    /// directory's `extensions/` folder, so a crash between an artifact
+    /// Opening also replays leftover publish and removal markers under this
+    /// data directory's `extensions/` folder, so a crash between an artifact
     /// rename and its commit is reconciled to the durably committed row
     /// before any stored path is used. Replay takes the write lock only
     /// when it is free right now; while a live publisher holds it, replay
-    /// is skipped and that publisher owns its in-flight state.
+    /// is skipped and that publisher owns its in-flight state. A replay
+    /// failure warns once and leaves the marker for preparation-time recovery.
     ///
     /// # Errors
     ///
     /// Returns [`Error::DamagedStore`] naming `path` when an existing file is empty or
     /// cannot be read as a database, [`Error::StoreBusy`] naming `path` while another
     /// connection holds the store, [`Error::Database`] for other connection failures, or
-    /// [`Error::Migration`] if the embedded schema cannot be applied. It also returns
-    /// [`Error::InstallIo`] or [`Error::Database`] when a leftover publish marker cannot
-    /// be reconciled while opening; no such error is reported when replay is skipped
-    /// because another connection holds the write lock. Calling this twice on
+    /// [`Error::Migration`] if the embedded schema cannot be applied. Calling this twice on
     /// the same path is safe.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -442,7 +440,9 @@ impl Store {
             path: path.to_path_buf(),
         };
         let data_dir = path.parent().unwrap_or_else(|| Path::new(""));
-        crate::install::replay_published_markers(data_dir, &store)?;
+        if let Err(error) = crate::install::replay_leftover_markers(data_dir, &store) {
+            eprintln!("warning: could not reconcile leftover extension markers: {error}");
+        }
         store.reconcile_installed()?;
         Ok(store)
     }
@@ -793,6 +793,18 @@ impl Store {
 
     /// Removes a repository only while it still matches the inspected registration.
     ///
+    /// Equivalent to [`Self::remove_repository_if_unchanged_within_approved_count`]: no limit.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::remove_repository_if_unchanged_within_approved_count`].
+    pub fn remove_repository_if_unchanged(&self, expected: &Repository) -> Result<usize> {
+        self.remove_repository_if_unchanged_within_approved_count(expected, None)
+    }
+
+    /// Removes a repository only while it still matches the inspected registration
+    /// and the installed count has not grown past an approved count.
+    ///
     /// The delete runs inside one immediate transaction and is guarded by the
     /// inspected fields of `expected` (index URL, name, badge, website, and signing
     /// key), so a registration whose inspected fields changed after inspection is
@@ -800,18 +812,26 @@ impl Store {
     /// and index rows are removed by foreign keys. The installed extension count
     /// is read inside the same transaction, before the row is removed, and
     /// returned so callers never report a count taken before a concurrent
-    /// install committed.
+    /// install committed. If `approved_count` is exceeded by that count, nothing
+    /// is deleted and the count is returned for a renewed approval.
     ///
     /// # Errors
     ///
     /// Returns [`Error::RepositoryChanged`] when the stored registration differs from
     /// `expected`, [`Error::RepositoryNotFound`] when no repository has that index URL, or
     /// [`Error::Database`] when a statement fails.
-    pub fn remove_repository_if_unchanged(&self, expected: &Repository) -> Result<usize> {
+    pub fn remove_repository_if_unchanged_within_approved_count(
+        &self,
+        expected: &Repository,
+        approved_count: Option<usize>,
+    ) -> Result<usize> {
         self.transact(|connection| {
             // Read before the delete: rows without a recorded origin count by
             // overlap with this repository's index, which the delete removes.
             let kept = installed_count(connection, &expected.index_url)?;
+            if approved_count.is_some_and(|approved| kept > approved) {
+                return Ok(kept);
+            }
             let deleted = connection.execute(
                 "DELETE FROM repos WHERE index_url = ?1 AND name = ?2 AND badge = ?3
                    AND website = ?4 AND signing_key = ?5",
@@ -897,6 +917,12 @@ impl Store {
             }
             Err(error) => Err(Error::from(error)),
         }
+    }
+
+    /// Whether a transaction is currently open. A failed `COMMIT` can end
+    /// one and drop any savepoint, so callers can skip the savepoint rollback.
+    pub(crate) fn in_transaction(&self) -> bool {
+        !self.connection.is_autocommit()
     }
 
     pub(crate) fn finish_immediate(&self, commit: bool) -> Result<()> {
@@ -1211,9 +1237,11 @@ impl Store {
     /// instead reused by chapter and source name; a stable identity match takes precedence
     /// over a legacy name match. When a reused legacy job is queued with a stable identity,
     /// the row adopts that identity, so an explicit selection survives reuse instead of
-    /// falling back to name matching. The lookup and the insert happen in one immediate
-    /// transaction, and a unique index over unfinished identities is the database-level
-    /// backstop.
+    /// falling back to name matching. A claimed legacy job is excluded from adoption:
+    /// its worker may still finish under the original source. Unclaimed legacy rows
+    /// are still adopted. The lookup and the insert happen
+    /// in one immediate transaction, and a unique index over unfinished identities is the
+    /// database-level backstop.
     ///
     /// # Errors
     ///
@@ -1234,7 +1262,8 @@ impl Store {
                        AND chapter_url = ?1
                        AND ((source_id IS ?2 AND jar_path IS ?3
                              AND NOT (source_id IS NULL AND jar_path IS NULL))
-                            OR (source_id IS NULL AND jar_path IS NULL AND source = ?4))
+                            OR (source_id IS NULL AND jar_path IS NULL AND source = ?4
+                                AND (claim_token IS NULL OR (?2 IS NULL AND ?3 IS NULL))))
                      ORDER BY (source_id IS NULL AND jar_path IS NULL), id LIMIT 1",
                     params![chapter_url, source_id, jar_path, source],
                     |row| Ok((row.get(0)?, row.get(1)?)),
@@ -1247,7 +1276,8 @@ impl Store {
                     // unique index.
                     connection.execute(
                         "UPDATE queue SET source_id = ?2, jar_path = ?3
-                         WHERE id = ?1 AND source_id IS NULL AND jar_path IS NULL",
+                         WHERE id = ?1 AND source_id IS NULL AND jar_path IS NULL
+                           AND claim_token IS NULL",
                         params![id, source_id, jar_path],
                     )?;
                 }
@@ -1692,4 +1722,95 @@ fn repository_from_row(row: &Row<'_>) -> rusqlite::Result<Repository> {
         website: row.get(3)?,
         signing_key: row.get(4)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_one_field_explicit_identity_does_not_reuse_a_claimed_legacy_job() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+
+        let legacy = store
+            .insert_job(
+                "https://series.test/a/60",
+                "https://series.test/a",
+                "Shared Name",
+            )
+            .expect("queue legacy job");
+        let token = store
+            .mark_job_downloading(legacy, "/tmp/staging-a")
+            .expect("claim legacy job");
+
+        let by_source_id = store
+            .insert_job_with_source(
+                "https://series.test/a/60",
+                "https://series.test/a",
+                "Shared Name",
+                Some("102"),
+                None,
+            )
+            .expect("queue job with only a source id");
+        assert_ne!(
+            by_source_id, legacy,
+            "a source-id-only explicit identity reused the claimed legacy job"
+        );
+
+        let by_jar_path = store
+            .insert_job_with_source(
+                "https://series.test/a/60",
+                "https://series.test/a",
+                "Shared Name",
+                None,
+                Some("/tmp/extension-2.jar"),
+            )
+            .expect("queue job with only a jar path");
+        assert_ne!(
+            by_jar_path, legacy,
+            "a jar-path-only explicit identity reused the claimed legacy job"
+        );
+
+        let claimed = store
+            .find_job(legacy)
+            .expect("read claimed job")
+            .expect("claimed job exists");
+        assert_eq!(claimed.state, "downloading");
+        assert!(
+            claimed.source_id.is_none() && claimed.jar_path.is_none(),
+            "claimed legacy job was relabeled: {claimed:?}"
+        );
+
+        let unclaimed = store
+            .insert_job(
+                "https://series.test/a/61",
+                "https://series.test/a",
+                "Shared Name",
+            )
+            .expect("queue unclaimed legacy job");
+        let adopted = store
+            .insert_job_with_source(
+                "https://series.test/a/61",
+                "https://series.test/a",
+                "Shared Name",
+                Some("102"),
+                Some("/tmp/extension-2.jar"),
+            )
+            .expect("queue full explicit identity over an unclaimed legacy job");
+        assert_eq!(adopted, unclaimed);
+        let adopted_job = store
+            .find_job(unclaimed)
+            .expect("read adopted job")
+            .expect("adopted job exists");
+        assert_eq!(adopted_job.source_id.as_deref(), Some("102"));
+        assert_eq!(
+            adopted_job.jar_path.as_deref(),
+            Some("/tmp/extension-2.jar")
+        );
+
+        store
+            .finish_job_claimed(legacy, &token, "/tmp/staging-a", 1, 1)
+            .expect("claimed worker still finishes its job");
+    }
 }

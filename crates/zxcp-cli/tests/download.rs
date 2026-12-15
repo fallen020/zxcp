@@ -1143,4 +1143,8 @@ async fn a_claim_lost_mid_download_is_a_json_and_human_failure_publishing_nothin
         !series.join("cover.png").exists(),
         "claim-lost run published its cover"
     );
+    assert!(
+        !series.join("cover.gif").exists(),
+        "claim-lost run published its GIF cover"
+    );
 }

@@ -626,12 +626,15 @@ type ManifestWriter = dyn Fn(&Path, &ManagedJre) -> Result<(), JreError>;
 
 type PublishHook = dyn Fn() -> Result<(), JreError>;
 
+/// Removes one sweep entry; `true` means it is a directory.
+type SweepRemover = dyn Fn(&Path, bool) -> std::io::Result<()>;
+
 fn install_jre_inner(
     data_dir: &Path,
     fetcher: &dyn AssetFetcher,
     write: &ManifestWriter,
 ) -> Result<ManagedJre, JreError> {
-    install_jre_with_publish_hook(data_dir, fetcher, write, &|| Ok(()))
+    install_jre_with_publish_hook(data_dir, fetcher, write, &|| Ok(()), &remove_sweep_entry)
 }
 
 // The publish hook is a test seam for a crash after staging and before the
@@ -643,6 +646,7 @@ fn install_jre_with_publish_hook(
     fetcher: &dyn AssetFetcher,
     write: &ManifestWriter,
     before_publish: &PublishHook,
+    remove_leftover: &SweepRemover,
 ) -> Result<ManagedJre, JreError> {
     let query = host_asset_query()?;
     let response = fetcher.fetch(&query.url)?;
@@ -695,6 +699,7 @@ fn install_jre_with_publish_hook(
         &root,
         prior.as_ref().map(|prior| prior.directory.as_str()),
         &staging.path,
+        remove_leftover,
     );
     before_publish()?;
     if let Err(error) = fs::rename(&runtime_root, &publish) {
@@ -1586,7 +1591,12 @@ fn find_runtime(stage: &Path) -> Option<RuntimeLayout> {
 /// reported and left for a later sweep.
 /// An unreadable manifest aborts the install before this runs, so the
 /// selected runtime is never swept on an unread manifest.
-fn sweep_install_leftovers(root: &Path, selected: Option<&str>, staging: &Path) {
+fn sweep_install_leftovers(
+    root: &Path,
+    selected: Option<&str>,
+    staging: &Path,
+    remove_leftover: &SweepRemover,
+) {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) => {
@@ -1617,14 +1627,18 @@ fn sweep_install_leftovers(root: &Path, selected: Option<&str>, staging: &Path) 
                 continue;
             }
         };
-        let remove = if file_type.is_dir() {
-            fs::remove_dir_all(&path)
-        } else {
-            fs::remove_file(&path)
-        };
+        let remove = remove_leftover(&path, file_type.is_dir());
         if let Err(error) = remove {
             tracing::warn!(path = %path.display(), %error, "could not sweep runtime leftover");
         }
+    }
+}
+
+fn remove_sweep_entry(path: &Path, is_dir: bool) -> std::io::Result<()> {
+    if is_dir {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
     }
 }
 
@@ -3088,12 +3102,8 @@ mod tests {
         );
     }
 
-    // Unix only: the read-only directory fixture relies on Unix mode-bit semantics for blocking removal.
-    #[cfg(unix)]
     #[test]
     fn install_succeeds_when_an_unrelated_runtime_cannot_be_swept() {
-        use std::os::unix::fs::PermissionsExt;
-
         let data_dir = tempfile::TempDir::new().expect("data directory");
         let fetcher = stub_fetcher();
         install_jre(data_dir.path(), &fetcher).expect("install first runtime");
@@ -3101,17 +3111,39 @@ mod tests {
         let unrelated = data_dir.path().join(JRE_DIR).join("unrelated-old");
         fs::create_dir_all(&unrelated).expect("create unrelated runtime");
         fs::write(unrelated.join("keep"), b"keep").expect("seed unrelated runtime");
-        fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o555))
-            .expect("make the unrelated runtime unremovable");
-        assert!(
-            fs::write(unrelated.join("probe"), b"probe").is_err(),
-            "probe write inside the read-only unrelated runtime succeeded"
-        );
 
-        let result = install_jre(data_dir.path(), &fetcher);
-        let _ = fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o755));
-        let installed =
-            result.expect("fresh-name install succeeds despite the unrelated sweep failure");
+        // Inject the sweep failure at the removal seam instead of relying on
+        // directory permission bits, which a privileged test runner bypasses.
+        let attempted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let attempted_in_hook = attempted.clone();
+        let installed = install_jre_with_publish_hook(
+            data_dir.path(),
+            &fetcher,
+            &write_manifest,
+            &|| Ok(()),
+            &move |path, is_dir| {
+                attempted_in_hook
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(path.to_path_buf());
+                if path.file_name().is_some_and(|name| name == "unrelated-old") {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected sweep failure",
+                    ))
+                } else {
+                    remove_sweep_entry(path, is_dir)
+                }
+            },
+        )
+        .expect("fresh-name install succeeds despite the unrelated sweep failure");
+        assert!(
+            attempted
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&unrelated),
+            "sweep never attempted to remove the unrelated runtime"
+        );
 
         let java = managed_java_path(data_dir.path()).expect("managed java");
         assert_eq!(
@@ -3142,10 +3174,13 @@ mod tests {
         install_jre(data_dir.path(), &fetcher).expect("install first runtime");
         let before = read_manifest(data_dir.path()).expect("read manifest");
 
-        let result =
-            install_jre_with_publish_hook(data_dir.path(), &fetcher, &write_manifest, &|| {
-                Err(JreError::Io("simulated crash before publish".to_owned()))
-            });
+        let result = install_jre_with_publish_hook(
+            data_dir.path(),
+            &fetcher,
+            &write_manifest,
+            &|| Err(JreError::Io("simulated crash before publish".to_owned())),
+            &remove_sweep_entry,
+        );
 
         assert!(
             matches!(result, Err(JreError::Io(_))),

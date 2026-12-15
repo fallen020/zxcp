@@ -233,10 +233,22 @@ fn a_failed_publication_discards_staging_and_records_nothing() {
         staging_is_empty(dir.path()),
         "staging file survived the failed publication"
     );
-    // Opening the store replays the leftover publish intent; the blocking
-    // directory must be cleared before that reconciliation can proceed.
-    fs::remove_dir(&blocked_path).expect("clear the blocking directory");
+    // No rename happened: clear the intent only, leaving the blocking directory.
+    let marker = PathBuf::from(format!("{}.publish", blocked_path.display()));
+    assert!(
+        !marker.exists(),
+        "publish marker survived the failed publication"
+    );
     let store = Store::open(&database).expect("reopen database");
+    assert!(
+        blocked_path.is_dir(),
+        "blocking directory was removed by the failed publication"
+    );
+    assert_eq!(
+        store.list_browse_extensions(None).expect("browse").len(),
+        1,
+        "unrelated browse was blocked by the failed publication"
+    );
     assert!(
         store.find_installed(PACKAGE).expect("find row").is_none(),
         "a row was recorded for an unpublished artifact"
@@ -597,6 +609,167 @@ fn publishing_after_the_repository_is_repinned_is_refused() {
             .expect("repository exists")
             .signing_key,
         OTHER_FINGERPRINT
+    );
+}
+
+#[test]
+fn an_update_prepared_after_a_repository_repin_cannot_downgrade_the_pin() {
+    let dir = test_dir("update-after-repin");
+    let database = store_with(dir.path(), FINGERPRINT, None);
+    let (expected_v1, v1_final) = seeded_v1(dir.path(), &database);
+    let index_url = repository(FINGERPRINT).index_url;
+    Store::open(&database)
+        .expect("reopen database")
+        .confirm_signing_key_if_expected(&index_url, FINGERPRINT, OTHER_FINGERPRINT)
+        .expect("re-pin repository");
+
+    let (url, server) = serve_once(b"v2 artifact".to_vec());
+    let mut v2 = extension(Some(url));
+    v2.version_code = 106_002;
+    "1.6.2".clone_into(&mut v2.version_name);
+    let mut store = Store::open(&database).expect("reopen database");
+    store
+        .add_repository_with_extensions(&repository(OTHER_FINGERPRINT), &[], &[v2])
+        .expect("point the re-pinned index at v2");
+    drop(store);
+
+    let pending = match install::prepare(dir.path(), &database, PACKAGE).expect("stage v2") {
+        Preparation::Install(pending) => pending,
+        Preparation::AlreadyInstalled(row) => panic!("v2 was treated as installed: {row:?}"),
+    };
+    assert_eq!(
+        pending.repository.signing_key, OTHER_FINGERPRINT,
+        "precondition: the update was prepared after the re-pin"
+    );
+    let v2_final = pending.final_path.clone();
+    // Select against the installed row, so the previously trusted signer verifies.
+    let fingerprint =
+        install::select_signer(&expected_v1.signer_fingerprint, &[FINGERPRINT.to_owned()])
+            .expect("installed signer selects the old signer");
+
+    let error = install::finish_with_expected(&database, pending, &fingerprint, &expected_v1)
+        .expect_err("update signed by the old signer is refused after a re-pin");
+    server.join().expect("server thread");
+
+    assert!(
+        matches!(&error, zxcp_ext::Error::FingerprintChanged { pinned, actual }
+            if pinned == OTHER_FINGERPRINT && actual == FINGERPRINT),
+        "{error:?}"
+    );
+    let store = Store::open(&database).expect("reopen database");
+    assert_eq!(
+        store
+            .find_repository(&index_url)
+            .expect("find repository")
+            .expect("repository exists")
+            .signing_key,
+        OTHER_FINGERPRINT,
+        "the update rewrote the repository pin"
+    );
+    assert_eq!(
+        install::select_signer(OTHER_FINGERPRINT, &[OTHER_FINGERPRINT.to_owned()])
+            .expect("a package signed by the re-pinned key is still accepted"),
+        OTHER_FINGERPRINT
+    );
+    assert_eq!(
+        store.find_installed(PACKAGE).expect("find row"),
+        Some(expected_v1),
+        "the refused update replaced the installed row"
+    );
+    assert_eq!(
+        fs::read(&v1_final).expect("read v1 artifact"),
+        b"v1 artifact",
+        "the refused update replaced the installed artifact"
+    );
+    assert!(
+        !v2_final.exists(),
+        "the refused update published its artifact"
+    );
+    assert!(
+        publish_leftovers(dir.path()).is_empty(),
+        "the refused update left marker or backup files: {:?}",
+        publish_leftovers(dir.path())
+    );
+    assert!(
+        staging_is_empty(dir.path()),
+        "staging file survived the refused update"
+    );
+}
+
+#[test]
+fn an_update_prepared_before_a_repository_repin_is_refused_at_publish() {
+    let dir = test_dir("update-before-repin");
+    let database = store_with(dir.path(), FINGERPRINT, None);
+    let (expected_v1, v1_final) = seeded_v1(dir.path(), &database);
+    let index_url = repository(FINGERPRINT).index_url;
+
+    let (url, server) = serve_once(b"v2 artifact".to_vec());
+    let mut v2 = extension(Some(url));
+    v2.version_code = 106_002;
+    "1.6.2".clone_into(&mut v2.version_name);
+    let mut store = Store::open(&database).expect("reopen database");
+    store
+        .add_repository_with_extensions(&repository(FINGERPRINT), &[], &[v2])
+        .expect("point the index at v2");
+    drop(store);
+
+    let pending = match install::prepare(dir.path(), &database, PACKAGE).expect("stage v2") {
+        Preparation::Install(pending) => pending,
+        Preparation::AlreadyInstalled(row) => panic!("v2 was treated as installed: {row:?}"),
+    };
+    assert_eq!(pending.repository.signing_key, FINGERPRINT);
+    let v2_final = pending.final_path.clone();
+
+    Store::open(&database)
+        .expect("reopen database")
+        .confirm_signing_key_if_expected(&index_url, FINGERPRINT, OTHER_FINGERPRINT)
+        .expect("re-pin repository");
+
+    let fingerprint =
+        install::select_signer(&expected_v1.signer_fingerprint, &[FINGERPRINT.to_owned()])
+            .expect("installed signer selects the old signer");
+
+    let error = install::finish_with_expected(&database, pending, &fingerprint, &expected_v1)
+        .expect_err("update staged before a re-pin is refused at publish");
+    server.join().expect("server thread");
+
+    assert!(
+        matches!(&error, zxcp_ext::Error::FingerprintChanged { pinned, actual }
+            if pinned == FINGERPRINT && actual == OTHER_FINGERPRINT),
+        "{error:?}"
+    );
+    let store = Store::open(&database).expect("reopen database");
+    assert_eq!(
+        store
+            .find_repository(&index_url)
+            .expect("find repository")
+            .expect("repository exists")
+            .signing_key,
+        OTHER_FINGERPRINT,
+        "the refused update changed the repository pin"
+    );
+    assert_eq!(
+        store.find_installed(PACKAGE).expect("find row"),
+        Some(expected_v1),
+        "the refused update replaced the installed row"
+    );
+    assert_eq!(
+        fs::read(&v1_final).expect("read v1 artifact"),
+        b"v1 artifact",
+        "the refused update replaced the installed artifact"
+    );
+    assert!(
+        !v2_final.exists(),
+        "the refused update published its artifact"
+    );
+    assert!(
+        publish_leftovers(dir.path()).is_empty(),
+        "the refused update left marker or backup files: {:?}",
+        publish_leftovers(dir.path())
+    );
+    assert!(
+        staging_is_empty(dir.path()),
+        "staging file survived the refused update"
     );
 }
 

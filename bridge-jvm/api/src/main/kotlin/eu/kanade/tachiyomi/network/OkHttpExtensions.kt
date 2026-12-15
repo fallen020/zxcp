@@ -11,7 +11,11 @@ import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resumeWithException
 
-/** Emits the response of a call on subscription, cloning the call per subscriber. */
+/**
+ * Emits the response of a call on subscription, cloning the call per subscriber.
+ * Read the body in `onNext`: `take(1)`/`single()` unsubscribe there and cancel the call,
+ * so later reads may fail.
+ */
 fun Call.asObservable(): Observable<Response> =
     Observable.create(
         { emitter ->
