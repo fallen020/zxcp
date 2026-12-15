@@ -2,7 +2,9 @@
   <img src="assets/logo/zxcp.svg" alt="ZXCP logo" width="180">
 
   <p>
+    <a href="#requirements">Requirements</a> ·
     <a href="#build-from-source">Build from source</a> ·
+    <a href="#quick-start">Quick start</a> ·
     <a href="#usage">Usage</a> ·
     <a href="#shell-completion">Shell completion</a> ·
     <a href="CONTRIBUTING.md">Contributing</a> ·
@@ -11,118 +13,189 @@
   </p>
 </div>
 
-# ZXCP
+ZXCP is a headless, command-line comic downloader.
 
-ZXCP is a headless downloader for comics with no reader and no library UI. It manages repositories, installs signed extensions, loads their sources through a local runtime, and downloads chapters into CBZ archives.
+With ZXCP you can:
+
+- Manage extensions: add repositories, then install, update, and remove signed extensions
+- Search and browse: query any installed source and view series details and chapter lists
+- Download to CBZ: save chapters as CBZ archives, with control over the output folder, filename padding, and retry delays
+- Resume and script: pick up unfinished downloads and get JSON output for automation
+
+Extensions are loaded through a local Java runtime, so ZXCP can use their sources without you running anything else.
+
+> [!WARNING]
+> ZXCP is under active development. It may contain bugs, incomplete features, and breaking changes between commits, so use it at your own risk.
+>
+> There are no prebuilt releases yet. For now, you need to [build it from source](#build-from-source).
 
 ## Supported platforms
 
-Linux, macOS, and Windows.
+Linux, macOS, and Windows on `x86_64` and `aarch64`.
+
+> [!NOTE]
+> Linux is the primary development and testing platform. macOS and Windows are tested in CI, but not as thoroughly, so some features may not work as expected there. Please [open an issue](https://github.com/fallen020/zxcp/issues) if you run into problems.
 
 ## Requirements
 
-- **Java 21** is needed for commands that use the source runtime, including `zxcp handshake`, `zxcp search`, `zxcp manga`, and `zxcp download`. You can install a managed runtime with `zxcp jre install`. Java resolution order is `ZXCP_JAVA`, then `JAVA_HOME`, then a managed runtime, then `PATH`. When ZXCP stops a Java process it also stops processes the Java launcher started; a launcher that starts a detached process of its own is outside that bound.
-- **Building from source** needs [Rust](https://www.rust-lang.org/tools/install) 1.89 or newer, a [Java 21 JDK](https://adoptium.net/), and [Python](https://www.python.org/downloads/) 3.11 or newer.
+ZXCP has no built-in site support. Every source comes from an extension running on the Java runtime, so commands that start the bridge need Java 21 or newer: `zxcp handshake`, `zxcp search`, `zxcp manga`, `zxcp download`, `zxcp ext install`, `zxcp ext info`, `zxcp ext filters`, `zxcp ext preferences`, and `zxcp ext update` when it installs a newer version. `zxcp ext install` skips the bridge when that version is already installed. If no suitable Java is available, `zxcp jre install` installs a managed JRE 21.
+
+ZXCP looks for Java in this order:
+
+1. the `ZXCP_JAVA` environment variable
+2. `JAVA_HOME`
+3. the managed runtime installed by `zxcp jre install`
+4. `PATH`
+
+An unsuitable `ZXCP_JAVA` or `JAVA_HOME` is an error. It does not fall through to the next source. Unsuitable managed-runtime and `PATH` candidates are skipped.
+
+When ZXCP stops a Java process on Unix, it signals the process group. Processes that start a new session are not reached. On Windows, ZXCP uses `taskkill /T`, which is best-effort and falls back to killing the direct child.
+
+To build from source, you need:
+
+- [Rust](https://www.rust-lang.org/tools/install) 1.89 or newer
+- A [Java 21 JDK](https://adoptium.net/) (the Gradle toolchain targets 21)
+- [Python](https://www.python.org/downloads/) 3.11 or newer
 
 ## Build from source
 
-ZXCP is still in development. Building from source is the current path for developers who want to run it.
-
-Build the bridge JAR, then build the CLI:
+Build the bridge JAR first, then the CLI:
 
 ```sh
 python3 scripts/build-bridge.py
 cargo build --release --locked
 ```
 
-The binary is `target/release/zxcp` (`target/release/zxcp.exe` on Windows).
+On Windows, use `python` instead of `python3` if `python3` is not available.
 
-## Shell completion
+The binary is written to `target/release/zxcp` (`target\release\zxcp.exe` on Windows).
 
-Generate a completion script with `zxcp completions <SHELL>` and load it in your shell's completion setup.
-
-Bash:
+## Quick start
 
 ```sh
-zxcp completions bash > zxcp.bash
+# 1. Check that the source runtime works (run `zxcp jre install` first if no Java 21 or newer is available)
+zxcp handshake
+
+# 2. Add a repository and install an extension
+zxcp repo add https://example.com/extensions/raw/repo/index.pb
+zxcp ext search action
+zxcp ext install com.example.extension
+
+# 3. Find a series, inspect it, and download a chapter
+zxcp search "series title" --source 123456789
+zxcp manga https://example.com/series/1 --source 123456789
+zxcp download https://example.com/chapter/1 --source 123456789 -o ./downloads
 ```
 
-Zsh:
+The URLs and IDs above are placeholders. Use your own repository, extension, and source values.
 
-```sh
-zxcp completions zsh > _zxcp
-```
-
-Fish:
-
-```sh
-zxcp completions fish > zxcp.fish
-```
-
-Copy the generated file into the directory your shell reads for completions (for example, a directory on zsh's `$fpath` or fish's completions directory). Run `zxcp completions --help` to see the supported shells.
+> [!TIP]
+> ZXCP loads signed JAR extensions from repositories publishing a compatible v2 index (`index.pb`) with extension library 1.6 and a pinned signer fingerprint. APK-only extensions and other extension library versions are unsupported. `zxcp ext list` reports which available extensions are unsupported.
 
 ## Usage
 
 ### Global flags
 
-- `--json` prints results as JSON.
-- `--data-dir <DIR>` selects the directory for configuration, state, and managed runtimes.
-- `--yes` approves prompts without asking.
-- `--quiet` prints only essential messages.
-- `--verbose` increases tracing verbosity; repeat up to three times.
-- `--no-color` disables colored output.
-- `--no-progress` suppresses progress notices.
-- `--config <FILE>` reads settings from a JSON file.
+| Flag | Description |
+|---|---|
+| `--json` | Print results as JSON. |
+| `--data-dir <DIR>` | Directory for configuration, state, and managed runtimes. |
+| `--config <FILE>` | Read a JSON file whose only setting is `data_dir`. An explicit `--data-dir` overrides it, and the file is still validated. |
+| `--yes` | Approve all prompts automatically. |
+| `--quiet` | Print only essential messages. |
+| `--verbose` | Increase tracing verbosity. Repeat up to three times. |
+| `--no-color` | Disable colored output. |
+| `--no-progress` | Suppress progress notices (`download` only). |
 
 ### Commands
 
-| Command | Purpose |
+#### Repositories
+
+| Command | Description |
+|---|---|
+| `zxcp repo add <URL>` | Add a repository by its index URL or base URL. |
+| `zxcp repo list` | List configured repositories. |
+| `zxcp repo update` | Refetch the stored repository indexes. |
+| `zxcp repo remove <NAME>` | Remove a repository by name. |
+| `zxcp repo remove --url <URL>` | Remove a repository by index URL or base URL. |
+| `zxcp repo remove <NAME> --url <URL>` | Remove one repository when several share the same name. The name must match that repository. |
+
+#### Extensions
+
+| Command | Description |
+|---|---|
+| `zxcp ext list` | List extensions available in the stored indexes. |
+| `zxcp ext search <QUERY>` | Find extensions whose name, or a source name, contains the query. Matching ignores case. |
+| `zxcp ext install <PACKAGE>` | Download the published extension JAR and check its signer fingerprint against the repository pin. |
+| `zxcp ext info <PACKAGE>` | List the sources an installed extension provides. |
+| `zxcp ext filters <PACKAGE> [--source <SOURCE>]` | Show the filter definitions for a source. |
+| `zxcp ext preferences <PACKAGE> [--source <SOURCE>]` | Show the preference screen for a source. |
+| `zxcp ext update <PACKAGE>` or `zxcp ext update --all` | Update one installed extension, or all of them, to a newer published version. A changed signer is refused. |
+| `zxcp ext remove <PACKAGE>` | Remove an installed extension. |
+
+#### Searching and downloading
+
+| Command | Description |
+|---|---|
+| `zxcp search <QUERY> [--source <SOURCE>] [--filter <NAME=VALUE>]` | Search installed sources for series. `--filter` can be repeated. |
+| `zxcp manga <URL> [--source <SOURCE>]` | Show a series' details and chapter list. |
+| `zxcp download [URL] [--source <SOURCE>] [-o <DIR>] [--padding-width <N>] [--retry-delays <S,S,S>]` | Download a chapter. With no URL, resume unfinished downloads. Output defaults to the current directory. `--padding-width` defaults to 3 and `--retry-delays` defaults to `2,4,8`. |
+
+#### Runtime and tooling
+
+| Command | Description |
 |---|---|
 | `zxcp handshake` | Check that the source runtime is available. |
-| `zxcp repo add <URL>` | Add a repository by index URL or base URL. |
-| `zxcp repo list` | List configured repositories. |
-| `zxcp repo update` | Refetch stored repository indexes. |
-| `zxcp repo remove <NAME>` or `zxcp repo remove --url <INDEX_URL>` | Remove a configured repository. |
-| `zxcp repo remove <NAME> --url <INDEX_URL>` | Remove one repository when names are duplicated. |
-| `zxcp ext list` | List extensions from stored indexes. |
-| `zxcp ext search <QUERY>` | Find extensions by name or source name. |
-| `zxcp ext install <PACKAGE>` | Download and verify an extension JAR artifact. |
-| `zxcp ext info <PACKAGE>` | List sources provided by an installed extension. |
-| `zxcp ext filters <PACKAGE> [--source <SOURCE>]` | Show one source's filter definitions. |
-| `zxcp ext preferences <PACKAGE> [--source <SOURCE>]` | Show one source's preference screen. |
-| `zxcp ext update [PACKAGE] [--all]` | Update one installed extension or all installed extensions. |
-| `zxcp ext remove <PACKAGE>` | Remove an installed extension. |
-| `zxcp search <QUERY> [--source <SOURCE>] [--filter <NAME=VALUE>]` | Search installed sources for series. |
-| `zxcp manga <URL> [--source <SOURCE>]` | Show series details and chapters. |
-| `zxcp download [URL] [--source <SOURCE>] [-o <DIR>] [--padding-width <N>] [--retry-delays <S,S,S>]` | Download a chapter or resume unfinished jobs. |
-| `zxcp jre install` | Download and install a managed Java runtime. |
+| `zxcp jre install` | Download and install a managed JRE 21. |
 | `zxcp jre list` | Show the installed managed runtime. |
-| `zxcp jre remove` | Remove the installed managed runtime. |
+| `zxcp jre remove` | Remove the managed runtime. |
 | `zxcp completions <SHELL>` | Generate a shell completion script (`bash`, `elvish`, `fish`, `powershell`, `zsh`). |
 
-### Examples
+### More examples
+
+A `--source` selector can be a source ID or name, or `PACKAGE:SOURCE_ID` for a source from an installed extension package. Name matching ignores case, and an exact ID match wins over a name match. For `ext filters` and `ext preferences`, `--source` is an ID or name within that extension.
 
 ```sh
-zxcp repo add https://example.invalid/index.pb
-zxcp ext search action
-zxcp ext install com.example.extension
 zxcp search "series title" --source 123456789
 zxcp search "series title" --source com.example.extension:123456789
-zxcp manga https://example.invalid/series/1 --source 123456789
-zxcp download https://example.invalid/chapter/1 --source 123456789 -o ./downloads
+```
+
+### Output and scripting
+
+With `--json`, each command writes one compact JSON object to stdout. Human-readable output, warnings, prompts, progress, and tracing go to stderr, so you can pipe stdout into other tools. `completions` still writes a shell script to stdout, and `--help`, `--version`, and argument errors bypass `--json`.
+
+```sh
 zxcp --json repo list
 ```
 
-When `--json` is set, command results go to stdout. Human output and progress go to stderr.
+## Shell completion
+
+Generate a completion script with `zxcp completions <SHELL>`, then place it where your shell loads completions, such as a directory on zsh's `$fpath` or fish's completions directory. Run `zxcp completions --help` to see the supported shells.
+
+```sh
+# Bash
+zxcp completions bash > zxcp.bash
+
+# Zsh
+zxcp completions zsh > _zxcp
+
+# Fish
+zxcp completions fish > zxcp.fish
+```
+
+## Contributing
+
+Contributions are welcome, whether that's bug reports, fixes, documentation, or new ideas. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
 ## Disclaimer
 
-ZXCP is independent software. It is not affiliated with, not endorsed by, and not officially associated with any third-party project, repository, extension, or source.
+ZXCP is independent software. It is not affiliated with, endorsed by, or officially associated with any third-party project, repository, extension, or source.
 
-ZXCP does not host content. It does not distribute, endorse, or encourage downloading pirated or unauthorized copyrighted content. The software provides a tool for accessing content through third-party sources that a user chooses to configure. This project makes no claim about the legality of any third-party Source, repository, extension, or content. You are responsible for how you use the software and for complying with applicable law.
+ZXCP does not host content, and it does not distribute, endorse, or encourage downloading pirated or unauthorized copyrighted material. It is a tool for accessing content through third-party sources that you choose to configure. The project makes no claims about the legality of any third-party source, repository, extension, or content. You are responsible for how you use the software and for complying with applicable law.
 
-The project is written with the assistance of AI.
+> [!NOTE]
+> This project is developed with the assistance of AI.
 
 ## License
 
-This project is licensed under the GNU General Public License, version 3 or (at your option) any later version. See [LICENSE](LICENSE).
+ZXCP is licensed under the GNU General Public License, version 3 or (at your option) any later version. See [LICENSE](LICENSE).
