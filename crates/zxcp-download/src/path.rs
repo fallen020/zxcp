@@ -62,9 +62,53 @@ fn cap_segment_bytes(input: &str, max: usize) -> String {
 }
 
 fn truncate_stem(stem: &str, budget: usize) -> String {
+    if let Some(shortened) = shorten_chapter_padding(stem, budget) {
+        return shortened;
+    }
     cap_segment_bytes(stem, budget)
         .trim_end_matches(['.', ' '])
         .to_owned()
+}
+
+/// Fits a Chapter stem to `budget` by dropping leading zero padding from the
+/// integer part, so a collision suffix never consumes the chapter number
+/// itself. Returns `None` for non-Chapter stems and when there is no
+/// removable padding; any remainder still over the budget falls back to
+/// ordinary byte capping.
+fn shorten_chapter_padding(stem: &str, budget: usize) -> Option<String> {
+    if stem.len() <= budget {
+        return None;
+    }
+    let rest = stem.strip_prefix("Chapter ")?;
+    let (sign, digits) = rest
+        .strip_prefix('-')
+        .map_or(("", rest), |rest| ("-", rest));
+    let (integer, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    if integer.is_empty() || !integer.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let zeros = integer.bytes().take_while(|byte| *byte == b'0').count();
+    // Keep at least one digit when the integer part is all zeros.
+    let removable = if integer.len() > zeros {
+        zeros
+    } else {
+        zeros.saturating_sub(1)
+    };
+    let remove = (stem.len() - budget).min(removable);
+    if remove == 0 {
+        return None;
+    }
+    let fraction = if fraction.is_empty() {
+        String::new()
+    } else {
+        format!(".{fraction}")
+    };
+    let shortened = format!("Chapter {sign}{}{fraction}", &integer[remove..]);
+    Some(
+        cap_segment_bytes(&shortened, budget)
+            .trim_end_matches(['.', ' '])
+            .to_owned(),
+    )
 }
 
 fn is_reserved(base: &str) -> bool {
@@ -496,6 +540,39 @@ mod tests {
         let name = chapter_file_name(1.0, 244).expect("name");
         assert_eq!(name, format!("Chapter {}1.cbz", "0".repeat(242)));
         assert_eq!(name.len(), 255);
+    }
+
+    #[test]
+    fn a_collision_suffix_preserves_a_maximum_width_chapter_number() {
+        let cases: [(f32, usize, String); 3] = [
+            (1.0, 243, format!("Chapter {}1-2.cbz", "0".repeat(240))),
+            (12.5, 241, format!("Chapter {}12.5-2.cbz", "0".repeat(237))),
+            (-1.0, 242, format!("Chapter -{}1-2.cbz", "0".repeat(239))),
+        ];
+        for (index, (number, width, expected)) in cases.into_iter().enumerate() {
+            let root = tempfile::tempdir().expect("temporary directory");
+            let source = root.path().join("assembled.cbz");
+            std::fs::write(&source, b"archive bytes").expect("write assembled archive");
+            let desired_name =
+                chapter_file_name(number, width).expect("maximum-width chapter name");
+            assert_eq!(desired_name.len(), 255, "case {index} is not widest");
+            let desired = root.path().join(&desired_name);
+            std::fs::write(&desired, b"keep me").expect("write existing destination");
+
+            let claimed =
+                super::publish_no_replace(&source, &desired).expect("claim the suffixed name");
+
+            assert_eq!(
+                claimed.file_name().expect("claimed name").to_string_lossy(),
+                expected,
+                "case {index} lost its chapter number"
+            );
+            assert_eq!(claimed.file_name().expect("claimed name").len(), 255);
+            assert_eq!(
+                std::fs::read(&desired).expect("read existing destination"),
+                b"keep me"
+            );
+        }
     }
 
     #[test]

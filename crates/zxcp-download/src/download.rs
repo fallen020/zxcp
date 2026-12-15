@@ -9,8 +9,11 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 use tokio::{
     sync::Semaphore,
@@ -147,8 +150,9 @@ pub struct ChapterFailure {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FinishError {
     /// This run no longer holds the job claim, so recording was refused on
-    /// the claim token. Files this attempt already published are stale and
-    /// must be removed by the caller.
+    /// the claim token. The caller refuses the chapter: files this attempt
+    /// published and still owns are removed, files a successor adopted are
+    /// retained, and a recovered archive is retained for a retry.
     #[error("{0}")]
     ClaimLost(String),
     /// Recording failed for another reason. Published files and the staging
@@ -176,6 +180,15 @@ pub trait JobHandle {
         downloaded: usize,
     ) -> impl Future<Output = Result<(), FinishError>> + Send;
 
+    /// Confirms this run still holds the job claim, without recording a
+    /// result. The download verifies the claim before publishing its
+    /// files, so an attempt that already lost its claim never occupies
+    /// the preferred output names.
+    fn verify_claim(
+        &self,
+        _staging: &Path,
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send;
+
     /// Records a failed download with the page counts reached so far.
     fn fail(
         &self,
@@ -195,6 +208,10 @@ struct Paths {
     /// allocated after `job.start` succeeds so a superseded zombie worker
     /// and its successor never share writable staging.
     attempt: PathBuf,
+    /// Identity of `attempt` recorded when it was bound, so completion
+    /// cleanup can tell this run's directory from a successor directory
+    /// later allocated at the same path.
+    attempt_identity: Option<DirIdentity>,
     destination: PathBuf,
 }
 
@@ -260,11 +277,24 @@ fn attempt_dirs(chapter: &Path) -> Vec<PathBuf> {
     dirs.into_iter().map(|(_, path)| path).collect()
 }
 
-/// Allocates a fresh attempt directory inside `chapter`. `create_dir` makes
-/// the allocation atomic, so two attempts allocating at the same moment
-/// (a zombie and its successor) always receive different directories.
+/// Allocates a fresh attempt directory above the highest existing
+/// attempt suffix; `create_dir` makes allocation atomic.
 fn allocate_attempt(chapter: &Path) -> Result<PathBuf, String> {
-    for suffix in 0u32..=10_000 {
+    let highest = attempt_dirs(chapter)
+        .iter()
+        .filter_map(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(attempt_suffix)
+        })
+        .max();
+    let first = match highest {
+        None => 0,
+        Some(suffix) => suffix
+            .checked_add(1)
+            .ok_or_else(|| "could not allocate an attempt staging directory".to_owned())?,
+    };
+    for suffix in first..=first.saturating_add(10_000) {
         let name = if suffix == 0 {
             ".staging-attempt".to_owned()
         } else {
@@ -323,7 +353,8 @@ fn move_entries(from: &Path, to: &Path, flat_chapter: bool) -> Result<(), String
 
 enum BoundAttempt {
     /// A predecessor's published archive verified; the caller finishes the
-    /// claim against it and removes the chapter staging container.
+    /// claim against it and cleans up its attempt, not the whole container
+    /// recursively.
     Recovered(PublishedArchive),
     /// The attempt directory this claim now writes into.
     Ready(PathBuf),
@@ -354,7 +385,7 @@ fn bind_attempt(
     };
     for candidate in &candidates {
         if let Some(marker) =
-            recover_or_discard_published(candidate, &request.page_urls, series_dir)
+            recover_or_discard_published(candidate, &request.page_urls, series_dir)?
         {
             return Ok(BoundAttempt::Recovered(marker));
         }
@@ -363,7 +394,17 @@ fn bind_attempt(
         .iter()
         .find(|path| path.join(".pages").exists())
         .or_else(|| attempts.iter().find(|path| has_non_owner_entry(path)));
-    let attempt = allocate_attempt(chapter)?;
+    // The previous run completion cleanup removes the container only when
+    // it is empty, so a borrowed container can vanish between the prepare
+    // check and this allocation; recreate it once instead of failing.
+    let attempt = match allocate_attempt(chapter) {
+        Ok(attempt) => attempt,
+        Err(_) if !chapter.is_dir() => {
+            fs::create_dir_all(chapter).map_err(|error| error.to_string())?;
+            allocate_attempt(chapter)?
+        }
+        Err(error) => return Err(error),
+    };
     match predecessor {
         Some(path) => {
             let renamed = fs::remove_dir(&attempt).is_ok() && fs::rename(path, &attempt).is_ok();
@@ -380,9 +421,36 @@ fn bind_attempt(
     }
     // Recovery on a legacy flat directory may have recreated the chapter
     // container without its owner file; restore the chapter binding the
-    // next run's owner check relies on.
+    // next run's owner check relies on. The attempt gets its owner file
+    // here too, so a bound attempt is never an empty directory.
+    write_staging_owner(&attempt, request)?;
     write_staging_owner(chapter, request)?;
     Ok(BoundAttempt::Ready(attempt))
+}
+
+/// Whether `dir` accepts a new subdirectory. A takeover keeps an inherited
+/// staging directory only when this holds; a read-only inherited directory
+/// (for example an output that moved to a read-only filesystem between
+/// attempts) falls back to fresh staging under the requested output instead
+/// of failing attempt allocation.
+fn staging_accepts_entries(dir: &Path) -> bool {
+    static PROBE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..16 {
+        let sequence = PROBE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let probe = dir.join(format!(
+            ".staging-write-probe-{}-{sequence}",
+            std::process::id()
+        ));
+        match fs::create_dir(&probe) {
+            Ok(()) => {
+                let _ = fs::remove_dir(&probe);
+                return true;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 fn staging_owner_text(request: &ChapterRequest) -> String {
@@ -453,12 +521,13 @@ fn prepare_paths(request: &ChapterRequest, padding_width: usize) -> Result<Paths
                     .is_ok_and(|text| text == expected_owner);
                 (candidate, owned)
             };
-            if owned {
+            if owned && staging_accepts_entries(&candidate) {
                 candidate
             } else {
-                // Not this chapter's staging (missing owner file, or an owner
-                // file naming another chapter): never reuse or delete it;
-                // allocate a fresh directory instead.
+                // Not this chapter's staging (missing owner file, an owner
+                // file naming another chapter, or a directory that no longer
+                // accepts entries): never reuse or delete it; allocate a
+                // fresh directory under the requested output instead.
                 let fresh = allocate_staging(&series_dir)?;
                 write_staging_owner(&fresh, request)?;
                 fresh
@@ -482,6 +551,7 @@ fn prepare_paths(request: &ChapterRequest, padding_width: usize) -> Result<Paths
         series_dir,
         staging,
         attempt,
+        attempt_identity: None,
         destination,
     })
 }
@@ -519,6 +589,103 @@ fn remove_entry_path_strict(path: &Path) -> Result<(), String> {
         }
         Ok(_) => fs::remove_file(path).map_err(failure),
         Err(error) => Err(failure(error)),
+    }
+}
+
+/// Removes a completed run's own staging after `finish` records the job.
+///
+/// Non-flat: deletes `own` recursively. Flat (`own` is the container):
+/// deletes non-attempt container entries except `.owner`. The container
+/// and its `.owner` are removed only when nothing else remains in it, so
+/// a rerun attempt inside the container always survives this cleanup.
+fn remove_completed_staging(
+    staging: &Path,
+    own: &Path,
+    own_identity: Option<&DirIdentity>,
+) -> Result<(), String> {
+    // `own` may have been discarded and its path reallocated to a rerun
+    // attempt since it was bound; the identity re-check keeps this cleanup
+    // from deleting the successor directory at the same path.
+    let still_owned = match (own_identity, dir_identity(own)) {
+        (Some(recorded), Some(current)) => recorded == &current,
+        (Some(_), None) => false,
+        (None, _) => true,
+    };
+    if still_owned {
+        if own == staging {
+            let entries = match fs::read_dir(staging) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => {
+                    return Err(format!(
+                        "cannot list staging directory {}: {error}",
+                        staging.display()
+                    ));
+                }
+            };
+            for entry in entries {
+                let entry = entry.map_err(|error| error.to_string())?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == ".owner" || attempt_suffix(&name).is_some() {
+                    continue;
+                }
+                let path = entry.path();
+                // An entry a racing binder renamed away is already gone
+                // from this container's point of view; only entries still
+                // present are this cleanup's to remove strictly.
+                match path.symlink_metadata() {
+                    Ok(_) => remove_entry_path_strict(&path)?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+        } else {
+            match fs::remove_dir_all(own) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && !own.exists() => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+    // Reclaim the container only when a fresh scan shows nothing but the
+    // owner file: removing the shared `.owner` while a rerun attempt
+    // remains would orphan that attempt's staged pages.
+    let entries = match fs::read_dir(staging) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "cannot list staging directory {}: {error}",
+                staging.display()
+            ));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if entry.file_name().to_string_lossy() != ".owner" {
+            return Ok(());
+        }
+    }
+    match fs::remove_file(staging.join(".owner")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    match fs::remove_dir(staging) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            // A rerun may have populated the container between the scan
+            // and this removal; that is the expected shared-container
+            // outcome, not a cleanup failure. An empty container that
+            // still cannot be removed is a real failure and surfaces.
+            let occupied = fs::read_dir(staging).is_ok_and(|mut entries| entries.next().is_some());
+            if occupied {
+                Ok(())
+            } else {
+                Err(error.to_string())
+            }
+        }
     }
 }
 
@@ -657,6 +824,10 @@ struct PublishedArchive {
     total: usize,
     pages: usize,
     page_urls: Vec<String>,
+    /// Directory holding the marker; passed to completion cleanup as `own`.
+    staging: PathBuf,
+    /// Identity of `staging` when the marker was read; see `DirIdentity`.
+    staging_identity: Option<DirIdentity>,
 }
 
 fn write_published_marker(
@@ -714,6 +885,8 @@ fn read_published_archive(staging: &Path) -> Option<PublishedArchive> {
             .filter(|(name, _)| *name == "page")
             .map(|(_, value)| (*value).to_owned())
             .collect(),
+        staging: staging.to_path_buf(),
+        staging_identity: dir_identity(staging),
     })
 }
 
@@ -807,19 +980,191 @@ fn destination_in_series_dir(destination: &Path, expected_series_dir: &Path) -> 
     destination.parent() == Some(expected.as_path())
 }
 
+/// Identity of one published file, recorded by its publisher so
+/// refused-finish cleanup can tell its own files from a successor's.
+#[derive(Debug, PartialEq, Eq)]
+struct FileIdentity {
+    len: u64,
+    created: Option<SystemTime>,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    let metadata = fs::metadata(path).ok()?;
+    Some(FileIdentity {
+        len: metadata.len(),
+        created: metadata.created().ok(),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        device: metadata.dev(),
+        #[cfg(unix)]
+        inode: metadata.ino(),
+    })
+}
+
+/// Identity of one directory, recorded when an attempt is bound; only
+/// the fields below are compared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
+}
+
+fn dir_identity(path: &Path) -> Option<DirIdentity> {
+    let metadata = fs::metadata(path).ok()?;
+    Some(DirIdentity {
+        #[cfg(unix)]
+        device: metadata.dev(),
+        #[cfg(unix)]
+        inode: metadata.ino(),
+        #[cfg(not(unix))]
+        created: metadata.created().ok(),
+    })
+}
+
+/// Removes `path` only while it is still the exact file `identity` was
+/// recorded for. A successor that adopted the file replaced it with its
+/// own copy (see `transfer_adopted_ownership`), so the identity no longer
+/// matches and the adopted file is left for the successor's job.
+///
+/// Returns `Ok(true)` when the file was removed, `Ok(false)` when it was
+/// not still owned, and `Err` when removing a still-owned file failed.
+fn remove_if_still_owned(path: &Path, identity: &Option<FileIdentity>) -> Result<bool, String> {
+    let still_owned = match (identity, file_identity(path)) {
+        (Some(recorded), Some(current)) => recorded == &current,
+        _ => false,
+    };
+    if still_owned {
+        fs::remove_file(path)
+            .map(|()| true)
+            .map_err(|error| format!("cannot remove {}: {error}", path.display()))
+    } else {
+        Ok(false)
+    }
+}
+
+fn adoption_temp(path: &Path) -> Result<PathBuf, String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("published file has no parent directory: {}", path.display()))?;
+    let file_name = path
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    if file_name.is_empty() {
+        return Err(format!("published file has no name: {}", path.display()));
+    }
+    Ok(parent.join(format!(".{file_name}.adopting-{}", std::process::id())))
+}
+
+/// Removes adoption temporaries left for this same file by a crashed
+/// earlier adoption, so a retry heals instead of leaking them. Scoped to
+/// this file's name only; other files' temporaries are left alone.
+fn sweep_stale_adoption_temps(path: &Path) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Some(file_name) = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+    else {
+        return;
+    };
+    let prefix = format!(".{file_name}.adopting-");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        let stale = entry.path();
+        let removable = stale
+            .symlink_metadata()
+            .is_ok_and(|metadata| !metadata.is_dir() || metadata.file_type().is_symlink());
+        if removable {
+            let _ = fs::remove_file(&stale);
+        }
+    }
+}
+
+/// Copies one verified file to a synced sibling adoption temporary. A
+/// failed copy removes the temporary and leaves the original untouched,
+/// so the caller can prepare both copies before renaming either over
+/// its original.
+fn copy_to_adoption_temp(path: &Path) -> Result<PathBuf, String> {
+    let temporary = adoption_temp(path)?;
+    sweep_stale_adoption_temps(path);
+    let copied = fs::copy(path, &temporary)
+        .map_err(|error| format!("cannot adopt {}: {error}", path.display()))
+        .and_then(|_| {
+            sync_file(&temporary)
+                .map_err(|error| format!("cannot adopt {}: {error}", path.display()))
+        });
+    match copied {
+        Ok(()) => Ok(temporary),
+        Err(message) => {
+            let _ = fs::remove_file(&temporary);
+            Err(message)
+        }
+    }
+}
+
+/// Replaces the verified archive and Cover with this attempt's copies. The
+/// predecessor recorded the originals' identities when it published, so
+/// its refused-finish cleanup will not match these paths.
+fn transfer_adopted_ownership(marker: &PublishedArchive) -> Result<(), String> {
+    // Both copies are prepared before either rename, so a failure while
+    // copying leaves both originals (and the marker) untouched and a
+    // rerun can adopt again cleanly.
+    let destination_temp = copy_to_adoption_temp(&marker.destination)?;
+    let cover_temp = match copy_to_adoption_temp(&marker.cover) {
+        Ok(temporary) => temporary,
+        Err(message) => {
+            let _ = fs::remove_file(&destination_temp);
+            return Err(message);
+        }
+    };
+    if let Err(error) = fs::rename(&destination_temp, &marker.destination) {
+        let _ = fs::remove_file(&destination_temp);
+        let _ = fs::remove_file(&cover_temp);
+        return Err(format!(
+            "cannot adopt {}: {error}",
+            marker.destination.display()
+        ));
+    }
+    if let Err(error) = fs::rename(&cover_temp, &marker.cover) {
+        let _ = fs::remove_file(&cover_temp);
+        return Err(format!("cannot adopt {}: {error}", marker.cover.display()));
+    }
+    sync_parent_dir(&marker.destination)
+        .map_err(|error| format!("cannot adopt {}: {error}", marker.destination.display()))?;
+    sync_parent_dir(&marker.cover)
+        .map_err(|error| format!("cannot adopt {}: {error}", marker.cover.display()))
+}
+
 fn recover_or_discard_published(
     staging: &Path,
     current_urls: &[String],
     expected_series_dir: &Path,
-) -> Option<PublishedArchive> {
-    let marker = read_published_archive(staging)?;
+) -> Result<Option<PublishedArchive>, String> {
+    let Some(marker) = read_published_archive(staging) else {
+        return Ok(None);
+    };
     // Markers written before series directories were canonicalized can hold
     // relative destination or cover paths; resolving either against a
     // changed working directory would recover the wrong file. Discard the
     // marker and rebuild from staging instead.
     if !marker.destination.is_absolute() || !marker.cover.is_absolute() {
         let _ = fs::remove_file(staging.join(".published"));
-        return None;
+        return Ok(None);
     }
     // A marker left by an attempt for another output directory names an
     // archive outside the requested series directory. Recovering it would
@@ -827,25 +1172,39 @@ fn recover_or_discard_published(
     // and let the download rebuild into the requested directory.
     if !destination_in_series_dir(&marker.destination, expected_series_dir) {
         let _ = fs::remove_file(staging.join(".published"));
-        return None;
+        return Ok(None);
     }
     if marker.destination.is_file() {
         if published_matches(staging, &marker, current_urls) {
             if verify_published_archive(&marker.destination, &marker.cover, staging, marker.total) {
-                return Some(marker);
+                // A failure here keeps the marker and staging, so a rerun can adopt again.
+                transfer_adopted_ownership(&marker)?;
+                return Ok(Some(marker));
             }
             // The archive does not verify (truncated, wrong entry set, or a
             // missing cover): keep staging and the destination untouched,
             // drop the marker, and rebuild.
             let _ = fs::remove_file(staging.join(".published"));
-            return None;
+            return Ok(None);
         }
         let _ = fs::remove_dir_all(staging);
-        let _ = fs::create_dir_all(staging);
+        // A discarded attempt candidate stays gone: the next allocation
+        // reuses the freed name, and recreating it empty would leave a
+        // leftover directory that no cleanup can safely reclaim (a
+        // concurrent cleanup cannot tell it from a just-allocated
+        // attempt). A flat container candidate is recreated in place,
+        // because later binding writes into the container itself.
+        let is_attempt_candidate = staging
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| attempt_suffix(name).is_some());
+        if !is_attempt_candidate {
+            let _ = fs::create_dir_all(staging);
+        }
     } else {
         let _ = fs::remove_file(staging.join(".published"));
     }
-    None
+    Ok(None)
 }
 
 fn write_page(staging: &Path, number: usize, extension: &str, bytes: &[u8]) -> Result<(), String> {
@@ -1167,8 +1526,9 @@ where
 /// remaining Pages from staging, and the chapter then fails without publishing. The archive is
 /// published only when every expected Page is present and validated. A staging directory supplied
 /// through [`ChapterRequest::resume_staging`] is
-/// reused only when its owner file names this chapter; already staged Pages that validate are
-/// skipped and anything else is refetched.
+/// reused only when its owner file names this chapter and the directory accepts
+/// new entries; otherwise fresh staging under the requested output is used.
+/// Already staged Pages that validate are skipped and anything else is refetched.
 ///
 /// # Errors
 ///
@@ -1231,6 +1591,7 @@ where
     let published = match bound {
         Ok(Ok(BoundAttempt::Recovered(marker))) => Some(marker),
         Ok(Ok(BoundAttempt::Ready(attempt))) => {
+            paths.attempt_identity = dir_identity(&attempt);
             paths.attempt = attempt;
             None
         }
@@ -1253,17 +1614,52 @@ where
     };
     if let Some(published) = published {
         let mut warning: Option<String> = None;
-        if let Err(message) = job
+        match job
             .finish(&paths.staging, published.total, published.pages)
             .await
         {
-            warning = Some(format!("cannot record completed download job: {message}"));
+            Ok(()) => {}
+            Err(FinishError::ClaimLost(message)) => {
+                // The published files were not removed: staging and the
+                // marker stay for a retry.
+                let retained = match (published.destination.exists(), published.cover.exists()) {
+                    (true, true) => format!(
+                        "; published archive and cover are retained at {} and {}",
+                        published.destination.display(),
+                        published.cover.display()
+                    ),
+                    (true, false) => format!(
+                        "; published archive is retained at {}",
+                        published.destination.display()
+                    ),
+                    (false, true) => format!(
+                        "; published cover is retained at {}",
+                        published.cover.display()
+                    ),
+                    (false, false) => String::new(),
+                };
+                let message = format!("cannot record completed download job: {message}{retained}");
+                return Err(fail_chapter(
+                    job,
+                    Some(&paths.staging),
+                    published.total,
+                    published.pages,
+                    &message,
+                    Vec::new(),
+                )
+                .await);
+            }
+            Err(FinishError::Other(message)) => {
+                warning = Some(format!("cannot record completed download job: {message}"));
+            }
         }
         if warning.is_none() {
             warning = flatten(
                 spawn_blocking({
                     let staging = paths.staging.clone();
-                    move || fs::remove_dir_all(staging)
+                    let own = published.staging.clone();
+                    let identity = published.staging_identity.clone();
+                    move || remove_completed_staging(&staging, &own, identity.as_ref())
                 })
                 .await,
             )
@@ -1399,15 +1795,39 @@ where
         )
         .await);
     }
+    // A claim lost between this check and finish is still refused (and
+    // cleaned up) by the token check inside finish.
+    match job.verify_claim(&paths.staging).await {
+        Ok(()) | Err(FinishError::Other(_)) => {}
+        Err(FinishError::ClaimLost(message)) => {
+            let message = format!("cannot verify download job claim before publishing: {message}");
+            return Err(fail_chapter(
+                job,
+                Some(&paths.staging),
+                total,
+                downloaded,
+                &message,
+                Vec::new(),
+            )
+            .await);
+        }
+    }
     let cover_desired = paths.series_dir.join(format!("cover.{cover_extension}"));
-    let cover = match flatten(
+    // Identities are captured inside the publishing closures, before the
+    // published marker exists: a successor can only adopt (and replace)
+    // these files after the marker appears, so an identity recorded here
+    // always names this attempt's own files.
+    let (cover, cover_identity) = match flatten(
         spawn_blocking({
             let cover_temp = cover_temp.clone();
-            move || publish_no_replace(&cover_temp, &cover_desired)
+            move || {
+                publish_no_replace(&cover_temp, &cover_desired)
+                    .map(|cover| (file_identity(&cover), cover))
+            }
         })
         .await,
     ) {
-        Ok(cover) => cover,
+        Ok((cover_identity, cover)) => (cover, cover_identity),
         Err(message) => {
             return Err(fail_chapter(
                 job,
@@ -1429,6 +1849,7 @@ where
             let page_urls = request.page_urls.clone();
             move || {
                 let destination = publish_no_replace(&assembled, &destination)?;
+                let identity = file_identity(&destination);
                 if let Err(message) = write_published_marker(
                     &staging,
                     &destination,
@@ -1437,19 +1858,36 @@ where
                     downloaded,
                     &page_urls,
                 ) {
-                    let _ = fs::remove_file(&destination);
-                    return Err(message);
+                    return Err(match remove_if_still_owned(&destination, &identity) {
+                        Ok(true) => message,
+                        Ok(false) if destination.exists() => {
+                            format!("{message}; archive retained at {}", destination.display())
+                        }
+                        Ok(false) => message,
+                        Err(error) => format!("{message}; {error}"),
+                    });
                 }
-                Ok::<_, String>(destination)
+                Ok::<_, String>((destination, identity))
             }
         })
         .await,
     );
-    let destination = match published {
-        Ok(destination) => destination,
+    let (destination, destination_identity) = match published {
+        Ok((destination, identity)) => (destination, identity),
         Err(message) => {
             let remove_cover = cover.clone();
-            let _ = spawn_blocking(move || fs::remove_file(remove_cover)).await;
+            let retained_cover = remove_cover.clone();
+            let removal = flatten(
+                spawn_blocking(move || remove_if_still_owned(&remove_cover, &cover_identity)).await,
+            );
+            let message = match removal {
+                Ok(true) => message,
+                Ok(false) if retained_cover.exists() => {
+                    format!("{message}; cover retained at {}", retained_cover.display())
+                }
+                Ok(false) => message,
+                Err(error) => format!("{message}; {error}"),
+            };
             return Err(fail_chapter(
                 job,
                 Some(&paths.staging),
@@ -1466,17 +1904,51 @@ where
         Ok(()) => {}
         Err(FinishError::ClaimLost(message)) => {
             // The claim token check refused this attempt after it already
-            // published. Remove exactly the cover and archive paths this
-            // attempt claimed through publish_no_replace: a successor or a
-            // pre-existing file holds a different path, so neither is touched.
+            // published. Remove exactly the cover and archive files this
+            // attempt claimed through publish_no_replace and still owns: a
+            // successor or a pre-existing file holds a different path, and
+            // an adopting successor holds these same paths as its own
+            // copies, so neither is touched. Removed paths are not named
+            // in the failure; a file that could not be removed, or one a
+            // successor now owns, is named as retained instead.
             let remove_destination = destination.clone();
             let remove_cover = cover.clone();
-            let _ = spawn_blocking(move || {
-                let _ = fs::remove_file(remove_cover);
-                let _ = fs::remove_file(remove_destination);
+            let notes = match spawn_blocking(move || {
+                let mut notes = Vec::new();
+                for (label, path, identity) in [
+                    ("cover", remove_cover, &cover_identity),
+                    ("archive", remove_destination, &destination_identity),
+                ] {
+                    match remove_if_still_owned(&path, identity) {
+                        Ok(true) => {}
+                        Ok(false) if path.exists() => {
+                            notes.push(format!("{label} retained at {}", path.display()));
+                        }
+                        Ok(false) => {}
+                        Err(error) => notes.push(error),
+                    }
+                }
+                notes
             })
-            .await;
-            warning = Some(format!("cannot record completed download job: {message}"));
+            .await
+            {
+                Ok(notes) => notes,
+                Err(error) => vec![error.to_string()],
+            };
+            let mut message = format!("cannot record completed download job: {message}");
+            if !notes.is_empty() {
+                message.push_str("; ");
+                message.push_str(&notes.join("; "));
+            }
+            return Err(fail_chapter(
+                job,
+                Some(&paths.staging),
+                total,
+                downloaded,
+                &message,
+                Vec::new(),
+            )
+            .await);
         }
         Err(FinishError::Other(message)) => {
             warning = Some(format!("cannot record completed download job: {message}"));
@@ -1486,7 +1958,9 @@ where
         warning = flatten(
             spawn_blocking({
                 let staging = paths.staging.clone();
-                move || fs::remove_dir_all(staging)
+                let own = paths.attempt.clone();
+                let identity = paths.attempt_identity.clone();
+                move || remove_completed_staging(&staging, &own, identity.as_ref())
             })
             .await,
         )
@@ -1551,6 +2025,13 @@ mod tests {
             _staging: &Path,
             _total: usize,
             _downloaded: usize,
+        ) -> impl std::future::Future<Output = Result<(), super::FinishError>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn verify_claim(
+            &self,
+            _staging: &Path,
         ) -> impl std::future::Future<Output = Result<(), super::FinishError>> + Send {
             std::future::ready(Ok(()))
         }
@@ -1678,5 +2159,100 @@ mod tests {
                 .expect("read root")
                 .any(|entry| entry.is_ok_and(|entry| entry.file_name() == "CON"))
         );
+    }
+
+    fn adopted_marker(root: &Path) -> super::PublishedArchive {
+        super::PublishedArchive {
+            destination: root.join("Chapter 001.cbz"),
+            cover: root.join("cover.png"),
+            total: 1,
+            pages: 1,
+            page_urls: Vec::new(),
+            staging: root.to_path_buf(),
+            staging_identity: None,
+        }
+    }
+
+    fn adoption_temp_names(root: &Path) -> Vec<String> {
+        fs::read_dir(root)
+            .expect("read root")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".adopting-"))
+            .collect()
+    }
+
+    #[test]
+    fn an_adoption_copy_failure_leaves_both_originals_untouched() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let destination = root.path().join("Chapter 001.cbz");
+        fs::write(&destination, b"archive bytes").expect("write archive");
+        // The Cover path is a directory, so preparing its copy fails after
+        // the archive copy is already ready.
+        fs::create_dir(root.path().join("cover.png")).expect("create cover directory");
+        let before = super::file_identity(&destination);
+
+        let result = super::transfer_adopted_ownership(&adopted_marker(root.path()));
+
+        assert!(result.is_err(), "second adoption copy must fail");
+        assert_eq!(
+            fs::read(&destination).expect("read archive"),
+            b"archive bytes",
+            "failed adoption replaced the archive original"
+        );
+        assert_eq!(super::file_identity(&destination), before);
+        assert!(
+            adoption_temp_names(root.path()).is_empty(),
+            "failed adoption left temporaries behind"
+        );
+    }
+
+    #[test]
+    fn adoption_replaces_both_files_and_sweeps_only_their_stale_temps() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let destination = root.path().join("Chapter 001.cbz");
+        let cover = root.path().join("cover.png");
+        fs::write(&destination, b"archive bytes").expect("write archive");
+        fs::write(&cover, b"cover bytes").expect("write cover");
+        let stale = root.path().join(".Chapter 001.cbz.adopting-999999");
+        fs::write(&stale, b"stale copy").expect("write stale temporary");
+        let unrelated = root.path().join(".other.cbz.adopting-999999");
+        fs::write(&unrelated, b"unrelated").expect("write unrelated temporary");
+
+        super::transfer_adopted_ownership(&adopted_marker(root.path())).expect("adoption succeeds");
+
+        assert_eq!(
+            fs::read(&destination).expect("read archive"),
+            b"archive bytes"
+        );
+        assert_eq!(fs::read(&cover).expect("read cover"), b"cover bytes");
+        assert!(
+            !stale.exists(),
+            "stale adoption temporary for this file was not swept"
+        );
+        assert!(
+            unrelated.is_file(),
+            "adoption swept a temporary belonging to another file"
+        );
+        assert!(
+            adoption_temp_names(root.path()) == [".other.cbz.adopting-999999"],
+            "adoption left its own temporaries behind"
+        );
+    }
+
+    #[test]
+    fn removing_a_still_owned_path_surfaces_a_removal_failure() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        // A directory where the owned file belongs cannot be removed as a
+        // file, whatever the caller's privileges.
+        let path = root.path().join("Chapter 001.cbz");
+        fs::create_dir(&path).expect("create directory at the owned path");
+        let identity = super::file_identity(&path);
+
+        let error = super::remove_if_still_owned(&path, &identity)
+            .expect_err("removing a directory as a file must fail");
+
+        assert!(error.contains("cannot remove"), "unexpected error: {error}");
+        assert!(path.is_dir(), "failed removal tore the directory down");
     }
 }

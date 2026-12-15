@@ -352,6 +352,124 @@ fn explicit_java_below_21_exits_five() {
     assert!(stderr.contains("21 or newer"), "stderr: {stderr}");
 }
 
+/// Sends SIGINT to a child process by pid via the external `kill` command.
+#[cfg(unix)]
+fn signal_pid(pid: u32, signal: &str) {
+    let status = StdCommand::new("kill")
+        .arg(signal)
+        .arg(pid.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("run kill");
+    assert!(status.success(), "kill {signal} {pid} failed");
+}
+
+/// Bounded poll until `kill -0 <pid>` reports the process is gone.
+#[cfg(unix)]
+fn wait_until_pid_gone(pid: u32) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let gone = StdCommand::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| !status.success())
+            .unwrap_or(false);
+        if gone {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_during_a_blocked_probe_exits_130_and_kills_the_probe_group() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data_dir = TempDir::new().expect("data directory");
+    let grandchild_pid_path = data_dir.path().join("grandchild.pid");
+    let script = data_dir.path().join("blocking-java");
+    // A wrapper that forks the sleeper and waits, never exec-ing: killing
+    // the wrapper alone (kill-on-drop) would orphan the grandchild, so
+    // this only passes if the interrupt terminates the whole probe group
+    // before the probe future is dropped. The pid files sit beside the
+    // script and are derived from $0, so no temporary path is
+    // interpolated into the script text.
+    std::fs::write(
+        &script,
+        "#!/bin/sh\ndir=$(dirname \"$0\")\nprintf '%s' \"$$\" > \"$dir/wrapper.pid\"\nsleep 30 &\nprintf '%s' \"$!\" > \"$dir/grandchild.pid\"\nwait\n",
+    )
+    .expect("write fake java");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake java executable");
+
+    let mut child = cli()
+        .args(["--data-dir"])
+        .arg(data_dir.path())
+        .arg("handshake")
+        .env("ZXCP_JAVA", &script)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn zxcp");
+    let cli_pid = child.id();
+
+    // Bounded wait until the probe wrapper is running and has recorded the
+    // grandchild pid; only then is the CLI certainly blocked in the probe
+    // with its Ctrl+C handler installed.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let grandchild_pid = loop {
+        if let Some(pid) = std::fs::read_to_string(&grandchild_pid_path)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+        {
+            break pid;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("probe wrapper did not start");
+        }
+        std::thread::yield_now();
+    };
+
+    signal_pid(cli_pid, "-INT");
+
+    // Bounded wait for the CLI to exit; kill it before panicking on a hang
+    // so the test does not leak the process (or its probe group).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait().expect("poll zxcp exit") {
+            Some(status) => break status,
+            None if std::time::Instant::now() >= deadline => {
+                signal_pid(grandchild_pid, "-KILL");
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("zxcp did not exit within the bound after SIGINT");
+            }
+            None => std::thread::yield_now(),
+        }
+    };
+
+    assert_eq!(
+        status.code(),
+        Some(130),
+        "interrupted zxcp exit code was {:?}",
+        status.code()
+    );
+    if !wait_until_pid_gone(grandchild_pid) {
+        signal_pid(grandchild_pid, "-KILL");
+        panic!("probe grandchild survived SIGINT to zxcp");
+    }
+}
+
 struct RejectingFetcher;
 
 impl AssetFetcher for RejectingFetcher {

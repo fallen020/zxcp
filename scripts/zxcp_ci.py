@@ -389,17 +389,25 @@ def _tee_stream(
     dest: TextIO,
     captured: list[str],
     lock: threading.Lock,
+    stop: threading.Event | None = None,
 ) -> None:
     """Stream one child pipe to ``dest`` while appending to ``captured``.
 
     Chunks are read raw (no newline translation, partial lines stream
     live) and decoded incrementally, matching the non-verbose decode.
+    Once ``stop`` is set, further chunks are discarded so a thread
+    that outlives its step cannot write into a later step's output. The
+    check repeats under ``lock`` before capture and again before the
+    dest write, so a chunk decoded before stop was set but waiting for
+    the lock is discarded whole. A write already in progress when stop
+    is set cannot be retracted.
 
     Args:
         stream: Child pipe to read.
         dest: Stream receiving each chunk as it arrives.
         captured: Shared capture list, appended under ``lock``.
         lock: Guards ``captured`` against the sibling tee thread.
+        stop: Set when the step has finished and teeing must cease.
     """
     safe = _SafeTextStream(dest)
     decoder = codecs.getincrementaldecoder("utf-8")("surrogateescape")
@@ -409,24 +417,34 @@ def _tee_stream(
             chunk = read_chunk(8192)
             if not chunk:
                 break
+            if stop is not None and stop.is_set():
+                break
             text = decoder.decode(chunk)
             if text:
                 with lock:
+                    if stop is not None and stop.is_set():
+                        break
                     captured.append(text)
+                if stop is not None and stop.is_set():
+                    break
                 try:
                     safe.write(text)
                     safe.flush()
                 except (OSError, ValueError):
                     pass
         tail = decoder.decode(b"", final=True)
-        if tail:
+        if tail and not (stop is not None and stop.is_set()):
             with lock:
-                captured.append(tail)
-            try:
-                safe.write(tail)
-                safe.flush()
-            except (OSError, ValueError):
-                pass
+                if stop is not None and stop.is_set():
+                    tail = ""
+                else:
+                    captured.append(tail)
+            if tail and not (stop is not None and stop.is_set()):
+                try:
+                    safe.write(tail)
+                    safe.flush()
+                except (OSError, ValueError):
+                    pass
     except (OSError, ValueError):
         pass
     finally:
@@ -436,13 +454,20 @@ def _tee_stream(
             pass
 
 
-def _join_tee_threads(threads: list[threading.Thread], grace: float) -> None:
+def _join_tee_threads(
+    threads: list[threading.Thread], grace: float, stop: threading.Event | None = None
+) -> None:
     """Give tee threads a bounded grace to drain their pipes to EOF.
+
+    Threads still alive when the grace expires are told to stop:
+    anything they read afterwards belongs to a pipe a grandchild is
+    holding open, not to the finished step.
 
     Args:
         threads: Tee threads to wait for.
         grace: Total seconds to wait across all threads. An escaped
             grandchild holding a pipe must not block the runner forever.
+        stop: Set to stop surviving tee threads after the grace.
     """
     deadline = time.monotonic() + grace
     for thread in threads:
@@ -450,6 +475,8 @@ def _join_tee_threads(threads: list[threading.Thread], grace: float) -> None:
         if remaining <= 0:
             break
         thread.join(timeout=remaining)
+    if stop is not None and any(thread.is_alive() for thread in threads):
+        stop.set()
 
 
 def _captured_text(captured: list[str], lock: threading.Lock) -> str:
@@ -648,6 +675,7 @@ class SubprocessRunner:
         kill_now = False
         captured: list[str] = []
         capture_lock = threading.Lock()
+        tee_stop = threading.Event()
         tee_threads: list[threading.Thread] = []
         process: subprocess.Popen[str] | None = None
         try:
@@ -671,7 +699,7 @@ class SubprocessRunner:
                         continue
                     thread = threading.Thread(
                         target=_tee_stream,
-                        args=(stream, dest, captured, capture_lock),
+                        args=(stream, dest, captured, capture_lock, tee_stop),
                         daemon=True,
                     )
                     thread.start()
@@ -697,7 +725,7 @@ class SubprocessRunner:
                 with self._lock:
                     self._kill_claimed.discard(process)
             if self._verbose:
-                _join_tee_threads(tee_threads, grace=2)
+                _join_tee_threads(tee_threads, grace=2, stop=tee_stop)
             raise
         try:
             with self._lock:
@@ -714,7 +742,7 @@ class SubprocessRunner:
             try:
                 if self._verbose:
                     returncode = self._wait_sliced(process, timeout, on_tick)
-                    _join_tee_threads(tee_threads, grace=2)
+                    _join_tee_threads(tee_threads, grace=2, stop=tee_stop)
                     output = _captured_text(captured, capture_lock)
                 else:
                     output = self._communicate_sliced(process, timeout, on_tick)
@@ -726,7 +754,7 @@ class SubprocessRunner:
                     partial = _captured_text(captured, capture_lock) or partial
                 output = _collect_after_kill(process, partial, verbose=self._verbose)
                 if self._verbose:
-                    _join_tee_threads(tee_threads, grace=2)
+                    _join_tee_threads(tee_threads, grace=2, stop=tee_stop)
                     output = _captured_text(captured, capture_lock) or output
                 killed_code = process.returncode
                 raw = killed_code if killed_code not in (0, None) else None
@@ -734,7 +762,7 @@ class SubprocessRunner:
         except KeyboardInterrupt:
             self._kill_once(process)
             if self._verbose:
-                _join_tee_threads(tee_threads, grace=2)
+                _join_tee_threads(tee_threads, grace=2, stop=tee_stop)
             raise
         finally:
             with self._lock:
@@ -1705,8 +1733,8 @@ def _run_steps_parallel(
                 first_done.set()
 
     with ThreadPoolExecutor(max_workers=min(jobs, len(lanes))) as pool:
-        futures = [pool.submit(run_lane, scope, lane) for scope, lane in lanes.items()]
         try:
+            futures = [pool.submit(run_lane, scope, lane) for scope, lane in lanes.items()]
             for future in futures:
                 future.result()
         except KeyboardInterrupt:
@@ -1765,27 +1793,35 @@ def _skip_hint(steps: list[Step], excluded_ids: tuple[str, ...]) -> str:
         excluded_ids: Ids of the steps that need the missing tool.
 
     Returns:
-        Hint naming the scopes or step ids that do not need the tool.
+        Hint naming the retained step ids that do not need the tool.
     """
     excluded = set(excluded_ids)
     kept = [step for step in steps if _nonrun_result(step) is None and step.id not in excluded]
     if not kept:
         return "no selected scope avoids it"
-    kept_scopes = {step.id.split(":", 1)[0] for step in kept}
-    dropped_scopes = {
-        step.id.split(":", 1)[0]
-        for step in steps
-        if _nonrun_result(step) is None and step.id in excluded
-    }
-    if kept_scopes & dropped_scopes:
-        ids = ",".join(step.id for step in kept)
-        return f"run with --only {ids} to skip it"
-    scopes: list[str] = []
-    for step in kept:
-        scope = step.id.split(":", 1)[0]
-        if scope not in scopes:
-            scopes.append(scope)
-    return f"run with --only {','.join(scopes)} to skip it"
+    # Name the exact retained steps: bare scope shorthand would expand
+    # to steps outside this selection that may need the missing tool.
+    ids = ",".join(step.id for step in kept)
+    return f"run with --only {ids} to skip it"
+
+
+def java_home_from_env() -> str | None:
+    """Return ``JAVA_HOME`` read the way the platform wrapper reads it.
+
+    Returns:
+        The value with every quote removed on Windows, matching
+        ``gradlew.bat``; the literal value elsewhere, matching
+        ``gradlew``. ``None`` when ``JAVA_HOME`` is unset, or empty on
+        POSIX where ``gradlew`` falls back to ``PATH``; a set value
+        that normalizes to empty on Windows returns ``""`` instead,
+        since ``gradlew.bat`` treats it as authoritative and invalid.
+    """
+    if "JAVA_HOME" not in os.environ:
+        return None
+    raw = os.environ["JAVA_HOME"]
+    if is_windows():
+        return raw.replace('"', "")
+    return raw or None
 
 
 def _java_available(lookup: Callable[[str], str | None]) -> bool:
@@ -1793,8 +1829,9 @@ def _java_available(lookup: Callable[[str], str | None]) -> bool:
 
     A set ``JAVA_HOME`` selects ``bin/java`` (``java.exe`` on Windows),
     which must exist and be executable, matching the Gradle wrapper;
-    there is no fallback to ``PATH`` in that case. Without
-    ``JAVA_HOME``, ``java`` is resolved through ``PATH``.
+    there is no fallback to ``PATH`` in that case, including a value
+    set but empty after normalization on Windows. Without a usable
+    ``JAVA_HOME`` value, ``java`` is resolved through ``PATH``.
 
     Args:
         lookup: Tool lookup callable like ``shutil.which``.
@@ -1802,12 +1839,14 @@ def _java_available(lookup: Callable[[str], str | None]) -> bool:
     Returns:
         True when a usable Java executable was found.
     """
-    java_home = os.environ.get("JAVA_HOME", "").strip()
-    if java_home:
-        exe_name = "java.exe" if is_windows() else "java"
-        executable = Path(java_home) / "bin" / exe_name
-        return executable.is_file() and (is_windows() or os.access(executable, os.X_OK))
-    return lookup("java") is not None
+    java_home = java_home_from_env()
+    if java_home is None:
+        return lookup("java") is not None
+    if not java_home:
+        return False
+    exe_name = "java.exe" if is_windows() else "java"
+    executable = Path(java_home) / "bin" / exe_name
+    return executable.is_file() and (is_windows() or os.access(executable, os.X_OK))
 
 
 def preflight(

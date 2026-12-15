@@ -52,6 +52,19 @@ struct StoredJob {
 }
 
 impl StoredJob {
+    fn held_token(&self) -> Result<String, FinishError> {
+        self.token
+            .lock()
+            .map_err(|error| FinishError::Other(error.to_string()))?
+            .clone()
+            .ok_or_else(|| {
+                FinishError::ClaimLost(format!(
+                    "job {} was not started by this run; retry the download",
+                    self.id
+                ))
+            })
+    }
+
     fn stop_heartbeat(&self) {
         if let Ok(mut slot) = self.heartbeat.lock()
             && let Some(handle) = slot.take()
@@ -75,6 +88,15 @@ fn blocking_result<T>(
         Ok(Ok(value)) => Ok(value),
         Ok(Err(message)) => Err(message),
         Err(error) => Err(error.to_string()),
+    }
+}
+
+fn claimed_finish_error(error: zxcp_ext::Error) -> FinishError {
+    match error {
+        zxcp_ext::Error::JobClaimLost { .. } | zxcp_ext::Error::JobNotFound { .. } => {
+            FinishError::ClaimLost(error.to_string())
+        }
+        error => FinishError::Other(error.to_string()),
     }
 }
 
@@ -140,16 +162,7 @@ impl JobHandle for StoredJob {
         let staging = staging.to_string_lossy().into_owned();
         async move {
             self.stop_heartbeat();
-            let token = self
-                .token
-                .lock()
-                .map_err(|error| FinishError::Other(error.to_string()))?
-                .clone()
-                .ok_or_else(|| {
-                    FinishError::ClaimLost(format!(
-                        "job {id} was not started by this run; retry the download"
-                    ))
-                })?;
+            let token = self.held_token()?;
             match tokio::task::spawn_blocking(move || {
                 let store = store
                     .lock()
@@ -162,13 +175,31 @@ impl JobHandle for StoredJob {
                         i64::try_from(total).unwrap_or(i64::MAX),
                         i64::try_from(downloaded).unwrap_or(i64::MAX),
                     )
-                    .map_err(|error| match error {
-                        zxcp_ext::Error::JobClaimLost { .. }
-                        | zxcp_ext::Error::JobNotFound { .. } => {
-                            FinishError::ClaimLost(error.to_string())
-                        }
-                        error => FinishError::Other(error.to_string()),
-                    })
+                    .map_err(claimed_finish_error)
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => Err(FinishError::Other(error.to_string())),
+            }
+        }
+    }
+
+    fn verify_claim(
+        &self,
+        _staging: &Path,
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
+        let store = Arc::clone(&self.store);
+        let id = self.id;
+        async move {
+            let token = self.held_token()?;
+            match tokio::task::spawn_blocking(move || {
+                let store = store
+                    .lock()
+                    .map_err(|error| FinishError::Other(error.to_string()))?;
+                store
+                    .refresh_job_claim(id, &token)
+                    .map_err(claimed_finish_error)
             })
             .await
             {
@@ -244,6 +275,7 @@ impl JobHandle for StoredJob {
 fn prepare_download(
     database: &Path,
     selector: Option<&str>,
+    queued_run: bool,
 ) -> Result<(Vec<InstalledExtension>, Vec<String>), String> {
     let store = Store::open(database).map_err(|error| error.to_string())?;
     let mut installed = store.list_installed().map_err(|error| error.to_string())?;
@@ -253,7 +285,23 @@ fn prepare_download(
         .and_then(|value| value.split_once(':'))
         .map(|(package, _)| package.to_owned())
         .filter(|package| installed.iter().any(|row| &row.package == package));
-    if let Some(package) = &named_package {
+    // A queued job without a complete recorded identity resolves by source
+    // name, so it must be resolved against every installed package before a
+    // package qualifier narrows the run. Filtering first could make a name
+    // shared by two packages look unique to the retained package. Jobs with
+    // a complete identity resolve exactly, so a run with no incomplete job
+    // keeps the narrower listing. A direct run records its selected identity on
+    // the job it enqueues, so it also keeps the narrower listing.
+    let resolve_legacy_globally = queued_run
+        && named_package.is_some()
+        && store
+            .find_unfinished_jobs()
+            .map_err(|error| error.to_string())?
+            .iter()
+            .any(|job| job.source_id.is_none() || job.jar_path.is_none());
+    if let Some(package) = &named_package
+        && !resolve_legacy_globally
+    {
         installed.retain(|row| row.package == *package);
     }
     let declared = installed
@@ -295,12 +343,37 @@ fn page_image_url(page: &Page) -> &str {
         .unwrap_or(&page.url)
 }
 
+/// Headers for a page fetch. The page's own headers were built for its image
+/// URL, so they are trusted for that origin. Source-wide headers were
+/// authorized for the chapter origin, so the cross-origin allowlist applies
+/// when the image sits elsewhere.
+fn page_fetch_headers(
+    page: &Page,
+    chapter_url: &str,
+    source_wide: &[(String, String)],
+) -> Vec<(String, String)> {
+    let pairs = page.header_pairs();
+    if pairs.is_empty() {
+        headers_for_cross_origin(page_image_url(page), chapter_url, source_wide)
+    } else {
+        pairs
+    }
+}
+
+/// Headers for a cover fallback taken from `page`. The supplying page's own
+/// headers were built for its image URL; the source-wide branch is filtered
+/// against the supplying chapter's origin.
 fn choose_cover_fallback_headers(
     page: &Page,
     fallback: Vec<(String, String)>,
+    supplying_chapter_url: &str,
 ) -> Vec<(String, String)> {
     let pairs = page.header_pairs();
-    if pairs.is_empty() { fallback } else { pairs }
+    if pairs.is_empty() {
+        headers_for_cross_origin(page_image_url(page), supplying_chapter_url, &fallback)
+    } else {
+        pairs
+    }
 }
 
 async fn select_cover_fallback(
@@ -317,14 +390,16 @@ async fn select_cover_fallback(
     let mut cover_fallback_headers = headers.to_vec();
     let cover_fallback_url = if cover_url.is_some() {
         if let Some(page) = pages.first() {
-            cover_fallback_headers = choose_cover_fallback_headers(page, headers.to_vec());
+            cover_fallback_headers =
+                choose_cover_fallback_headers(page, headers.to_vec(), &chapter.url);
         }
         pages.first().map(|page| page_image_url(page).to_owned())
     } else {
         match update.chapters.first() {
             Some(first) if first.url == chapter.url => {
                 if let Some(page) = pages.first() {
-                    cover_fallback_headers = choose_cover_fallback_headers(page, headers.to_vec());
+                    cover_fallback_headers =
+                        choose_cover_fallback_headers(page, headers.to_vec(), &chapter.url);
                 }
                 pages.first().map(|page| page_image_url(page).to_owned())
             }
@@ -335,7 +410,9 @@ async fn select_cover_fallback(
                     .map_err(PrepFailure::Bridge)?;
                 cover_fallback_headers = first_list.pages.first().map_or_else(
                     || first_list.header_pairs(),
-                    |page| choose_cover_fallback_headers(page, first_list.header_pairs()),
+                    |page| {
+                        choose_cover_fallback_headers(page, first_list.header_pairs(), &first.url)
+                    },
                 );
                 first_list
                     .pages
@@ -403,6 +480,30 @@ struct SourceCandidate {
     package: String,
     jar_path: String,
     source: SourceInfo,
+}
+
+fn resolve_candidate<'a>(
+    job: &DownloadJob,
+    catalog: &'a [SourceCandidate],
+    catalog_incomplete: bool,
+) -> Option<&'a SourceCandidate> {
+    if let (Some(id), Some(jar)) = (&job.source_id, &job.jar_path) {
+        return catalog
+            .iter()
+            .find(|candidate| candidate.source.id == *id && candidate.jar_path == *jar);
+    }
+    if catalog_incomplete {
+        return None;
+    }
+    let matches: Vec<_> = catalog
+        .iter()
+        .filter(|candidate| candidate.source.name == job.source)
+        .collect();
+    if matches.len() == 1 {
+        Some(matches[0])
+    } else {
+        None
+    }
 }
 
 struct ResolvedChapter {
@@ -758,14 +859,7 @@ async fn run_source_group(
             page_headers: resolved
                 .pages
                 .iter()
-                .map(|page| {
-                    let pairs = page.header_pairs();
-                    if pairs.is_empty() {
-                        resolved.headers.clone()
-                    } else {
-                        pairs
-                    }
-                })
+                .map(|page| page_fetch_headers(page, &resolved.chapter.url, &resolved.headers))
                 .collect(),
             cover_url: resolved.cover_url,
             cover_fallback_url: resolved.cover_fallback_url,
@@ -812,7 +906,7 @@ async fn run_source_group(
 }
 
 fn chapter_json(outcome: &ChapterOutcome, result: &ChapterResult) -> Value {
-    json!({
+    let mut value = json!({
         "source": outcome.source,
         "series": outcome.series,
         "chapter": outcome.chapter_number,
@@ -821,7 +915,11 @@ fn chapter_json(outcome: &ChapterOutcome, result: &ChapterResult) -> Value {
         "cover": result.cover,
         "pages": result.pages,
         "job": outcome.job_id,
-    })
+    });
+    if let Some(warning) = &result.warning {
+        value["warning"] = json!(warning);
+    }
+    value
 }
 
 fn download_human_lines(outcomes: &[ChapterOutcome]) -> Vec<String> {
@@ -1045,7 +1143,8 @@ pub(crate) async fn run_download(
     let prepared = tokio::task::spawn_blocking({
         let database = database.clone();
         let selector = selector.map(str::to_owned);
-        move || prepare_download(&database, selector.as_deref())
+        let queued_run = url.is_none();
+        move || prepare_download(&database, selector.as_deref(), queued_run)
     })
     .await;
     let (installed, declared) = match prepared {
@@ -1092,6 +1191,9 @@ pub(crate) async fn run_download(
             return Failure::BridgeUnavailable.report(stdout, stderr, &error.to_string(), json);
         }
     };
+    // A listing warning leaves the catalog incomplete, so a source name
+    // cannot be proven unique against it.
+    let catalog_incomplete = !warnings.is_empty();
     for warning in warnings {
         let _ = writeln!(stderr, "warning: {warning}");
         let _ = stderr.flush();
@@ -1152,7 +1254,7 @@ pub(crate) async fn run_download(
             })
             .cloned()
             .collect();
-        if matches.len() > 1 {
+        if matches.len() > 1 || (catalog_incomplete && matches.len() == 1) {
             let candidates: Vec<_> = selected.iter().map(source_candidate_label).collect();
             drain_notifications(&mut receiver, stderr, no_progress);
             return Failure::Error.report(
@@ -1227,21 +1329,7 @@ pub(crate) async fn run_download(
     let jobs = if let Some(selected) = &queued_selection {
         jobs.into_iter()
             .filter(|job| {
-                let candidate = if let (Some(id), Some(jar)) = (&job.source_id, &job.jar_path) {
-                    catalog
-                        .iter()
-                        .find(|candidate| candidate.source.id == *id && candidate.jar_path == *jar)
-                } else {
-                    let by_name: Vec<_> = catalog
-                        .iter()
-                        .filter(|candidate| candidate.source.name == job.source)
-                        .collect();
-                    if by_name.len() == 1 {
-                        Some(by_name[0])
-                    } else {
-                        None
-                    }
-                };
+                let candidate = resolve_candidate(job, &catalog, catalog_incomplete);
                 candidate.is_some_and(|candidate| {
                     selected.iter().any(|wanted| {
                         wanted.package == candidate.package
@@ -1257,21 +1345,7 @@ pub(crate) async fn run_download(
     let mut groups: HashMap<(String, String), (SourceCandidate, Vec<DownloadJob>)> = HashMap::new();
     let mut outcomes = Vec::new();
     for job in jobs {
-        let candidate = if let (Some(id), Some(jar)) = (&job.source_id, &job.jar_path) {
-            catalog
-                .iter()
-                .find(|candidate| candidate.source.id == *id && candidate.jar_path == *jar)
-        } else {
-            let matches: Vec<_> = catalog
-                .iter()
-                .filter(|candidate| candidate.source.name == job.source)
-                .collect();
-            if matches.len() == 1 {
-                Some(matches[0])
-            } else {
-                None
-            }
-        };
+        let candidate = resolve_candidate(&job, &catalog, catalog_incomplete);
         if let Some(candidate) = candidate {
             let key = (
                 job.source_id
@@ -1489,6 +1563,61 @@ mod tests {
             .expect("dropped job claim can be taken over");
     }
 
+    #[tokio::test]
+    async fn a_stored_job_verifies_its_claim_until_the_claim_is_lost() {
+        let dir = tempfile::TempDir::new().expect("data directory");
+        let database = dir.path().join("zxcp.db");
+        let store = Arc::new(Mutex::new(Store::open(&database).expect("open database")));
+        let id = store
+            .lock()
+            .expect("store lock")
+            .insert_job(
+                "https://series.test/a/1",
+                "https://series.test/a",
+                "Alpha Source",
+            )
+            .expect("insert job");
+        let handle = StoredJob {
+            store: Arc::clone(&store),
+            id,
+            token: Mutex::new(None),
+            heartbeat: Mutex::new(None),
+        };
+
+        let unstarted = handle.verify_claim(Path::new("staging")).await;
+        assert!(
+            matches!(unstarted, Err(FinishError::ClaimLost(_))),
+            "unstarted job verified its claim: {unstarted:?}"
+        );
+
+        handle.start(Path::new("staging")).await.expect("claim job");
+        let held = handle.verify_claim(Path::new("staging")).await;
+        assert!(
+            matches!(held, Ok(())),
+            "held claim did not verify: {held:?}"
+        );
+
+        // Recording a result elsewhere clears the claim token, as a
+        // successor finishing the job would.
+        let token = handle
+            .token
+            .lock()
+            .expect("token lock")
+            .clone()
+            .expect("claim token held");
+        store
+            .lock()
+            .expect("store lock")
+            .finish_job_claimed(id, &token, "staging", 0, 0)
+            .expect("finish the job elsewhere");
+
+        let lost = handle.verify_claim(Path::new("staging")).await;
+        assert!(
+            matches!(lost, Err(FinishError::ClaimLost(_))),
+            "lost claim still verified: {lost:?}"
+        );
+    }
+
     #[test]
     fn prefixes_cover_chapters_nested_below_a_chapter_segment() {
         assert_eq!(
@@ -1549,6 +1678,78 @@ mod tests {
         );
     }
 
+    fn outcome_with(result: Result<ChapterResult, ChapterFailure>) -> ChapterOutcome {
+        ChapterOutcome {
+            job_id: 7,
+            chapter_url: "https://series.test/a/1".to_owned(),
+            source: "Alpha Source".to_owned(),
+            series: "Alpha Series".to_owned(),
+            chapter_number: 1.0,
+            result,
+        }
+    }
+
+    #[test]
+    fn chapter_json_includes_the_warning_when_present() {
+        let outcome = outcome_with(Ok(ChapterResult {
+            path: PathBuf::from("chapter.cbz"),
+            cover: PathBuf::from("cover.png"),
+            pages: 1,
+            warning: Some("cannot record completed download job: database is locked".to_owned()),
+        }));
+        let Ok(result) = &outcome.result else {
+            panic!("outcome is a success");
+        };
+
+        let value = chapter_json(&outcome, result);
+
+        assert_eq!(
+            value["warning"],
+            json!("cannot record completed download job: database is locked")
+        );
+    }
+
+    #[test]
+    fn a_claim_loss_failure_is_emitted_as_failed_in_human_and_json() {
+        let outcome = outcome_with(Err(ChapterFailure {
+            message: "cannot record completed download job: job 7 result was not recorded \
+                      because this run no longer holds the claim on it"
+                .to_owned(),
+            staging: Some(PathBuf::from("staging-7")),
+            failed_pages: Vec::new(),
+        }));
+        let outcomes = vec![outcome];
+
+        let human = download_human_lines(&outcomes);
+        assert_eq!(human.len(), 1, "human lines: {human:?}");
+        assert!(human[0].starts_with("FAILED="), "human lines: {human:?}");
+        assert!(
+            human[0].contains("no longer holds the claim"),
+            "human lines: {human:?}"
+        );
+
+        let mut stdout: Vec<u8> = Vec::new();
+        let mut stderr: Vec<u8> = Vec::new();
+        let code = emit_download_summary(&outcomes, true, &mut stdout, &mut stderr);
+        assert_ne!(code, 0, "claim-loss failure must exit nonzero");
+
+        let data: Value = serde_json::from_slice(&stdout).expect("stdout is one JSON object");
+        assert_eq!(data["ok"], json!(false));
+        let failed = &data["details"]["failed"][0];
+        assert!(
+            failed["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("no longer holds the claim")),
+            "failed entry: {failed}"
+        );
+        assert_eq!(
+            failed["path"],
+            json!(""),
+            "failed entry names a published path: {failed}"
+        );
+        assert_eq!(data["details"]["succeeded"], json!([]));
+    }
+
     #[test]
     fn prefixes_keep_percent_encoded_segments_intact() {
         assert_eq!(
@@ -1557,6 +1758,165 @@ mod tests {
                 "https://series.test/series%20name/chapter",
                 "https://series.test/series%20name",
                 "https://series.test"
+            ]
+        );
+    }
+
+    fn header_page(url: &str, image_url: Option<&str>, headers: &[(&str, &str)]) -> Page {
+        let mut map = std::collections::BTreeMap::new();
+        for (name, value) in headers {
+            map.entry((*name).to_owned())
+                .or_insert_with(Vec::new)
+                .push((*value).to_owned());
+        }
+        Page {
+            url: url.to_owned(),
+            image_url: image_url.map(str::to_owned),
+            headers: map,
+            ..Default::default()
+        }
+    }
+
+    fn source_wide_headers() -> Vec<(String, String)> {
+        vec![
+            ("Authorization".to_owned(), "Bearer secret".to_owned()),
+            ("X-Api-Key".to_owned(), "key-secret".to_owned()),
+            ("User-Agent".to_owned(), "reader/1".to_owned()),
+            ("Accept".to_owned(), "image/webp".to_owned()),
+            ("Accept-Language".to_owned(), "en".to_owned()),
+            (
+                "Referer".to_owned(),
+                "https://site.test/chapter?token=abc".to_owned(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn source_wide_fallback_headers_are_filtered_cross_origin_for_page_fetch() {
+        // Page URL is same-origin; the resolved image URL is the fetch target.
+        let page = header_page(
+            "https://site.test/0.webp",
+            Some("https://cdn.test/0.webp"),
+            &[],
+        );
+
+        let headers =
+            page_fetch_headers(&page, "https://site.test/chapter/1", &source_wide_headers());
+
+        assert_eq!(
+            headers,
+            vec![
+                ("User-Agent".to_owned(), "reader/1".to_owned()),
+                ("Accept".to_owned(), "image/webp".to_owned()),
+                ("Accept-Language".to_owned(), "en".to_owned()),
+                ("Referer".to_owned(), "https://site.test:443".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn source_wide_fallback_headers_are_kept_same_origin_for_page_fetch() {
+        let page = header_page("https://site.test/0.webp", None, &[]);
+        let source_wide = source_wide_headers();
+
+        let headers = page_fetch_headers(&page, "https://site.test/chapter/1", &source_wide);
+
+        assert_eq!(headers, source_wide);
+    }
+
+    #[test]
+    fn per_page_headers_are_kept_cross_origin_for_page_fetch() {
+        let page = header_page(
+            "https://cdn.test/0.webp",
+            None,
+            &[("Authorization", "Bearer page-secret"), ("X-Page-Id", "0")],
+        );
+
+        let headers =
+            page_fetch_headers(&page, "https://site.test/chapter/1", &source_wide_headers());
+
+        assert_eq!(
+            headers,
+            vec![
+                ("Authorization".to_owned(), "Bearer page-secret".to_owned()),
+                ("X-Page-Id".to_owned(), "0".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn cover_fallback_source_wide_headers_are_filtered_against_supplying_chapter() {
+        // The fallback image (image_url) sits on the resolved chapter origin
+        // but not on the supplying chapter origin, so filtering must use the
+        // supplying origin and the image_url target.
+        let page = header_page(
+            "https://first.test/first.webp",
+            Some("https://site.test/first.webp"),
+            &[],
+        );
+        let fallback = vec![
+            ("Authorization".to_owned(), "Bearer secret".to_owned()),
+            ("X-Api-Key".to_owned(), "key-secret".to_owned()),
+            ("User-Agent".to_owned(), "reader/1".to_owned()),
+            (
+                "Referer".to_owned(),
+                "https://first.test/chapter?token=abc".to_owned(),
+            ),
+        ];
+
+        let headers =
+            choose_cover_fallback_headers(&page, fallback, "https://first.test/chapter/1");
+
+        assert_eq!(
+            headers,
+            vec![
+                ("User-Agent".to_owned(), "reader/1".to_owned()),
+                ("Referer".to_owned(), "https://first.test:443".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn cover_fallback_per_page_headers_are_kept_for_supplying_page() {
+        let own_page = header_page(
+            "https://cdn.test/first.webp",
+            None,
+            &[("Authorization", "Bearer page-secret")],
+        );
+
+        let headers = choose_cover_fallback_headers(
+            &own_page,
+            vec![("Authorization".to_owned(), "Bearer other".to_owned())],
+            "https://first.test/chapter/1",
+        );
+
+        assert_eq!(
+            headers,
+            vec![("Authorization".to_owned(), "Bearer page-secret".to_owned())]
+        );
+    }
+
+    #[test]
+    fn cookie_only_page_headers_fall_through_to_filtered_fallback() {
+        // The bridge denylist drops Cookie before the CLI sees the page, so a
+        // Cookie-only page has no per-page headers and takes the filtered
+        // source-wide fallback cross-origin.
+        let page = header_page(
+            "https://cdn.test/0.webp",
+            None,
+            &[("Cookie", "session=secret")],
+        );
+
+        let headers =
+            page_fetch_headers(&page, "https://site.test/chapter/1", &source_wide_headers());
+
+        assert_eq!(
+            headers,
+            vec![
+                ("User-Agent".to_owned(), "reader/1".to_owned()),
+                ("Accept".to_owned(), "image/webp".to_owned()),
+                ("Accept-Language".to_owned(), "en".to_owned()),
+                ("Referer".to_owned(), "https://site.test:443".to_owned()),
             ]
         );
     }

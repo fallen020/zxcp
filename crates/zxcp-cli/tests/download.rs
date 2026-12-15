@@ -15,6 +15,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use respond::Reply;
@@ -1042,4 +1043,104 @@ async fn progress_reaches_stderr_while_image_fetch_is_still_blocked() {
         .expect("stdout is UTF-8");
     assert_eq!(parse(&stdout)["command"], "download");
     assert_eq!(stdout.lines().count(), 1, "stdout: {stdout}");
+}
+
+#[tokio::test]
+async fn a_claim_lost_mid_download_is_a_json_and_human_failure_publishing_nothing() {
+    let dir = test_dir("claim-lost-mid-download");
+    seed_installed(dir.path());
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let (base, server) = image_server_with(
+        routes(true),
+        Some(ServerGate {
+            seen: seen_tx,
+            release: Arc::clone(&release),
+            first: Arc::new(AtomicBool::new(true)),
+        }),
+    )
+    .await;
+    let stdout_bytes = Arc::new(Mutex::new(Vec::new()));
+    let stderr_bytes = Arc::new(Mutex::new(Vec::new()));
+    let output = dir.path().join("out");
+    let cli = download(CHAPTER_URL, Some("123"), &output, dir.path());
+    let mut stdout_stream = SharedStream(Arc::clone(&stdout_bytes));
+    let mut stderr_stream = SharedStream(Arc::clone(&stderr_bytes));
+    let running = run_with_streams(
+        cli,
+        progress_factory(&base),
+        &mut stdout_stream,
+        &mut stderr_stream,
+        no_confirmation(),
+    );
+    tokio::pin!(running);
+    tokio::select! {
+        _ = &mut running => panic!("download finished before the image request"),
+        _ = seen_rx.recv() => {}
+    }
+
+    // The first page request is held, so the job claim is live. Expire it
+    // and take the job over from a second store connection, as a later run
+    // whose lease check wins would.
+    let database = dir.path().join("zxcp.sqlite3");
+    let connection = rusqlite::Connection::open(&database).expect("open raw connection");
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .expect("busy timeout");
+    connection
+        .execute(
+            "UPDATE queue SET claimed_at = claimed_at - 100000 WHERE state = 'downloading'",
+            [],
+        )
+        .expect("backdate the live claim");
+    let job_id: i64 = connection
+        .query_row(
+            "SELECT id FROM queue WHERE state = 'downloading'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read the downloading job");
+    drop(connection);
+    let thief = Store::open(&database).expect("open takeover store");
+    thief
+        .mark_job_downloading(job_id, "staging-thief")
+        .expect("take over the expired claim");
+    drop(thief);
+
+    release.notify_one();
+    let code = running.await;
+    server.abort();
+
+    assert_ne!(code, 0, "claim loss must exit nonzero");
+    let stdout = String::from_utf8(stdout_bytes.lock().expect("stream is usable").clone())
+        .expect("stdout is UTF-8");
+    let data = parse(&stdout);
+    assert_eq!(data["ok"], json!(false), "stdout: {stdout}");
+    let failed = &data["details"]["failed"][0];
+    assert!(
+        failed["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("no longer holds the claim")),
+        "failed entry: {failed}"
+    );
+    assert_eq!(
+        failed["path"],
+        json!(""),
+        "failed entry names a published path: {failed}"
+    );
+    let stderr = String::from_utf8(stderr_bytes.lock().expect("stream is usable").clone())
+        .expect("stderr is UTF-8");
+    assert!(
+        stderr.contains("FAILED=") && !stderr.contains("CHAPTER="),
+        "stderr: {stderr}"
+    );
+    let series = series_dir(&output);
+    assert!(
+        !series.join("Chapter 012.5.cbz").exists(),
+        "claim-lost run published its archive"
+    );
+    assert!(
+        !series.join("cover.png").exists(),
+        "claim-lost run published its cover"
+    );
 }

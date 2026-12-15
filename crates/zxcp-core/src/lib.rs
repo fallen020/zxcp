@@ -57,6 +57,11 @@ pub const EXIT_TRUST_CONFIRMATION_REQUIRED: i32 = 4;
 /// Exit code returned when the bridge is missing, incompatible, or unrecoverable.
 pub const EXIT_BRIDGE_UNAVAILABLE: i32 = 5;
 
+// The `zxcp` executable additionally returns 130 (128 + SIGINT) when the
+// user interrupts it with Ctrl+C. That code is outside the command-completion
+// table above, is defined where the interrupt is handled, and never carries
+// a structured result report.
+
 /// Flush a file's contents to storage.
 ///
 /// The file is opened read+write first: flushing a read-only handle is

@@ -29,6 +29,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class PreferenceRpcTest {
     @Test
@@ -138,10 +139,33 @@ class PreferenceRpcTest {
                         )
                     }
                 try {
+                    // Signal that the writer reached the store lock wait
+                    // before cancelling: without this the cancel can land
+                    // first and the assertions below would pass without
+                    // exercising lock-wait cancellation.
+                    val writerWaiting =
+                        awaitCondition {
+                            Thread.getAllStackTraces().any { (thread, stack) ->
+                                thread !== Thread.currentThread() &&
+                                    stack.any { frame ->
+                                        frame.className ==
+                                            "android.content.InMemorySharedPreferences" &&
+                                            frame.methodName == "withStoreLock"
+                                    }
+                            }
+                        }
+                    assertTrue(
+                        writerWaiting,
+                        "preference write never reached the store lock wait",
+                    )
                     job.cancel()
                     // The lock stays held until the cancelled write has had
                     // its chance to stop, so it cannot publish first.
-                    awaitCondition { job.isCompleted }
+                    val stopped = awaitCondition { job.isCompleted }
+                    assertTrue(
+                        stopped,
+                        "cancelled preference write did not stop while waiting for the store lock",
+                    )
                 } finally {
                     heldLock.release()
                     access.close()

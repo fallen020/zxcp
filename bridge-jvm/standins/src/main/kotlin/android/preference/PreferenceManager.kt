@@ -6,11 +6,21 @@ import android.content.Context
 import android.content.InMemorySharedPreferences
 import android.content.SharedPreferences
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
 /** Entry point extensions use to reach their settings stores. */
 class PreferenceManager {
     companion object {
+        private const val MAX_DIRECTORY_COMPONENT_BYTES = 255
+
+        // 255-byte component limit minus ".properties.tmp-" plus a 36-character UUID,
+        // the longest suffix a store file component carries when it is written.
+        private const val MAX_FILE_COMPONENT_BYTES = 203
+        private const val DIGEST_HEX_LENGTH = 64
+        private const val DIGEST_MARKER = "~h"
+        private const val BYTE_MASK = 0xff
+
         private val STORES = ConcurrentHashMap<String, SharedPreferences>()
         private val NAMESPACE = InheritableThreadLocal<String?>()
 
@@ -68,12 +78,55 @@ class PreferenceManager {
         }
 
         private fun storeFile(effective: String): File {
-            val parts = effective.split('/').map { sanitize(it) }
-            val directory = parts.dropLast(1).fold(preferencesRoot()) { parent, part -> File(parent, part) }
-            return File(directory, parts.last() + ".properties")
+            val parts = effective.split('/')
+            val directory =
+                parts.dropLast(1).fold(preferencesRoot()) { parent, part ->
+                    File(parent, sanitize(part, MAX_DIRECTORY_COMPONENT_BYTES))
+                }
+            return File(directory, sanitize(parts.last(), MAX_FILE_COMPONENT_BYTES) + ".properties")
         }
 
-        private fun sanitize(part: String): String {
+        private fun sanitize(
+            part: String,
+            maxBytes: Int,
+        ): String {
+            val encoded = encode(part)
+            if (encoded.toByteArray(Charsets.UTF_8).size <= maxBytes) {
+                return encoded
+            }
+            // The marker cannot appear in a plain part (never contains '~') or an
+            // encoded part ('~' is only followed by four hex digits, and 'h' is not
+            // one), so a truncated digest form stays distinct from every other name.
+            // The digest covers the encoded form, whose bytes are lossless, unlike
+            // the raw part's UTF-8 bytes (unpaired surrogates would collapse to '?').
+            val prefixBudget = maxBytes - DIGEST_MARKER.length - DIGEST_HEX_LENGTH
+            val digest =
+                MessageDigest
+                    .getInstance("SHA-256")
+                    .digest(encoded.toByteArray(Charsets.UTF_8))
+                    .joinToString("") { "%02x".format(it.toInt() and BYTE_MASK) }
+            return truncateToByteBudget(encoded, prefixBudget) + DIGEST_MARKER + digest
+        }
+
+        private fun truncateToByteBudget(
+            value: String,
+            maxBytes: Int,
+        ): String {
+            var bytes = 0
+            var end = 0
+            while (end < value.length) {
+                val width = Character.charCount(value.codePointAt(end))
+                val codePointBytes = value.substring(end, end + width).toByteArray(Charsets.UTF_8).size
+                if (bytes + codePointBytes > maxBytes) {
+                    break
+                }
+                bytes += codePointBytes
+                end += width
+            }
+            return value.substring(0, end)
+        }
+
+        private fun encode(part: String): String {
             // Dot-only parts would navigate as relative path components, so they skip the plain fast path.
             if (
                 part.isNotEmpty() &&

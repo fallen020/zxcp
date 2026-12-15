@@ -389,12 +389,22 @@ impl Store {
     /// at the same file), while a genuinely missing JAR keeps its row and prints one
     /// warning per package to stderr per process.
     ///
+    /// Opening also replays leftover publish markers under this data
+    /// directory's `extensions/` folder, so a crash between an artifact
+    /// rename and its commit is reconciled to the durably committed row
+    /// before any stored path is used. Replay takes the write lock only
+    /// when it is free right now; while a live publisher holds it, replay
+    /// is skipped and that publisher owns its in-flight state.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::DamagedStore`] naming `path` when an existing file is empty or
     /// cannot be read as a database, [`Error::StoreBusy`] naming `path` while another
     /// connection holds the store, [`Error::Database`] for other connection failures, or
-    /// [`Error::Migration`] if the embedded schema cannot be applied. Calling this twice on
+    /// [`Error::Migration`] if the embedded schema cannot be applied. It also returns
+    /// [`Error::InstallIo`] or [`Error::Database`] when a leftover publish marker cannot
+    /// be reconciled while opening; no such error is reported when replay is skipped
+    /// because another connection holds the write lock. Calling this twice on
     /// the same path is safe.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -431,6 +441,8 @@ impl Store {
             connection,
             path: path.to_path_buf(),
         };
+        let data_dir = path.parent().unwrap_or_else(|| Path::new(""));
+        crate::install::replay_published_markers(data_dir, &store)?;
         store.reconcile_installed()?;
         Ok(store)
     }
@@ -748,17 +760,7 @@ impl Store {
     /// an origin was recorded have no origin and count by whether the repository
     /// currently publishes their package.
     pub fn installed_count_for_index_url(&self, index_url: &str) -> Result<usize> {
-        let count: i64 = self.connection.query_row(
-            "SELECT COUNT(*) FROM installed_extensions i
-             WHERE i.origin_index_url = ?1
-                OR (i.origin_index_url IS NULL AND EXISTS (
-                    SELECT 1 FROM index_extensions e
-                    JOIN repos r ON r.id = e.repo_id
-                    WHERE e.package = i.package AND r.index_url = ?1))",
-            params![index_url],
-            |row| row.get(0),
-        )?;
-        Ok(usize::try_from(count).unwrap_or_default())
+        installed_count(&self.connection, index_url)
     }
 
     /// Removes one repository by its index URL. Its source and index rows are
@@ -791,17 +793,25 @@ impl Store {
 
     /// Removes a repository only while it still matches the inspected registration.
     ///
-    /// The delete runs inside one immediate transaction and is guarded by every stored field
-    /// of `expected`, so a registration replaced at the same index URL after inspection is
-    /// left in place. Its source and index rows are removed by foreign keys.
+    /// The delete runs inside one immediate transaction and is guarded by the
+    /// inspected fields of `expected` (index URL, name, badge, website, and signing
+    /// key), so a registration whose inspected fields changed after inspection is
+    /// left in place, while one identical in those fields is removed. Its source
+    /// and index rows are removed by foreign keys. The installed extension count
+    /// is read inside the same transaction, before the row is removed, and
+    /// returned so callers never report a count taken before a concurrent
+    /// install committed.
     ///
     /// # Errors
     ///
     /// Returns [`Error::RepositoryChanged`] when the stored registration differs from
     /// `expected`, [`Error::RepositoryNotFound`] when no repository has that index URL, or
     /// [`Error::Database`] when a statement fails.
-    pub fn remove_repository_if_unchanged(&self, expected: &Repository) -> Result<()> {
+    pub fn remove_repository_if_unchanged(&self, expected: &Repository) -> Result<usize> {
         self.transact(|connection| {
+            // Read before the delete: rows without a recorded origin count by
+            // overlap with this repository's index, which the delete removes.
+            let kept = installed_count(connection, &expected.index_url)?;
             let deleted = connection.execute(
                 "DELETE FROM repos WHERE index_url = ?1 AND name = ?2 AND badge = ?3
                    AND website = ?4 AND signing_key = ?5",
@@ -814,7 +824,7 @@ impl Store {
                 ],
             )?;
             if deleted == 1 {
-                return Ok(());
+                return Ok(kept);
             }
             let current: Option<String> = connection
                 .query_row(
@@ -1199,7 +1209,9 @@ impl Store {
     /// An unfinished job for the same chapter, source identity, and artifact is reused instead
     /// of duplicated. A job recorded without stable source identity (both fields NULL) is
     /// instead reused by chapter and source name; a stable identity match takes precedence
-    /// over a legacy name match. The lookup and the insert happen in one immediate
+    /// over a legacy name match. When a reused legacy job is queued with a stable identity,
+    /// the row adopts that identity, so an explicit selection survives reuse instead of
+    /// falling back to name matching. The lookup and the insert happen in one immediate
     /// transaction, and a unique index over unfinished identities is the database-level
     /// backstop.
     ///
@@ -1215,9 +1227,9 @@ impl Store {
         jar_path: Option<&str>,
     ) -> Result<i64> {
         self.transact(|connection| {
-            let existing: Option<i64> = connection
+            let existing: Option<(i64, bool)> = connection
                 .query_row(
-                    "SELECT id FROM queue
+                    "SELECT id, source_id IS NULL AND jar_path IS NULL FROM queue
                      WHERE state IN ('queued', 'downloading', 'error')
                        AND chapter_url = ?1
                        AND ((source_id IS ?2 AND jar_path IS ?3
@@ -1225,10 +1237,20 @@ impl Store {
                             OR (source_id IS NULL AND jar_path IS NULL AND source = ?4))
                      ORDER BY (source_id IS NULL AND jar_path IS NULL), id LIMIT 1",
                     params![chapter_url, source_id, jar_path, source],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
-            if let Some(id) = existing {
+            if let Some((id, legacy)) = existing {
+                if legacy && let (Some(source_id), Some(jar_path)) = (source_id, jar_path) {
+                    // A stable match would have won the ordering above, so
+                    // stamping cannot collide with the unfinished-identity
+                    // unique index.
+                    connection.execute(
+                        "UPDATE queue SET source_id = ?2, jar_path = ?3
+                         WHERE id = ?1 AND source_id IS NULL AND jar_path IS NULL",
+                        params![id, source_id, jar_path],
+                    )?;
+                }
                 return Ok(id);
             }
             connection.execute(
@@ -1550,6 +1572,20 @@ fn installed_from_row(row: &Row<'_>) -> rusqlite::Result<InstalledExtension> {
         extension_lib: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
         origin_index_url: row.get(6)?,
     })
+}
+
+fn installed_count(connection: &Connection, index_url: &str) -> Result<usize> {
+    let count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM installed_extensions i
+         WHERE i.origin_index_url = ?1
+            OR (i.origin_index_url IS NULL AND EXISTS (
+                SELECT 1 FROM index_extensions e
+                JOIN repos r ON r.id = e.repo_id
+                WHERE e.package = i.package AND r.index_url = ?1))",
+        params![index_url],
+        |row| row.get(0),
+    )?;
+    Ok(usize::try_from(count).unwrap_or_default())
 }
 
 fn repo_id_for(connection: &Connection, index_url: &str) -> Result<Option<i64>> {

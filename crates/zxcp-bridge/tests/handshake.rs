@@ -493,21 +493,24 @@ async fn dropping_a_request_future_removes_its_pending_entry_and_cancels() {
     assert_eq!(cancel["method"], json!("$/cancelRequest"));
     assert_eq!(cancel["params"]["id"], json!(9));
 
-    // The same id can be registered again: the dropped future left no entry
-    // and did not retire the id the way a timeout does, so the retry frame
-    // is sent instead of being held for a late response that never comes.
+    // The same id is now retired the way a timeout retires it: the retry
+    // waits for the first attempt's late response instead of sending its
+    // frame at once, so neither that response nor the queued cancellation
+    // can complete it. The bridge never answers, so the retry times out
+    // waiting for the retirement to clear and its frame is never sent.
     let retry_client = std::sync::Arc::clone(&request_client);
     let retry = tokio::spawn(async move {
         retry_client
             .request_with_id(9, "slow.request", json!({}))
             .await
     });
-    let retry_sent = tokio::time::timeout(std::time::Duration::from_secs(5), received.recv())
-        .await
-        .expect("retry frame was sent instead of hanging")
-        .expect("retry frame present");
-    assert_eq!(retry_sent["id"], json!(9));
-    assert_eq!(retry_sent["method"], json!("slow.request"));
+    match tokio::time::timeout(std::time::Duration::from_secs(1), received.recv()).await {
+        Ok(Some(message)) => {
+            panic!("retry frame was sent before the late reply arrived: {message}")
+        }
+        Ok(None) => panic!("bridge closed before the retry settled"),
+        Err(_) => {}
+    }
 
     let error = retry
         .await
@@ -1306,6 +1309,15 @@ async fn a_timed_out_cancel_write_poisons_the_session() {
         .recv()
         .await
         .expect("first request reached the bridge");
+    let captured_before_cancel = transport_state
+        .lock()
+        .expect("interrupted-write state poisoned")
+        .captured
+        .len();
+    let expected_cancel =
+        json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": 42 } });
+    let mut expected_cancel_bytes = serde_json::to_vec(&expected_cancel).expect("serialize cancel");
+    expected_cancel_bytes.push(b'\n');
 
     let partial_rx = arm_stalled_write(&transport_state);
     partial_rx
@@ -1353,6 +1365,17 @@ async fn a_timed_out_cancel_write_poisons_the_session() {
     let subsequent_error =
         subsequent.expect_err("poisoned session rejects later requests without writing");
     assert_cancel_timeout_poison(&subsequent_error);
+
+    let captured = transport_state
+        .lock()
+        .expect("interrupted-write state poisoned")
+        .captured
+        .clone();
+    assert_eq!(
+        &captured[captured_before_cancel..],
+        &expected_cancel_bytes[..8],
+        "queued writer appended its frame to the failed cancellation frame"
+    );
 }
 
 #[tokio::test]
@@ -1512,4 +1535,790 @@ async fn second_oversized_frame_is_not_restarted() {
 
     assert!(matches!(error, BridgeError::Protocol(_)));
     assert_eq!(session.restarts(), 1);
+}
+
+async fn recv_request_matching(
+    requests: &mut mpsc::UnboundedReceiver<Value>,
+    predicate: impl Fn(&Value) -> bool,
+) -> Value {
+    loop {
+        let message = requests.recv().await.expect("bridge frame present");
+        if predicate(&message) {
+            return message;
+        }
+    }
+}
+
+fn is_slow_request(message: &Value, id: u64) -> bool {
+    message.get("method").and_then(Value::as_str) == Some("slow.request")
+        && message.get("id").and_then(Value::as_u64) == Some(id)
+}
+
+#[tokio::test]
+async fn a_sent_aborted_request_retires_its_id_until_the_late_reply_arrives() {
+    // Scripted bridge: report every frame, answer only `initialize`, and
+    // write responses the test injects (each followed by a notification so
+    // the test can tell when the client reader has dispatched it).
+    let (client_side, bridge_side) = duplex(64 * 1024);
+    let (requests_tx, mut requests_rx) = mpsc::unbounded_channel::<Value>();
+    let (inject_tx, mut inject_rx) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(bridge_side);
+        let mut lines = BufReader::new(read).lines();
+        loop {
+            tokio::select! {
+                line = lines.next_line() => {
+                    let Ok(Some(line)) = line else { break };
+                    let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let _ = requests_tx.send(message.clone());
+                    if message.get("method").and_then(Value::as_str) == Some("initialize") {
+                        let frame = json!({
+                            "jsonrpc": "2.0",
+                            "id": message.get("id").cloned().unwrap_or(Value::Null),
+                            "result": {
+                                "protocolVersion": 1,
+                                "bridgeVersion": "0.1.0",
+                                "extensionLibVersions": [6],
+                            },
+                        });
+                        let mut bytes = serde_json::to_vec(&frame).expect("serialize handshake");
+                        bytes.push(b'\n');
+                        let _ = write.write_all(&bytes).await;
+                        let _ = write.flush().await;
+                    }
+                }
+                injected = inject_rx.recv() => {
+                    let Some(frame) = injected else { break };
+                    let mut bytes = serde_json::to_vec(&frame).expect("serialize injected");
+                    bytes.push(b'\n');
+                    let _ = write.write_all(&bytes).await;
+                    let _ = write.flush().await;
+                    let frame = json!({"jsonrpc": "2.0", "method": "progress", "params": {}});
+                    let mut bytes = serde_json::to_vec(&frame).expect("serialize notification");
+                    bytes.push(b'\n');
+                    let _ = write.write_all(&bytes).await;
+                    let _ = write.flush().await;
+                }
+            }
+        }
+    });
+
+    let (sink_tx, mut sink_rx) = mpsc::channel(8);
+    let transport: BoxedTransport = Box::new(client_side) as BoxedTransport;
+    let mut client = BridgeClient::with_request_timeout(
+        transport,
+        Some(sink_tx),
+        std::time::Duration::from_secs(30),
+    );
+    client.initialize().await.expect("handshake succeeds");
+    let client = Arc::new(client);
+
+    let first_client = Arc::clone(&client);
+    let first = tokio::spawn(async move {
+        first_client
+            .request_with_id(9, "slow.request", json!({}))
+            .await
+    });
+    let sent = recv_request_matching(&mut requests_rx, |message| is_slow_request(message, 9)).await;
+    assert_eq!(sent["id"], json!(9));
+
+    first.abort();
+    let join_error = first
+        .await
+        .expect_err("aborted request does not settle with a result");
+    assert!(join_error.is_cancelled(), "error: {join_error}");
+
+    // Reuse the id at once. Its frame must not be sent (the cancellation
+    // frame may pass) until the first attempt's late reply has been
+    // dropped, so neither that reply nor the queued cancellation can
+    // complete the retry.
+    let reuse_client = Arc::clone(&client);
+    let reuse = tokio::spawn(async move {
+        reuse_client
+            .request_with_id(9, "slow.request", json!({}))
+            .await
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
+    loop {
+        match tokio::time::timeout_at(deadline, requests_rx.recv()).await {
+            Ok(Some(message)) => {
+                assert!(
+                    !is_slow_request(&message, 9),
+                    "retry frame was sent before the late reply arrived: {message}"
+                );
+            }
+            Ok(None) => panic!("bridge closed before the retry settled"),
+            Err(_) => break,
+        }
+    }
+
+    let _ = inject_tx.send(json!({"jsonrpc": "2.0", "id": 9, "result": {"attempt": 1}}));
+    tokio::time::timeout(std::time::Duration::from_secs(5), sink_rx.recv())
+        .await
+        .expect("notification arrived instead of hanging")
+        .expect("notification present");
+
+    let retry_sent =
+        recv_request_matching(&mut requests_rx, |message| is_slow_request(message, 9)).await;
+    assert_eq!(retry_sent["id"], json!(9));
+    let _ = inject_tx.send(json!({"jsonrpc": "2.0", "id": 9, "result": {"attempt": 2}}));
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), reuse)
+        .await
+        .expect("retry settled instead of hanging")
+        .expect("retry task finishes")
+        .expect("retry succeeds with its own response");
+    assert_eq!(result, json!({"attempt": 2}));
+}
+
+#[tokio::test]
+async fn a_queued_cancel_is_not_written_after_the_late_reply_arrives() {
+    // Scripted bridge behind a stalling transport: report every frame,
+    // answer only `initialize`, and write injected responses (each
+    // followed by a notification proving the client dispatched it).
+    let (client_side, bridge_side) = duplex(64 * 1024);
+    let (requests_tx, mut requests_rx) = mpsc::unbounded_channel::<Value>();
+    let (inject_tx, mut inject_rx) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(bridge_side);
+        let mut lines = BufReader::new(read).lines();
+        loop {
+            tokio::select! {
+                line = lines.next_line() => {
+                    let Ok(Some(line)) = line else { break };
+                    let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let _ = requests_tx.send(message.clone());
+                    if message.get("method").and_then(Value::as_str) == Some("initialize") {
+                        let frame = json!({
+                            "jsonrpc": "2.0",
+                            "id": message.get("id").cloned().unwrap_or(Value::Null),
+                            "result": {
+                                "protocolVersion": 1,
+                                "bridgeVersion": "0.1.0",
+                                "extensionLibVersions": [6],
+                            },
+                        });
+                        let mut bytes = serde_json::to_vec(&frame).expect("serialize handshake");
+                        bytes.push(b'\n');
+                        let _ = write.write_all(&bytes).await;
+                        let _ = write.flush().await;
+                    }
+                }
+                injected = inject_rx.recv() => {
+                    let Some(frame) = injected else { break };
+                    let mut bytes = serde_json::to_vec(&frame).expect("serialize injected");
+                    bytes.push(b'\n');
+                    let _ = write.write_all(&bytes).await;
+                    let _ = write.flush().await;
+                    let frame = json!({"jsonrpc": "2.0", "method": "progress", "params": {}});
+                    let mut bytes = serde_json::to_vec(&frame).expect("serialize notification");
+                    bytes.push(b'\n');
+                    let _ = write.write_all(&bytes).await;
+                    let _ = write.flush().await;
+                }
+            }
+        }
+    });
+
+    let (transport, transport_state) = interrupted_transport(client_side);
+    let (sink_tx, mut sink_rx) = mpsc::channel(8);
+    let mut client = BridgeClient::with_request_timeout(
+        transport,
+        Some(sink_tx),
+        std::time::Duration::from_secs(30),
+    );
+    client.initialize().await.expect("handshake succeeds");
+    let client = Arc::new(client);
+
+    let aborted_client = Arc::clone(&client);
+    let aborted = tokio::spawn(async move {
+        aborted_client
+            .request_with_id(9, "slow.request", json!({}))
+            .await
+    });
+    let _sent =
+        recv_request_matching(&mut requests_rx, |message| is_slow_request(message, 9)).await;
+
+    // Another request then stalls mid-frame and holds the writer lock, so
+    // the abort's cancellation frame queues behind it.
+    let captured_before_stall = transport_state
+        .lock()
+        .expect("interrupted-write state poisoned")
+        .captured
+        .len();
+    let partial_rx = arm_stalled_write(&transport_state);
+    let stalled_client = Arc::clone(&client);
+    let stalled = tokio::spawn(async move {
+        stalled_client
+            .request_with_id(42, "slow.request", json!({}))
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), partial_rx)
+        .await
+        .expect("stalled write settled instead of hanging")
+        .expect("partial frame was written");
+
+    aborted.abort();
+    let join_error = aborted
+        .await
+        .expect_err("aborted request does not settle with a result");
+    assert!(join_error.is_cancelled(), "error: {join_error}");
+
+    let reuse_client = Arc::clone(&client);
+    let reuse = tokio::spawn(async move {
+        reuse_client
+            .request_with_id(9, "slow.request", json!({}))
+            .await
+    });
+
+    // The aborted attempt's late reply arrives while its cancellation
+    // frame is still queued. That reply finishes the attempt, so the
+    // queued cancellation must not be written afterwards.
+    let _ = inject_tx.send(json!({"jsonrpc": "2.0", "id": 9, "result": {"attempt": 1}}));
+    tokio::time::timeout(std::time::Duration::from_secs(10), sink_rx.recv())
+        .await
+        .expect("notification arrived instead of hanging")
+        .expect("notification present");
+
+    release_stalled_write(&transport_state);
+    let _stalled_sent =
+        recv_request_matching(&mut requests_rx, |message| is_slow_request(message, 42)).await;
+    let _retry_sent =
+        recv_request_matching(&mut requests_rx, |message| is_slow_request(message, 9)).await;
+    let _ = inject_tx.send(json!({"jsonrpc": "2.0", "id": 9, "result": {"attempt": 2}}));
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), reuse)
+        .await
+        .expect("reuse settled instead of hanging")
+        .expect("reuse task finishes")
+        .expect("reuse succeeds with its own response");
+    assert_eq!(result, json!({"attempt": 2}));
+
+    let mut expected = Vec::new();
+    for frame in [
+        json!({ "jsonrpc": "2.0", "id": 42, "method": "slow.request", "params": {} }),
+        json!({ "jsonrpc": "2.0", "id": 9, "method": "slow.request", "params": {} }),
+    ] {
+        let mut bytes = serde_json::to_vec(&frame).expect("serialize expected frame");
+        bytes.push(b'\n');
+        expected.extend(bytes);
+    }
+    let captured = transport_state
+        .lock()
+        .expect("interrupted-write state poisoned")
+        .captured
+        .clone();
+    assert_eq!(
+        &captured[captured_before_stall..],
+        expected.as_slice(),
+        "a cancellation was written after its attempt had already replied"
+    );
+
+    stalled.abort();
+    let _ = stalled.await;
+}
+
+#[tokio::test]
+async fn a_queued_cancel_is_not_written_after_its_retirement_is_evicted() {
+    // Same scripted bridge as the queued-cancel test above: report every
+    // frame, answer only `initialize`, and write injected responses (each
+    // followed by a notification proving the client dispatched it).
+    let (client_side, bridge_side) = duplex(64 * 1024);
+    let (requests_tx, mut requests_rx) = mpsc::unbounded_channel::<Value>();
+    let (inject_tx, mut inject_rx) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(bridge_side);
+        let mut lines = BufReader::new(read).lines();
+        loop {
+            tokio::select! {
+                line = lines.next_line() => {
+                    let Ok(Some(line)) = line else { break };
+                    let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let _ = requests_tx.send(message.clone());
+                    if message.get("method").and_then(Value::as_str) == Some("initialize") {
+                        let frame = json!({
+                            "jsonrpc": "2.0",
+                            "id": message.get("id").cloned().unwrap_or(Value::Null),
+                            "result": {
+                                "protocolVersion": 1,
+                                "bridgeVersion": "0.1.0",
+                                "extensionLibVersions": [6],
+                            },
+                        });
+                        let mut bytes = serde_json::to_vec(&frame).expect("serialize handshake");
+                        bytes.push(b'\n');
+                        let _ = write.write_all(&bytes).await;
+                        let _ = write.flush().await;
+                    }
+                }
+                injected = inject_rx.recv() => {
+                    let Some(frame) = injected else { break };
+                    let mut bytes = serde_json::to_vec(&frame).expect("serialize injected");
+                    bytes.push(b'\n');
+                    let _ = write.write_all(&bytes).await;
+                    let _ = write.flush().await;
+                    let frame = json!({"jsonrpc": "2.0", "method": "progress", "params": {}});
+                    let mut bytes = serde_json::to_vec(&frame).expect("serialize notification");
+                    bytes.push(b'\n');
+                    let _ = write.write_all(&bytes).await;
+                    let _ = write.flush().await;
+                }
+            }
+        }
+    });
+
+    let (transport, transport_state) = interrupted_transport(client_side);
+    let (sink_tx, mut sink_rx) = mpsc::channel(8);
+    let mut client = BridgeClient::with_request_timeout(
+        transport,
+        Some(sink_tx),
+        std::time::Duration::from_secs(30),
+    );
+    client.initialize().await.expect("handshake succeeds");
+    let client = Arc::new(client);
+
+    // 128 requests whose frames complete now. Aborting them while the writer
+    // is stalled retires each one, and the last retirement evicts the
+    // aborted attempt's retirement below at the 128 bound.
+    let mut fillers = Vec::new();
+    for offset in 0..128u64 {
+        let id = 1000 + offset;
+        let filler_client = Arc::clone(&client);
+        let filler = tokio::spawn(async move {
+            filler_client
+                .request_with_id(id, "slow.request", json!({}))
+                .await
+        });
+        let _sent =
+            recv_request_matching(&mut requests_rx, |message| is_slow_request(message, id)).await;
+        fillers.push(filler);
+    }
+
+    let aborted_client = Arc::clone(&client);
+    let aborted = tokio::spawn(async move {
+        aborted_client
+            .request_with_id(9, "slow.request", json!({}))
+            .await
+    });
+    let _sent =
+        recv_request_matching(&mut requests_rx, |message| is_slow_request(message, 9)).await;
+
+    // Another request then stalls mid-frame and holds the writer lock, so
+    // the abort's cancellation frame queues behind it.
+    let partial_rx = arm_stalled_write(&transport_state);
+    let stalled_client = Arc::clone(&client);
+    let stalled = tokio::spawn(async move {
+        stalled_client
+            .request_with_id(42, "slow.request", json!({}))
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), partial_rx)
+        .await
+        .expect("stalled write settled instead of hanging")
+        .expect("partial frame was written");
+
+    aborted.abort();
+    let join_error = aborted
+        .await
+        .expect_err("aborted request does not settle with a result");
+    assert!(join_error.is_cancelled(), "error: {join_error}");
+
+    // Retire every filler; the last retirement evicts id 9's retirement
+    // (the oldest entry) while its cancellation is still queued.
+    for filler in &fillers {
+        filler.abort();
+    }
+    for filler in fillers {
+        let _ = filler.await;
+    }
+
+    let reuse_client = Arc::clone(&client);
+    let reuse = tokio::spawn(async move {
+        reuse_client
+            .request_with_id(9, "slow.request", json!({}))
+            .await
+    });
+
+    // The aborted attempt's late reply arrives after its retirement was
+    // evicted, while its cancellation frame is still queued. The queued
+    // cancellation must not be written afterwards.
+    let _ = inject_tx.send(json!({"jsonrpc": "2.0", "id": 9, "result": {"attempt": 1}}));
+    tokio::time::timeout(std::time::Duration::from_secs(10), sink_rx.recv())
+        .await
+        .expect("notification arrived instead of hanging")
+        .expect("notification present");
+
+    release_stalled_write(&transport_state);
+    let _stalled_sent =
+        recv_request_matching(&mut requests_rx, |message| is_slow_request(message, 42)).await;
+    let _retry_sent =
+        recv_request_matching(&mut requests_rx, |message| is_slow_request(message, 9)).await;
+    let _ = inject_tx.send(json!({"jsonrpc": "2.0", "id": 9, "result": {"attempt": 2}}));
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), reuse)
+        .await
+        .expect("reuse settled instead of hanging")
+        .expect("reuse task finishes")
+        .expect("reuse succeeds with its own response");
+    assert_eq!(result, json!({"attempt": 2}));
+
+    let cancel_frame =
+        json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": 9 } });
+    let mut cancel_bytes = serde_json::to_vec(&cancel_frame).expect("serialize cancel frame");
+    cancel_bytes.push(b'\n');
+    let stalled_frame =
+        json!({ "jsonrpc": "2.0", "id": 42, "method": "slow.request", "params": {} });
+    let mut stalled_bytes = serde_json::to_vec(&stalled_frame).expect("serialize stalled frame");
+    stalled_bytes.push(b'\n');
+    let captured = transport_state
+        .lock()
+        .expect("interrupted-write state poisoned")
+        .captured
+        .clone();
+    assert!(
+        captured
+            .windows(stalled_bytes.len())
+            .any(|window| window == stalled_bytes.as_slice()),
+        "stalled frame was never completed"
+    );
+    assert!(
+        !captured
+            .windows(cancel_bytes.len())
+            .any(|window| window == cancel_bytes.as_slice()),
+        "a cancellation was written after its attempt had already replied"
+    );
+
+    stalled.abort();
+    let _ = stalled.await;
+}
+
+#[tokio::test]
+async fn aborting_during_the_timeout_cancel_write_poisons_the_session() {
+    let (client_side, bridge_side) = duplex(64 * 1024);
+    let (mut slow_seen_rx, _other_seen_rx) = spawn_never_answering_bridge(bridge_side);
+    let (transport, transport_state) = interrupted_transport(client_side);
+    let mut client =
+        BridgeClient::with_request_timeout(transport, None, std::time::Duration::from_secs(2));
+    client.initialize().await.expect("handshake succeeds");
+    let client = Arc::new(client);
+
+    let first_client = Arc::clone(&client);
+    let first = tokio::spawn(async move {
+        first_client
+            .request_with_id(42, "slow.request", json!({}))
+            .await
+    });
+    slow_seen_rx
+        .recv()
+        .await
+        .expect("first request reached the bridge");
+    let captured_before_cancel = transport_state
+        .lock()
+        .expect("interrupted-write state poisoned")
+        .captured
+        .len();
+    let expected_cancel =
+        json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": 42 } });
+    let mut expected_cancel_bytes = serde_json::to_vec(&expected_cancel).expect("serialize cancel");
+    expected_cancel_bytes.push(b'\n');
+
+    // The request times out and its cancellation write stalls mid-frame.
+    let partial_rx = arm_stalled_write(&transport_state);
+    tokio::time::timeout(std::time::Duration::from_secs(10), partial_rx)
+        .await
+        .expect("cancellation write stalled instead of hanging")
+        .expect("cancellation write stalled mid-frame");
+
+    // Another request registers and blocks on the writer lock.
+    let (other_armed_tx, other_armed_rx) = oneshot::channel();
+    let other_client = Arc::clone(&client);
+    let other = tokio::spawn(async move {
+        let _ = other_armed_tx.send(());
+        other_client
+            .request_with_id(41, "other.request", json!({}))
+            .await
+    });
+    other_armed_rx.await.expect("other waiter registered");
+
+    // Abort the timed-out request while its cancellation write is stalled.
+    // The poison must still land, before any second cancellation frame can
+    // be appended onto the partial prefix.
+    first.abort();
+    let _ = first.await;
+
+    let other_error = tokio::time::timeout(std::time::Duration::from_secs(10), other)
+        .await
+        .expect("other request settled instead of hanging")
+        .expect("other request task finishes")
+        .expect_err("other request fails through the poisoned session");
+    assert_cancel_timeout_poison(&other_error);
+
+    release_stalled_write(&transport_state);
+    let subsequent = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.request_with_id(43, "other.request", json!({})),
+    )
+    .await
+    .expect("subsequent request settled instead of hanging");
+    let subsequent_error =
+        subsequent.expect_err("poisoned session rejects later requests without writing");
+    assert_cancel_timeout_poison(&subsequent_error);
+
+    let captured = transport_state
+        .lock()
+        .expect("interrupted-write state poisoned")
+        .captured
+        .clone();
+    assert_eq!(
+        &captured[captured_before_cancel..],
+        &expected_cancel_bytes[..8],
+        "only the interrupted cancellation prefix was written"
+    );
+}
+
+#[tokio::test]
+async fn aborting_a_request_waiting_for_the_writer_lock_fails_only_its_own_waiter() {
+    let (client_side, bridge_side) = duplex(64 * 1024);
+    let (mut slow_seen_rx, mut other_seen_rx) = spawn_never_answering_bridge(bridge_side);
+    let (transport, transport_state) = interrupted_transport(client_side);
+    let mut client =
+        BridgeClient::with_request_timeout(transport, None, std::time::Duration::from_secs(30));
+    client.initialize().await.expect("handshake succeeds");
+    let client = Arc::new(client);
+    let captured_after_handshake = transport_state
+        .lock()
+        .expect("interrupted-write state poisoned")
+        .captured
+        .len();
+
+    // The first request stalls mid-frame and holds the writer lock.
+    let partial_rx = arm_stalled_write(&transport_state);
+    let first_client = Arc::clone(&client);
+    let first = tokio::spawn(async move {
+        first_client
+            .request_with_id(42, "slow.request", json!({}))
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), partial_rx)
+        .await
+        .expect("first write stalled instead of hanging")
+        .expect("partial frame was written");
+
+    // The second request registers and waits for the writer lock without
+    // writing any bytes.
+    let (second_armed_tx, second_armed_rx) = oneshot::channel();
+    let second_client = Arc::clone(&client);
+    let second = tokio::spawn(async move {
+        let _ = second_armed_tx.send(());
+        second_client
+            .request_with_id(41, "other.request", json!({}))
+            .await
+    });
+    second_armed_rx.await.expect("second waiter registered");
+    // Let the spawned task run into its writer-lock wait before aborting.
+    // Bounded yields only, no sleeps; on the current-thread runtime the task
+    // reaches that wait on the first yield and then stays suspended there.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+
+    second.abort();
+    let join_error = second
+        .await
+        .expect_err("aborted request does not settle with a result");
+    assert!(join_error.is_cancelled(), "error: {join_error}");
+
+    // Releasing the stall completes only the first frame, and a later
+    // request still reaches the bridge: the unwritten abort stayed local.
+    release_stalled_write(&transport_state);
+    tokio::time::timeout(std::time::Duration::from_secs(10), slow_seen_rx.recv())
+        .await
+        .expect("first request reached the bridge instead of hanging")
+        .expect("first request frame present");
+
+    let expected_frame =
+        json!({ "jsonrpc": "2.0", "id": 42, "method": "slow.request", "params": {} });
+    let mut expected_bytes = serde_json::to_vec(&expected_frame).expect("serialize request");
+    expected_bytes.push(b'\n');
+    let captured = transport_state
+        .lock()
+        .expect("interrupted-write state poisoned")
+        .captured
+        .clone();
+    assert_eq!(
+        &captured[captured_after_handshake..],
+        expected_bytes.as_slice(),
+        "only the first request's frame was written"
+    );
+
+    let third_client = Arc::clone(&client);
+    let third = tokio::spawn(async move {
+        third_client
+            .request_with_id(43, "other.request", json!({}))
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), other_seen_rx.recv())
+        .await
+        .expect("third request reached the bridge instead of hanging")
+        .expect("third request frame present");
+
+    first.abort();
+    third.abort();
+    let _ = first.await;
+    let _ = third.await;
+}
+
+async fn retire_by_timeout(
+    client: &Arc<BridgeClient>,
+    requests: &mut mpsc::UnboundedReceiver<Value>,
+    id: u64,
+) {
+    let request_client = Arc::clone(client);
+    let request = tokio::spawn(async move {
+        request_client
+            .request_with_id(id, "slow.request", json!({}))
+            .await
+    });
+    let _sent = recv_request_matching(requests, |message| is_slow_request(message, id)).await;
+    tokio::time::advance(BRIDGE_REQUEST_TIMEOUT + std::time::Duration::from_secs(1)).await;
+    let error = request
+        .await
+        .expect("request task finishes")
+        .expect_err("request times out");
+    assert!(
+        matches!(error, BridgeError::Timeout { .. }),
+        "error: {error}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_consumed_retirement_cannot_evict_a_live_reretirement() {
+    // Scripted bridge: report every frame, answer `initialize`, answer the
+    // third request with id 77, and write injected frames (each followed
+    // by a notification proving the client reader dispatched it).
+    let (client_side, bridge_side) = duplex(64 * 1024);
+    let (requests_tx, mut requests_rx) = mpsc::unbounded_channel::<Value>();
+    let (inject_tx, mut inject_rx) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(bridge_side);
+        let mut lines = BufReader::new(read).lines();
+        let mut attempts_77 = 0_u32;
+        loop {
+            tokio::select! {
+                line = lines.next_line() => {
+                    let Ok(Some(line)) = line else { break };
+                    let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let _ = requests_tx.send(message.clone());
+                    let method = message.get("method").and_then(Value::as_str).unwrap_or_default();
+                    let id = message.get("id").cloned().unwrap_or(Value::Null);
+                    if method == "initialize" {
+                        let frame = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "bridgeVersion": "0.1.0",
+                                "extensionLibVersions": [6],
+                            },
+                        });
+                        let mut bytes = serde_json::to_vec(&frame).expect("serialize handshake");
+                        bytes.push(b'\n');
+                        let _ = write.write_all(&bytes).await;
+                        let _ = write.flush().await;
+                    } else if method == "slow.request" && id == json!(77) {
+                        attempts_77 += 1;
+                        if attempts_77 == 3 {
+                            let frame =
+                                json!({"jsonrpc": "2.0", "id": 77, "result": {"attempt": 3}});
+                            let mut bytes =
+                                serde_json::to_vec(&frame).expect("serialize scripted response");
+                            bytes.push(b'\n');
+                            let _ = write.write_all(&bytes).await;
+                            let _ = write.flush().await;
+                        }
+                    }
+                }
+                injected = inject_rx.recv() => {
+                    let Some(frame) = injected else { break };
+                    let mut bytes = serde_json::to_vec(&frame).expect("serialize injected");
+                    bytes.push(b'\n');
+                    let _ = write.write_all(&bytes).await;
+                    let _ = write.flush().await;
+                    let frame = json!({"jsonrpc": "2.0", "method": "progress", "params": {}});
+                    let mut bytes = serde_json::to_vec(&frame).expect("serialize notification");
+                    bytes.push(b'\n');
+                    let _ = write.write_all(&bytes).await;
+                    let _ = write.flush().await;
+                }
+            }
+        }
+    });
+
+    let (sink_tx, mut sink_rx) = mpsc::channel(8);
+    let transport: BoxedTransport = Box::new(client_side) as BoxedTransport;
+    let mut client = BridgeClient::new(transport, Some(sink_tx));
+    client.initialize().await.expect("handshake succeeds");
+    let client = Arc::new(client);
+
+    // Retire id 77, then consume its late reply: the retirement is spent.
+    retire_by_timeout(&client, &mut requests_rx, 77).await;
+    let _ = inject_tx.send(json!({"jsonrpc": "2.0", "id": 77, "result": {"attempt": 1}}));
+    sink_rx
+        .recv()
+        .await
+        .expect("notification after the late reply");
+
+    // Retire the same id again and fill the retirement bound with other
+    // ids, none of them answered. Reaching the bound must not evict the
+    // live second retirement through the first retirement's spent entry.
+    retire_by_timeout(&client, &mut requests_rx, 77).await;
+    for id in 1000..=1126_u64 {
+        retire_by_timeout(&client, &mut requests_rx, id).await;
+    }
+
+    // Drain every reported frame up to a marker cancellation so the reuse
+    // check below starts from an empty channel.
+    client.cancel(9999).await.expect("drain marker was sent");
+    let _marker = recv_request_matching(&mut requests_rx, |message| {
+        message.get("method").and_then(Value::as_str) == Some("$/cancelRequest")
+            && message["params"]["id"] == json!(9999)
+    })
+    .await;
+
+    let reuse_client = Arc::clone(&client);
+    let reuse = tokio::spawn(async move {
+        reuse_client
+            .request_with_id(77, "slow.request", json!({}))
+            .await
+    });
+    // Give every runnable task its turns: a reuse wrongly cleared by
+    // eviction sends its frame in this window, a correctly waiting one
+    // registers its subscription and parks.
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+        while let Ok(message) = requests_rx.try_recv() {
+            assert!(
+                !is_slow_request(&message, 77),
+                "reuse frame was sent while the live retirement was still held: {message}"
+            );
+        }
+    }
+
+    let _ = inject_tx.send(json!({"jsonrpc": "2.0", "id": 77, "result": {"attempt": 2}}));
+    sink_rx
+        .recv()
+        .await
+        .expect("notification after the second late reply");
+    let _retry_sent =
+        recv_request_matching(&mut requests_rx, |message| is_slow_request(message, 77)).await;
+    let result = reuse
+        .await
+        .expect("reuse task finishes")
+        .expect("reuse succeeds with its own response");
+    assert_eq!(result, json!({"attempt": 3}));
 }

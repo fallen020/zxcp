@@ -341,7 +341,9 @@ fn normalize_path(path: &str) -> String {
     // Later empty segments are real segments and must survive.
     let path = path.strip_prefix('/').unwrap_or(path);
     let mut segments: Vec<&str> = Vec::new();
+    let mut last = "";
     for segment in path.split('/') {
+        last = segment;
         match segment {
             "." => {}
             ".." => {
@@ -350,7 +352,17 @@ fn normalize_path(path: &str) -> String {
             other => segments.push(other),
         }
     }
-    segments.join("/")
+    let mut normalized = segments.join("/");
+    // A terminal dot segment stands for the directory itself, so the
+    // result keeps the trailing slash even though the segment is dropped
+    // (or pops the last segment). Appending to an empty result would turn
+    // the caller's root slash into a double slash, so only a non-empty
+    // segment list gains the slash; a path that reduced to the root
+    // already gets its slash from the caller.
+    if matches!(last, "." | "..") && !segments.is_empty() {
+        normalized.push('/');
+    }
+    normalized
 }
 
 fn resolve_redirect(current_url: &str, location: &str) -> Result<String, JreError> {
@@ -604,7 +616,8 @@ pub fn host_asset_query() -> Result<AssetQuery, JreError> {
 ///
 /// # Errors
 ///
-/// Returns a [`JreError`] for a failed request, bad checksum, unsafe archive, or filesystem error.
+/// Returns a [`JreError`] for a failed request, bad checksum, unsafe archive,
+/// an unreadable prior manifest, or filesystem error.
 pub fn install_jre(data_dir: &Path, fetcher: &dyn AssetFetcher) -> Result<ManagedJre, JreError> {
     install_jre_inner(data_dir, fetcher, &write_manifest)
 }
@@ -649,7 +662,7 @@ fn install_jre_with_publish_hook(
     let root = data_dir.join(JRE_DIR);
     fs::create_dir_all(&root)
         .map_err(|error| JreError::Io(format!("{}: {error}", root.display())))?;
-    let prior = read_manifest(data_dir).ok().flatten();
+    let prior = read_manifest(data_dir)?;
 
     let kind = archive_kind(&asset.link)?;
     let token = unique_token();
@@ -682,7 +695,7 @@ fn install_jre_with_publish_hook(
         &root,
         prior.as_ref().map(|prior| prior.directory.as_str()),
         &staging.path,
-    )?;
+    );
     before_publish()?;
     if let Err(error) = fs::rename(&runtime_root, &publish) {
         return Err(JreError::Io(format!(
@@ -1027,7 +1040,12 @@ fn guard_link(entry_path: &Path, link: &Path, hard_link: bool) -> Result<(), Jre
     Ok(())
 }
 
-/// Creates every collected symlink after the regular entries exist.
+/// Creates the collected symlinks after the regular entries exist.
+///
+/// Only the last entry for each destination is created, matching the
+/// collected target index: earlier duplicates are never materialized, so
+/// they cannot replace the winner on disk after a dependent was created
+/// through it.
 ///
 /// Each link's dependencies are the collected symlinks at its parent
 /// ancestors, at every pending path its target traversal crosses with
@@ -1046,13 +1064,23 @@ fn create_collected_symlinks(
     symlinks: Vec<(PathBuf, PathBuf, SymlinkTargetKind)>,
     stage: &Path,
 ) -> Result<(), JreError> {
-    let count = symlinks.len();
-    let mut by_path: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+    // Retaining only winners keeps one dependency per destination.
+    let mut winner_by_path: HashMap<PathBuf, usize> = HashMap::new();
     for (index, (path, _, _)) in symlinks.iter().enumerate() {
-        by_path
-            .entry(normalized_entry_path(path))
-            .or_default()
-            .push(index);
+        winner_by_path.insert(normalized_entry_path(path), index);
+    }
+    let symlinks: Vec<(PathBuf, PathBuf, SymlinkTargetKind)> = symlinks
+        .into_iter()
+        .enumerate()
+        .filter(|(index, (path, _, _))| {
+            winner_by_path.get(&normalized_entry_path(path)) == Some(index)
+        })
+        .map(|(_, link)| link)
+        .collect();
+    let count = symlinks.len();
+    let mut by_path: HashMap<PathBuf, usize> = HashMap::new();
+    for (index, (path, _, _)) in symlinks.iter().enumerate() {
+        by_path.insert(normalized_entry_path(path), index);
     }
     let mut plans: Vec<SymlinkPlan> = Vec::with_capacity(count);
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); count];
@@ -1129,11 +1157,11 @@ struct SymlinkPlan {
 fn symlink_dependencies(
     entry_path: &Path,
     link: &Path,
-    by_path: &HashMap<PathBuf, Vec<usize>>,
+    by_path: &HashMap<PathBuf, usize>,
 ) -> SymlinkPlan {
-    fn extend_with(deps: &mut Vec<usize>, by_path: &HashMap<PathBuf, Vec<usize>>, path: &Path) {
-        if let Some(indices) = by_path.get(path) {
-            deps.extend(indices.iter().copied());
+    fn extend_with(deps: &mut Vec<usize>, by_path: &HashMap<PathBuf, usize>, path: &Path) {
+        if let Some(index) = by_path.get(path) {
+            deps.push(*index);
         }
     }
     let normalized_entry = normalized_entry_path(entry_path);
@@ -1552,15 +1580,28 @@ fn find_runtime(stage: &Path) -> Option<RuntimeLayout> {
 /// staging or backup directory, a temporary manifest file, a published
 /// replacement that was never selected by a manifest update, or a runtime
 /// no manifest records.
-fn sweep_install_leftovers(
-    root: &Path,
-    selected: Option<&str>,
-    staging: &Path,
-) -> Result<(), JreError> {
-    let entries =
-        fs::read_dir(root).map_err(|error| JreError::Io(format!("{}: {error}", root.display())))?;
+///
+/// Removal is best effort: the replacement publishes under a fresh name,
+/// so a leftover that cannot be removed must not block the install; it is
+/// reported and left for a later sweep.
+/// An unreadable manifest aborts the install before this runs, so the
+/// selected runtime is never swept on an unread manifest.
+fn sweep_install_leftovers(root: &Path, selected: Option<&str>, staging: &Path) {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(path = %root.display(), %error, "could not sweep runtime leftovers");
+            return;
+        }
+    };
     for entry in entries {
-        let entry = entry.map_err(|error| JreError::Io(format!("{}: {error}", root.display())))?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(path = %root.display(), %error, "could not sweep runtime leftovers");
+                continue;
+            }
+        };
         let path = entry.path();
         let name = entry.file_name();
         if name == MANIFEST_FILE
@@ -1569,17 +1610,22 @@ fn sweep_install_leftovers(
         {
             continue;
         }
-        let file_type = entry
-            .file_type()
-            .map_err(|error| JreError::Io(format!("{}: {error}", path.display())))?;
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "could not sweep runtime leftover");
+                continue;
+            }
+        };
         let remove = if file_type.is_dir() {
             fs::remove_dir_all(&path)
         } else {
             fs::remove_file(&path)
         };
-        remove.map_err(|error| JreError::Io(format!("{}: {error}", path.display())))?;
+        if let Err(error) = remove {
+            tracing::warn!(path = %path.display(), %error, "could not sweep runtime leftover");
+        }
     }
-    Ok(())
 }
 
 fn write_manifest(root: &Path, manifest: &ManagedJre) -> Result<(), JreError> {
@@ -2243,12 +2289,9 @@ mod tests {
     }
 
     fn dependency_plan(entry: &Path, link: &Path, pending: &[PathBuf]) -> SymlinkPlan {
-        let mut by_path: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+        let mut by_path: HashMap<PathBuf, usize> = HashMap::new();
         for (index, path) in pending.iter().enumerate() {
-            by_path
-                .entry(normalized_entry_path(path))
-                .or_default()
-                .push(index);
+            by_path.insert(normalized_entry_path(path), index);
         }
         symlink_dependencies(entry, link, &by_path)
     }
@@ -2510,6 +2553,25 @@ mod tests {
         assert!(stage.path().join("jdk/p").symlink_metadata().is_ok());
     }
 
+    #[test]
+    fn duplicate_destination_yields_one_planner_dependency_per_destination() {
+        let mut pending = vec![PathBuf::from("jdk/q")];
+        pending.extend((0..32).map(|_| PathBuf::from("jdk/p")));
+        let plan = dependency_plan(Path::new("jdk/q"), Path::new("p"), &pending);
+        assert_eq!(plan.dependencies, vec![32]);
+
+        let plan = dependency_plan(
+            Path::new("jdk/dir/inner"),
+            Path::new("../real"),
+            &[
+                PathBuf::from("jdk/dir/inner"),
+                PathBuf::from("jdk/dir"),
+                PathBuf::from("jdk/dir"),
+            ],
+        );
+        assert_eq!(plan.dependencies, vec![2]);
+    }
+
     fn stub_fetcher_with_duplicate_destination_symlink() -> StubFetcher {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         {
@@ -2529,6 +2591,129 @@ mod tests {
             response,
             archive,
         }
+    }
+
+    fn stub_fetcher_with_duplicate_dir_flip() -> StubFetcher {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            append_file(&mut builder, &test_java_path(), TEST_JAVA_BYTES);
+            append_file(&mut builder, "jdk-21-jre/LICENSE", TEST_LICENSE_BYTES);
+            append_file(&mut builder, "jdk-21-jre/realdir/keep", TEST_LICENSE_BYTES);
+            append_symlink(&mut builder, "jdk-21-jre/dir", "missing-dir");
+            append_symlink(&mut builder, "jdk-21-jre/dir/inner", "../LICENSE");
+            append_symlink(&mut builder, "jdk-21-jre/dir", "realdir");
+            builder.finish().expect("finish archive");
+        }
+        let archive = encoder.finish().expect("finish gzip");
+        let link = "https://assets.example/runtime.tar.gz".to_owned();
+        let response = stub_response(&link, &archive);
+        StubFetcher {
+            link,
+            response,
+            archive,
+        }
+    }
+
+    #[test]
+    fn install_keeps_a_dependent_reachable_when_a_duplicate_winner_replaces_a_parked_link() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher_with_duplicate_dir_flip();
+
+        let installed = install_jre(data_dir.path(), &fetcher).expect("install runtime");
+
+        let root = data_dir.path().join(JRE_DIR).join(&installed.directory);
+        assert_eq!(
+            fs::read_link(root.join("dir")).expect("read winning duplicate target"),
+            Path::new("realdir")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dir/inner"))
+                .expect("read dependent through the winning duplicate"),
+            str::from_utf8(TEST_LICENSE_BYTES).expect("license bytes are text")
+        );
+    }
+
+    fn stub_fetcher_with_duplicate_direct_flip() -> StubFetcher {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            append_file(&mut builder, &test_java_path(), TEST_JAVA_BYTES);
+            append_file(&mut builder, "jdk-21-jre/real.txt", b"real bytes");
+            append_symlink(&mut builder, "jdk-21-jre/p", "missing");
+            append_symlink(&mut builder, "jdk-21-jre/q", "p");
+            append_symlink(&mut builder, "jdk-21-jre/p", "real.txt");
+            builder.finish().expect("finish archive");
+        }
+        let archive = encoder.finish().expect("finish gzip");
+        let link = "https://assets.example/runtime.tar.gz".to_owned();
+        let response = stub_response(&link, &archive);
+        StubFetcher {
+            link,
+            response,
+            archive,
+        }
+    }
+
+    #[test]
+    fn install_keeps_a_direct_dependent_on_the_winning_duplicate_target() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher_with_duplicate_direct_flip();
+
+        let installed = install_jre(data_dir.path(), &fetcher).expect("install runtime");
+
+        let root = data_dir.path().join(JRE_DIR).join(&installed.directory);
+        assert_eq!(
+            fs::read_link(root.join("p")).expect("read winning duplicate target"),
+            Path::new("real.txt")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("q")).expect("read through direct dependent"),
+            "real bytes"
+        );
+    }
+
+    fn stub_fetcher_with_duplicate_loser_cycle() -> StubFetcher {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut builder = tar::Builder::new(&mut encoder);
+            append_file(&mut builder, &test_java_path(), TEST_JAVA_BYTES);
+            append_file(&mut builder, "jdk-21-jre/real.txt", b"real bytes");
+            append_symlink(&mut builder, "jdk-21-jre/a", "b");
+            append_symlink(&mut builder, "jdk-21-jre/b", "a");
+            append_symlink(&mut builder, "jdk-21-jre/a", "real.txt");
+            builder.finish().expect("finish archive");
+        }
+        let archive = encoder.finish().expect("finish gzip");
+        let link = "https://assets.example/runtime.tar.gz".to_owned();
+        let response = stub_response(&link, &archive);
+        StubFetcher {
+            link,
+            response,
+            archive,
+        }
+    }
+
+    #[test]
+    fn install_ignores_a_duplicate_cycle_through_a_non_winner() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher_with_duplicate_loser_cycle();
+
+        let installed = install_jre(data_dir.path(), &fetcher).expect("install runtime");
+
+        let root = data_dir.path().join(JRE_DIR).join(&installed.directory);
+        assert_eq!(
+            fs::read_link(root.join("a")).expect("read winning duplicate target"),
+            Path::new("real.txt")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("a")).expect("read through winning duplicate"),
+            "real bytes"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("b")).expect("read through the dependent link"),
+            "real bytes"
+        );
     }
 
     #[test]
@@ -2799,6 +2984,158 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_manifest_keeps_the_previous_runtime_on_failed_replacement() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher();
+        install_jre(data_dir.path(), &fetcher).expect("install first runtime");
+        let before = read_manifest(data_dir.path())
+            .expect("read manifest")
+            .expect("manifest after first install");
+        let manifest_path = data_dir.path().join(JRE_DIR).join(MANIFEST_FILE);
+        let original_manifest = fs::read(&manifest_path).expect("read manifest bytes");
+        let previous_java = data_dir
+            .path()
+            .join(JRE_DIR)
+            .join(&before.directory)
+            .join("bin")
+            .join(java_executable_name());
+        assert!(previous_java.is_file(), "previous java missing before test");
+
+        fs::write(&manifest_path, b"not a manifest").expect("corrupt manifest");
+
+        let result = install_jre_inner(data_dir.path(), &fetcher, &|_, _| {
+            Err(JreError::Manifest("injected failure".to_owned()))
+        });
+
+        let message = match &result {
+            Err(JreError::Manifest(message)) => message,
+            other => panic!("unreadable manifest did not fail closed: {other:?}"),
+        };
+        assert!(
+            previous_java.is_file(),
+            "previous runtime was swept after an unreadable manifest: {}",
+            previous_java.display()
+        );
+        assert_eq!(
+            fs::read(&previous_java).expect("read previous java"),
+            TEST_JAVA_BYTES
+        );
+        assert!(
+            message.contains(MANIFEST_FILE),
+            "error did not name the manifest: {message}"
+        );
+        assert!(
+            !message.contains("injected failure"),
+            "error came from the injected writer, not the manifest read: {message}"
+        );
+
+        fs::write(&manifest_path, &original_manifest).expect("restore manifest");
+        assert_eq!(
+            read_manifest(data_dir.path()).expect("read restored manifest"),
+            Some(before)
+        );
+        assert!(
+            managed_java_path(data_dir.path())
+                .expect("managed java after restore")
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn manifest_io_error_keeps_the_previous_runtime_on_failed_replacement() {
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher();
+        install_jre(data_dir.path(), &fetcher).expect("install first runtime");
+        let before = read_manifest(data_dir.path())
+            .expect("read manifest")
+            .expect("manifest after first install");
+        let manifest_path = data_dir.path().join(JRE_DIR).join(MANIFEST_FILE);
+        let previous_java = data_dir
+            .path()
+            .join(JRE_DIR)
+            .join(&before.directory)
+            .join("bin")
+            .join(java_executable_name());
+        assert!(previous_java.is_file(), "previous java missing before test");
+
+        fs::remove_file(&manifest_path).expect("remove manifest file");
+        fs::create_dir(&manifest_path).expect("replace manifest with a directory");
+
+        let result = install_jre_inner(data_dir.path(), &fetcher, &|_, _| {
+            Err(JreError::Manifest("injected failure".to_owned()))
+        });
+
+        let message = match &result {
+            Err(JreError::Manifest(message)) => message,
+            other => panic!("unreadable manifest did not fail closed: {other:?}"),
+        };
+        assert!(
+            previous_java.is_file(),
+            "previous runtime was swept after an unreadable manifest: {}",
+            previous_java.display()
+        );
+        assert_eq!(
+            fs::read(&previous_java).expect("read previous java"),
+            TEST_JAVA_BYTES
+        );
+        assert!(
+            message.contains(MANIFEST_FILE),
+            "error did not name the manifest: {message}"
+        );
+        assert!(
+            !message.contains("injected failure"),
+            "error came from the injected writer, not the manifest read: {message}"
+        );
+    }
+
+    // Unix only: the read-only directory fixture relies on Unix mode-bit semantics for blocking removal.
+    #[cfg(unix)]
+    #[test]
+    fn install_succeeds_when_an_unrelated_runtime_cannot_be_swept() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data_dir = tempfile::TempDir::new().expect("data directory");
+        let fetcher = stub_fetcher();
+        install_jre(data_dir.path(), &fetcher).expect("install first runtime");
+
+        let unrelated = data_dir.path().join(JRE_DIR).join("unrelated-old");
+        fs::create_dir_all(&unrelated).expect("create unrelated runtime");
+        fs::write(unrelated.join("keep"), b"keep").expect("seed unrelated runtime");
+        fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o555))
+            .expect("make the unrelated runtime unremovable");
+        assert!(
+            fs::write(unrelated.join("probe"), b"probe").is_err(),
+            "probe write inside the read-only unrelated runtime succeeded"
+        );
+
+        let result = install_jre(data_dir.path(), &fetcher);
+        let _ = fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o755));
+        let installed =
+            result.expect("fresh-name install succeeds despite the unrelated sweep failure");
+
+        let java = managed_java_path(data_dir.path()).expect("managed java");
+        assert_eq!(
+            java.parent().and_then(Path::parent),
+            Some(
+                data_dir
+                    .path()
+                    .join(JRE_DIR)
+                    .join(&installed.directory)
+                    .as_path()
+            )
+        );
+        assert!(
+            java.is_file(),
+            "newly installed java is missing: {}",
+            java.display()
+        );
+        assert!(
+            unrelated.join("keep").is_file(),
+            "unrelated runtime vanished even though it could not be swept"
+        );
+    }
+
+    #[test]
     fn crash_before_publish_keeps_the_manifest_executable_on_same_version_reinstall() {
         let data_dir = tempfile::TempDir::new().expect("data directory");
         let fetcher = stub_fetcher();
@@ -2830,7 +3167,27 @@ mod tests {
             "manifest executable is not the complete previous runtime"
         );
 
+        // The hook above returns an orderly error, so the failed install
+        // drops its cleanup guards and leaves nothing behind. A killed
+        // installer leaves its staging directory in the runtime root
+        // instead; seed that leftover so the retry must sweep it.
+        let stale_staging = data_dir
+            .path()
+            .join(JRE_DIR)
+            .join(".stage-killed-installer");
+        fs::create_dir_all(&stale_staging).expect("seed stale staging directory");
+        fs::write(stale_staging.join("leftover"), b"killed installer staging")
+            .expect("seed stale staging contents");
+        assert!(
+            stale_staging.exists(),
+            "stale staging was not seeded before the retry"
+        );
+
         let installed = install_jre(data_dir.path(), &fetcher).expect("install after crash");
+        assert!(
+            !stale_staging.exists(),
+            "retry left the killed installer's stale staging behind"
+        );
         assert_eq!(
             read_manifest(data_dir.path()).expect("read manifest"),
             Some(installed)
@@ -3051,6 +3408,34 @@ mod tests {
                 "https://host/x//y.jpg",
             ),
             ("https://host/a/b.jpg", "/x/y/", "https://host/x/y/"),
+        ];
+        for (current, location, expected) in cases {
+            assert_eq!(
+                resolve_redirect(current, location).expect("resolve redirect"),
+                expected,
+                "{current} + {location}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_redirect_preserves_a_trailing_slash_after_terminal_dot_segments() {
+        let cases = [
+            ("https://host/a/b.jpg", "c/.", "https://host/a/c/"),
+            ("https://host/a/b.jpg", "c/..", "https://host/a/"),
+            ("https://host/a/b.jpg", "/x/y/.", "https://host/x/y/"),
+            ("https://host/a/b.jpg", "/x/y/..", "https://host/x/"),
+            ("https://host/a/b.jpg", "c//.", "https://host/a/c//"),
+            ("https://host/a/b.jpg", "c//..", "https://host/a/c/"),
+            ("https://host/a/b.jpg", "/x//y/.", "https://host/x//y/"),
+            ("https://host/a/b.jpg", "/x//y/..", "https://host/x//"),
+            ("https://host/a/b.jpg", ".", "https://host/a/"),
+            ("https://host/a/b.jpg", "..", "https://host/"),
+            ("https://host/a/b.jpg", "c/.?q=1", "https://host/a/c/?q=1"),
+            ("https://host/a/b.jpg", "/x/y/..?q=1", "https://host/x/?q=1"),
+            ("https://host/a/b.jpg", "/..", "https://host/"),
+            ("https://host/a/b.jpg", "/.", "https://host/"),
+            ("https://host/a/b.jpg", "c/.#f", "https://host/a/c/"),
         ];
         for (current, location, expected) in cases {
             assert_eq!(

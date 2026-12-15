@@ -7,15 +7,16 @@ use std::{
     future::Future,
     io::Write,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
 };
 
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
 use zxcp_bridge::{
-    AssetFetcher, BridgeClient, BridgeError, BridgeSession, CommandProbe, Handshake, JavaSources,
-    Notification, SourceInfo, SpawnTransport, install_jre, list_jre, remove_jre, resolve_java,
-    spawn_bridge,
+    AssetFetcher, BoxedTransport, BridgeClient, BridgeError, BridgeSession, CandidateKind,
+    CommandProbe, Handshake, JavaCandidate, JavaSources, Notification, SourceInfo, SpawnTransport,
+    install_jre, list_jre, remove_jre, resolve_java_candidate, spawn_bridge,
 };
 use zxcp_ext::store::InstalledExtension;
 
@@ -445,15 +446,71 @@ pub async fn verify_artifact_with(
     result
 }
 
+type ResolveJavaFuture = Pin<Box<dyn Future<Output = Result<JavaCandidate, BridgeError>> + Send>>;
+type ResolveJava = Box<dyn FnMut() -> ResolveJavaFuture + Send>;
+type SpawnJavaFuture = Pin<Box<dyn Future<Output = Result<BoxedTransport, BridgeError>> + Send>>;
+type SpawnJava = Box<dyn FnMut(PathBuf) -> SpawnJavaFuture + Send>;
+
+/// Resolves a Java executable and spawns the bridge on it.
+///
+/// A managed runtime that passed its version probe can be retired by a
+/// concurrent reinstall before the spawn, in which case the spawn fails
+/// because the executable is gone. That failure is retried once, but only
+/// when selection first chose a managed runtime and a fresh selection
+/// chooses a different managed runtime. An explicit override or Java
+/// home, an unchanged path, and failures that a new selection cannot
+/// repair keep the original error.
+async fn spawn_java_with_retry(
+    mut resolve: ResolveJava,
+    mut spawn: SpawnJava,
+) -> Result<BoxedTransport, BridgeError> {
+    let selected = resolve().await?;
+    let selected_path = selected.path.clone();
+    let error = match spawn(selected_path.clone()).await {
+        Ok(transport) => return Ok(transport),
+        Err(error) => error,
+    };
+    if selected.kind != CandidateKind::Managed || !matches!(error, BridgeError::Unavailable(_)) {
+        return Err(error);
+    }
+    let reselected = match resolve().await {
+        Ok(candidate) => candidate,
+        Err(retry_error) => {
+            tracing::warn!(error = %retry_error, "could not re-select a managed Java runtime after a spawn failure");
+            return Err(error);
+        }
+    };
+    if reselected.kind != CandidateKind::Managed || reselected.path == selected_path {
+        return Err(error);
+    }
+    tracing::warn!(
+        probed = %selected_path.display(),
+        selected = %reselected.path.display(),
+        "managed Java spawn failed; retrying with the newly selected runtime"
+    );
+    spawn(reselected.path).await
+}
+
 pub(crate) fn jvm_factory(data_dir: PathBuf) -> SpawnTransport {
     Box::new(move || {
         let data_dir = data_dir.clone();
         Box::pin(async move {
-            let sources = JavaSources::from_env(&data_dir);
-            let java = resolve_java(&sources, &CommandProbe::default())
-                .await
-                .map_err(|error| BridgeError::Java(error.to_string()))?;
-            spawn_bridge(&java, Some(&data_dir)).await
+            let resolve_data_dir = data_dir.clone();
+            let resolve: ResolveJava = Box::new(move || {
+                let data_dir = resolve_data_dir.clone();
+                Box::pin(async move {
+                    let sources = JavaSources::from_env(&data_dir);
+                    resolve_java_candidate(&sources, &CommandProbe::default())
+                        .await
+                        .map_err(|error| BridgeError::Java(error.to_string()))
+                })
+            });
+            let spawn_data_dir = data_dir.clone();
+            let spawn: SpawnJava = Box::new(move |java: PathBuf| {
+                let data_dir = spawn_data_dir.clone();
+                Box::pin(async move { spawn_bridge(&java, Some(&data_dir)).await })
+            });
+            spawn_java_with_retry(resolve, spawn).await
         })
     })
 }
@@ -483,9 +540,13 @@ pub(crate) fn drain_notifications(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+    use std::{
+        collections::VecDeque,
+        path::PathBuf,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
     };
 
     use serde_json::{Value, json};
@@ -493,12 +554,15 @@ mod tests {
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex},
         sync::{Notify, mpsc},
     };
-    use zxcp_bridge::{BoxedTransport, BridgeError, SourceInfo, SpawnTransport};
+    use zxcp_bridge::{
+        BoxedTransport, BridgeError, CandidateKind, JavaCandidate, SourceInfo, SpawnTransport,
+    };
     use zxcp_ext::store::InstalledExtension;
 
     use super::{
-        BRIDGE_FANOUT_LIMIT, BridgeClient, Notification, SelectedSource, fan_out_bounded,
-        run_handshake_with, select_sources, sources_for_installed_all, write_notification,
+        BRIDGE_FANOUT_LIMIT, BridgeClient, Notification, ResolveJava, SelectedSource, SpawnJava,
+        fan_out_bounded, run_handshake_with, select_sources, sources_for_installed_all,
+        spawn_java_with_retry, write_notification,
     };
 
     fn candidate(package: &str, jar_path: &str, id: &str, name: &str) -> SelectedSource {
@@ -1149,5 +1213,262 @@ mod tests {
             "bridge protocol error: bridge request cancelled after an earlier \
              bridge failure in this fan-out"
         );
+    }
+
+    fn java_candidate(kind: CandidateKind, path: &str) -> JavaCandidate {
+        JavaCandidate {
+            kind,
+            path: PathBuf::from(path),
+        }
+    }
+
+    fn dummy_transport() -> BoxedTransport {
+        let (client_side, _bridge_side) = duplex(1024);
+        Box::new(client_side) as BoxedTransport
+    }
+
+    fn retry_fixture(
+        resolves: Vec<Result<JavaCandidate, BridgeError>>,
+        spawns: Vec<Result<BoxedTransport, BridgeError>>,
+    ) -> (
+        ResolveJava,
+        SpawnJava,
+        Arc<Mutex<Vec<PathBuf>>>,
+        Arc<AtomicUsize>,
+    ) {
+        let resolve_queue = Arc::new(Mutex::new(resolves.into_iter().collect::<VecDeque<_>>()));
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let resolve: ResolveJava = {
+            let resolve_queue = Arc::clone(&resolve_queue);
+            let resolve_calls = Arc::clone(&resolve_calls);
+            Box::new(move || {
+                let resolve_queue = Arc::clone(&resolve_queue);
+                let resolve_calls = Arc::clone(&resolve_calls);
+                Box::pin(async move {
+                    resolve_calls.fetch_add(1, Ordering::SeqCst);
+                    resolve_queue
+                        .lock()
+                        .expect("resolve queue")
+                        .pop_front()
+                        .expect("unexpected resolve")
+                })
+            })
+        };
+        let spawn_queue = Arc::new(Mutex::new(spawns.into_iter().collect::<VecDeque<_>>()));
+        let spawn_calls = Arc::new(Mutex::new(Vec::new()));
+        let spawn: SpawnJava = {
+            let spawn_queue = Arc::clone(&spawn_queue);
+            let spawn_calls = Arc::clone(&spawn_calls);
+            Box::new(move |java: PathBuf| {
+                let spawn_queue = Arc::clone(&spawn_queue);
+                let spawn_calls = Arc::clone(&spawn_calls);
+                Box::pin(async move {
+                    spawn_calls.lock().expect("spawn history").push(java);
+                    spawn_queue
+                        .lock()
+                        .expect("spawn queue")
+                        .pop_front()
+                        .expect("unexpected spawn")
+                })
+            })
+        };
+        (resolve, spawn, spawn_calls, resolve_calls)
+    }
+
+    #[tokio::test]
+    async fn managed_launch_retries_once_with_the_newly_selected_runtime() {
+        let old_path = "/data/jre/old/bin/java";
+        let new_path = "/data/jre/new/bin/java";
+        let (resolve, spawn, spawn_calls, resolve_calls) = retry_fixture(
+            vec![
+                Ok(java_candidate(CandidateKind::Managed, old_path)),
+                Ok(java_candidate(CandidateKind::Managed, new_path)),
+            ],
+            vec![
+                Err(BridgeError::Unavailable(format!(
+                    "cannot start {old_path}: No such file or directory"
+                ))),
+                Ok(dummy_transport()),
+            ],
+        );
+
+        let result = spawn_java_with_retry(resolve, spawn).await;
+
+        match result {
+            Ok(_) => {}
+            Err(error) => panic!("retry with the new runtime failed: {error}"),
+        }
+        assert_eq!(resolve_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *spawn_calls.lock().expect("spawn history"),
+            vec![PathBuf::from(old_path), PathBuf::from(new_path)]
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_launch_never_retries_after_a_spawn_failure() {
+        for kind in [CandidateKind::Override, CandidateKind::Home] {
+            let path = "/explicit/bin/java";
+            let failure = BridgeError::Unavailable(format!("cannot start {path}"));
+            let (resolve, spawn, spawn_calls, resolve_calls) = retry_fixture(
+                vec![
+                    Ok(java_candidate(kind, path)),
+                    Ok(java_candidate(kind, path)),
+                ],
+                vec![Err(failure.clone()), Ok(dummy_transport())],
+            );
+
+            let result = spawn_java_with_retry(resolve, spawn).await;
+
+            match result {
+                Err(error) => assert_eq!(error, failure, "kind {kind:?}"),
+                Ok(_) => panic!("explicit {kind:?} launch retried"),
+            }
+            assert_eq!(resolve_calls.load(Ordering::SeqCst), 1, "kind {kind:?}");
+            assert_eq!(
+                *spawn_calls.lock().expect("spawn history"),
+                vec![PathBuf::from(path)],
+                "kind {kind:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unchanged_managed_path_never_retries_after_a_spawn_failure() {
+        let path = "/data/jre/only/bin/java";
+        let failure = BridgeError::Unavailable(format!("cannot start {path}"));
+        let (resolve, spawn, spawn_calls, resolve_calls) = retry_fixture(
+            vec![
+                Ok(java_candidate(CandidateKind::Managed, path)),
+                Ok(java_candidate(CandidateKind::Managed, path)),
+            ],
+            vec![Err(failure.clone()), Ok(dummy_transport())],
+        );
+
+        let result = spawn_java_with_retry(resolve, spawn).await;
+
+        match result {
+            Err(error) => assert_eq!(error, failure),
+            Ok(_) => panic!("unchanged managed path retried"),
+        }
+        assert_eq!(resolve_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *spawn_calls.lock().expect("spawn history"),
+            vec![PathBuf::from(path)]
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_launch_does_not_retry_when_the_bridge_jar_is_missing() {
+        let path = "/data/jre/old/bin/java";
+        let (resolve, spawn, spawn_calls, resolve_calls) = retry_fixture(
+            vec![
+                Ok(java_candidate(CandidateKind::Managed, path)),
+                Ok(java_candidate(
+                    CandidateKind::Managed,
+                    "/data/jre/new/bin/java",
+                )),
+            ],
+            vec![Err(BridgeError::JarNotEmbedded), Ok(dummy_transport())],
+        );
+
+        let result = spawn_java_with_retry(resolve, spawn).await;
+
+        match result {
+            Err(error) => assert_eq!(error, BridgeError::JarNotEmbedded),
+            Ok(_) => panic!("missing bridge JAR retried"),
+        }
+        assert_eq!(resolve_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *spawn_calls.lock().expect("spawn history"),
+            vec![PathBuf::from(path)]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_reselection_keeps_the_original_spawn_error() {
+        let old_path = "/data/jre/old/bin/java";
+        let failure = BridgeError::Unavailable(format!("cannot start {old_path}"));
+        let (resolve, spawn, spawn_calls, resolve_calls) = retry_fixture(
+            vec![
+                Ok(java_candidate(CandidateKind::Managed, old_path)),
+                Err(BridgeError::Java("no suitable Java".to_owned())),
+            ],
+            vec![Err(failure.clone()), Ok(dummy_transport())],
+        );
+
+        let result = spawn_java_with_retry(resolve, spawn).await;
+
+        match result {
+            Err(error) => assert_eq!(error, failure),
+            Ok(_) => panic!("failed re-selection spawned a bridge"),
+        }
+        assert_eq!(resolve_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *spawn_calls.lock().expect("spawn history"),
+            vec![PathBuf::from(old_path)]
+        );
+    }
+
+    #[tokio::test]
+    async fn non_managed_reselection_never_retries() {
+        for kind in [CandidateKind::Path, CandidateKind::Override] {
+            let old_path = "/data/jre/old/bin/java";
+            let failure = BridgeError::Unavailable(format!("cannot start {old_path}"));
+            let (resolve, spawn, spawn_calls, resolve_calls) = retry_fixture(
+                vec![
+                    Ok(java_candidate(CandidateKind::Managed, old_path)),
+                    Ok(java_candidate(kind, "/data/jre/new/bin/java")),
+                ],
+                vec![Err(failure.clone()), Ok(dummy_transport())],
+            );
+
+            let result = spawn_java_with_retry(resolve, spawn).await;
+
+            match result {
+                Err(error) => assert_eq!(error, failure, "re-selected kind {kind:?}"),
+                Ok(_) => panic!("non-managed re-selection {kind:?} retried"),
+            }
+            assert_eq!(resolve_calls.load(Ordering::SeqCst), 2, "kind {kind:?}");
+            assert_eq!(
+                *spawn_calls.lock().expect("spawn history"),
+                vec![PathBuf::from(old_path)],
+                "kind {kind:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_second_spawn_is_final() {
+        let old_path = "/data/jre/old/bin/java";
+        let new_path = "/data/jre/new/bin/java";
+        for second_failure in [
+            BridgeError::JarNotEmbedded,
+            BridgeError::Unavailable(format!("cannot start {new_path}")),
+        ] {
+            let (resolve, spawn, spawn_calls, resolve_calls) = retry_fixture(
+                vec![
+                    Ok(java_candidate(CandidateKind::Managed, old_path)),
+                    Ok(java_candidate(CandidateKind::Managed, new_path)),
+                ],
+                vec![
+                    Err(BridgeError::Unavailable(format!("cannot start {old_path}"))),
+                    Err(second_failure.clone()),
+                    Ok(dummy_transport()),
+                ],
+            );
+
+            let result = spawn_java_with_retry(resolve, spawn).await;
+
+            match result {
+                Err(error) => assert_eq!(error, second_failure),
+                Ok(_) => panic!("second spawn failure was retried"),
+            }
+            assert_eq!(resolve_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                *spawn_calls.lock().expect("spawn history"),
+                vec![PathBuf::from(old_path), PathBuf::from(new_path)]
+            );
+        }
     }
 }

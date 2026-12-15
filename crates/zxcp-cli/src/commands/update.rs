@@ -328,7 +328,30 @@ pub(crate) async fn run_ext_update(
                 for (_, prepared) in ready {
                     discard_pending(prepared.pending).await;
                 }
-                return Failure::BridgeUnavailable.report(stdout, stderr, &error.to_string(), json);
+                // Outcomes recorded before the connection attempt (for
+                // example an ambiguous package) must survive the bridge
+                // failure. Prepared packages have no outcome yet, so none
+                // is invented for them.
+                let recorded: Vec<UpdateOutcome> = outcomes.into_iter().flatten().collect();
+                if recorded.is_empty() {
+                    return Failure::BridgeUnavailable.report(
+                        stdout,
+                        stderr,
+                        &error.to_string(),
+                        json,
+                    );
+                }
+                let rows: Vec<Value> = recorded.iter().map(UpdateOutcome::json).collect();
+                for outcome in &recorded {
+                    let _ = writeln!(stderr, "{}", outcome.human());
+                }
+                return Failure::BridgeUnavailable.report_with_details(
+                    stdout,
+                    stderr,
+                    &error.to_string(),
+                    json,
+                    &json!({ "results": rows }),
+                );
             }
         };
         for (slot, prepared) in ready {

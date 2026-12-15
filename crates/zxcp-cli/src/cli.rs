@@ -488,7 +488,10 @@ pub(crate) async fn run_with_streams_impl(
     let quiet = cli.quiet;
     let no_progress = cli.no_progress;
     if let Command::Completions { shell } = &cli.command {
-        return completions_to_stream(*shell, stdout, stderr).await;
+        let code = completions_to_stream(*shell, stdout, stderr).await;
+        let _ = stdout.flush();
+        let _ = stderr.flush();
+        return code;
     }
     // A caller that already resolved and prepared the directory (`run_impl`)
     // passes it in, so the config file is read and validated exactly once
@@ -499,17 +502,26 @@ pub(crate) async fn run_with_streams_impl(
             let requested_dir = match resolved_data_dir(&cli).await {
                 Ok(directory) => directory,
                 Err((failure, message)) => {
-                    return failure.report(stdout, stderr, &message, json);
+                    let code = failure.report(stdout, stderr, &message, json);
+                    let _ = stdout.flush();
+                    let _ = stderr.flush();
+                    return code;
                 }
             };
             let prepare_dir = requested_dir.clone();
             match tokio::task::spawn_blocking(move || prepare_data_dir(&prepare_dir)).await {
                 Ok(Ok(directory)) => directory,
                 Ok(Err(error)) => {
-                    return Failure::Error.report(stdout, stderr, &error.to_string(), json);
+                    let code = Failure::Error.report(stdout, stderr, &error.to_string(), json);
+                    let _ = stdout.flush();
+                    let _ = stderr.flush();
+                    return code;
                 }
                 Err(error) => {
-                    return Failure::Error.report(stdout, stderr, &error.to_string(), json);
+                    let code = Failure::Error.report(stdout, stderr, &error.to_string(), json);
+                    let _ = stdout.flush();
+                    let _ = stderr.flush();
+                    return code;
                 }
             }
         }
@@ -775,6 +787,10 @@ pub(crate) async fn run_with_streams_impl(
         let _ = muted_stderr.inner.write_all(&stdout_buffer);
         let _ = muted_stderr.inner.write_all(&stderr_buffer);
     }
+    // The stdout-failure diagnostic and the quiet replay above write after
+    // the flush checks, so flush the retained stderr writer again to
+    // deliver those terminal writes in order before returning.
+    let _ = muted_stderr.inner.flush();
     code
 }
 
@@ -1178,5 +1194,112 @@ mod tests {
         );
         let errors = String::from_utf8_lossy(&stderr);
         assert!(errors.contains("flush failed"), "stderr: {errors}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn buffered_stderr_receives_the_stdout_flush_failure_diagnostic_before_return() {
+        let (seen_tx, _seen_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let factory = gated_factory(
+            Arc::new(Mutex::new(Some(seen_tx))),
+            Arc::new(Mutex::new(Some(release_rx))),
+        );
+        let _ = release_tx.send(());
+        let dir = tempfile::TempDir::new().expect("data directory");
+        let mut cli = handshake_cli();
+        cli.data_dir = Some(dir.path().to_path_buf());
+        let mut stdout = FlushFailingWriter {
+            written: Vec::new(),
+        };
+        // A retained buffered writer holds the diagnostic in its own buffer
+        // until flushed; inspecting the inner Vec via get_ref observes what
+        // was delivered before return without flushing or dropping it.
+        let mut stderr = std::io::BufWriter::new(Vec::new());
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(10),
+            super::run_with_streams_impl(
+                cli,
+                factory,
+                &mut stdout,
+                &mut stderr,
+                crate::confirmation::no_confirmation(),
+                None,
+            ),
+        )
+        .await
+        .expect("handshake completes");
+
+        assert_eq!(code, 1);
+        let delivered = String::from_utf8_lossy(stderr.get_ref()).into_owned();
+        assert!(
+            delivered.contains("flush failed"),
+            "buffered stderr had not received the diagnostic before return: {delivered:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quiet_replay_to_a_buffered_stderr_is_flushed_before_return() {
+        let factory: SpawnTransport =
+            Box::new(|| Box::pin(async { Err(zxcp_bridge::BridgeError::JarNotEmbedded) }));
+        let dir = tempfile::TempDir::new().expect("data directory");
+        let mut cli = handshake_cli();
+        cli.data_dir = Some(dir.path().to_path_buf());
+        cli.quiet = true;
+        let mut stdout = Vec::new();
+        let mut stderr = std::io::BufWriter::new(Vec::new());
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(10),
+            super::run_with_streams_impl(
+                cli,
+                factory,
+                &mut stdout,
+                &mut stderr,
+                crate::confirmation::no_confirmation(),
+                None,
+            ),
+        )
+        .await
+        .expect("handshake attempt completes");
+
+        assert_eq!(code, zxcp_core::EXIT_BRIDGE_UNAVAILABLE);
+        let delivered = String::from_utf8_lossy(stderr.get_ref()).into_owned();
+        assert!(
+            delivered.contains("not embedded"),
+            "quiet replay had not reached the buffered stderr before return: {delivered:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_data_dir_failure_is_flushed_to_retained_writers_before_return() {
+        let factory: SpawnTransport =
+            Box::new(|| Box::pin(async { Err(zxcp_bridge::BridgeError::JarNotEmbedded) }));
+        let mut cli = handshake_cli();
+        cli.data_dir = Some(std::path::PathBuf::from(""));
+        cli.json = true;
+        let mut stdout = std::io::BufWriter::new(Vec::new());
+        let mut stderr = std::io::BufWriter::new(Vec::new());
+
+        let code = tokio::time::timeout(
+            Duration::from_secs(10),
+            super::run_with_streams_impl(
+                cli,
+                factory,
+                &mut stdout,
+                &mut stderr,
+                crate::confirmation::no_confirmation(),
+                None,
+            ),
+        )
+        .await
+        .expect("data-dir failure returns");
+
+        assert_eq!(code, zxcp_core::EXIT_USAGE);
+        let delivered = String::from_utf8_lossy(stdout.get_ref()).into_owned();
+        assert!(
+            delivered.contains("\"usage\""),
+            "usage result had not reached the buffered stdout before return: {delivered:?}"
+        );
     }
 }

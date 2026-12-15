@@ -15,7 +15,10 @@ use std::{
 
 use tokio::{io::AsyncReadExt, process::Command};
 
-use crate::{jre::managed_java_path, process::kill_tree};
+use crate::{
+    jre::managed_java_path,
+    process::{ChildGroupGuard, kill_tree},
+};
 
 /// The lowest Java version the CLI can use.
 pub(crate) const MIN_JAVA_MAJOR: u32 = 21;
@@ -178,6 +181,14 @@ impl VersionProbe for CommandProbe {
                 path: probe_path.clone(),
                 message: error.to_string(),
             })?;
+        // Registered for the whole probe so an interrupted CLI can kill
+        // this child's whole group (see terminate_child_groups). On the
+        // success path the guard drops right after the child is waited on
+        // and reaped (below). On the error and timeout paths it drops at
+        // scope exit, just after `kill_tree` has signalled the group and
+        // just before the still-unwaited child handle drops (kill-on-drop);
+        // an unwaited child keeps its pid from being reused either way.
+        let _child_group = child.id().map(ChildGroupGuard::new);
         let Some(stdout) = child.stdout.take() else {
             kill_tree(&mut child).await;
             return Err(JavaError::ProbeFailed {
@@ -208,7 +219,10 @@ impl VersionProbe for CommandProbe {
             Ok::<_, JavaError>((status, out, err))
         };
         let (status, stdout, stderr) = match tokio::time::timeout(self.timeout, run).await {
-            Ok(Ok(result)) => result,
+            Ok(Ok(result)) => {
+                drop(_child_group);
+                result
+            }
             Ok(Err(error)) => {
                 // The probe is abandoning a child that may still be
                 // running under a wrapper; kill the tree, not only the
@@ -380,6 +394,23 @@ pub async fn resolve_java(
     sources: &JavaSources,
     probe: &impl VersionProbe,
 ) -> Result<PathBuf, JavaError> {
+    Ok(resolve_java_candidate(sources, probe).await?.path)
+}
+
+/// Returns the first candidate that reports Java 21 or newer, with its source.
+///
+/// Selection and rejection follow [`resolve_java`]; callers that spawn the
+/// executable use the kind to tell a managed runtime, which a reinstall can
+/// retire and replace, from an explicit choice the user made.
+///
+/// # Errors
+///
+/// Returns [`JavaError`] for the first explicit candidate that fails, or
+/// when no candidate passes the version check.
+pub async fn resolve_java_candidate(
+    sources: &JavaSources,
+    probe: &impl VersionProbe,
+) -> Result<JavaCandidate, JavaError> {
     let mut rejections = Vec::new();
     for candidate in &sources.candidates {
         let explicit = matches!(
@@ -416,7 +447,7 @@ pub async fn resolve_java(
             }
         };
         if major >= MIN_JAVA_MAJOR {
-            return Ok(candidate.path.clone());
+            return Ok(candidate.clone());
         }
         let rejection = JavaError::Unsupported {
             path: candidate.path.clone(),

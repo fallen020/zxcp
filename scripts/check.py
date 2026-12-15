@@ -24,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import textwrap
@@ -766,17 +767,37 @@ def _working_tree_paths(root: Path) -> set[str]:
 
 
 def _file_fingerprint(path: Path) -> str | None:
-    """Return a hash of the file bytes, or ``None`` when unreadable.
+    """Return a type-based fingerprint of ``path``.
+
+    Regular files fingerprint their bytes and symlinks their target
+    text, each under its own domain prefix so file bytes cannot
+    collide with a symlink fingerprint, so a link to a device file
+    cannot hang the gate by being read as a regular file. Other
+    types are skipped.
 
     Args:
-        path: File to hash.
+        path: File to fingerprint.
 
     Returns:
-        Hex content hash, or ``None`` when the file cannot be read.
+        Hex fingerprint, or ``None`` when unreadable or skipped.
     """
-    digest = hashlib.sha256()
     try:
-        with path.open("rb") as stream:
+        mode = path.lstat().st_mode
+    except OSError:
+        return None
+    if stat.S_ISLNK(mode):
+        try:
+            return hashlib.sha256(b"symlink\0" + os.fsencode(os.readlink(path))).hexdigest()
+        except OSError:
+            return None
+    if not stat.S_ISREG(mode):
+        return None
+    digest = hashlib.sha256(b"file\0")
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        with open(os.open(path, flags), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return None
             for chunk in iter(lambda: stream.read(65536), b""):
                 digest.update(chunk)
     except OSError:
@@ -831,7 +852,7 @@ def probe_tool_version(name: str) -> str | None:
     """Probe one tool's version output.
 
     Java is probed at the executable ``JAVA_HOME`` selects, matching
-    build-bridge; other tools resolve through ``PATH``.
+    the Gradle wrappers; other tools resolve through ``PATH``.
 
     Args:
         name: Tool executable name to look up.
@@ -842,12 +863,14 @@ def probe_tool_version(name: str) -> str | None:
         A failed ``uv`` probe returns ``None`` instead of its path.
     """
     if name == "java":
-        java_home = os.environ.get("JAVA_HOME", "").strip()
-        if java_home:
-            exe_name = "java.exe" if zxcp_ci.is_windows() else "java"
-            path: str | None = str(Path(java_home) / "bin" / exe_name)
-        else:
+        java_home = zxcp_ci.java_home_from_env()
+        if java_home is None:
             path = shutil.which("java")
+        elif not java_home:
+            return None
+        else:
+            exe_name = "java.exe" if zxcp_ci.is_windows() else "java"
+            path = str(Path(java_home) / "bin" / exe_name)
     else:
         path = shutil.which(name)
     if path is None:

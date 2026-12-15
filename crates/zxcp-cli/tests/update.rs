@@ -28,7 +28,7 @@ use tokio::{
     sync::oneshot,
     task::JoinHandle,
 };
-use zxcp_bridge::{BoxedTransport, SpawnTransport};
+use zxcp_bridge::{BoxedTransport, BridgeError, SpawnTransport};
 use zxcp_cli::{
     Cli, Command, Confirmation, ExtCommand, RepoCommand, no_confirmation, run_with_streams,
 };
@@ -441,6 +441,10 @@ fn disconnecting_on_verify() -> SpawnTransport {
         });
         Box::pin(async move { Ok(Box::new(client_side) as BoxedTransport) })
     })
+}
+
+fn failing_factory() -> SpawnTransport {
+    Box::new(|| Box::pin(async { Err(BridgeError::JarNotEmbedded) }))
 }
 
 fn parse_json(stdout: &str) -> Value {
@@ -1174,6 +1178,264 @@ async fn removing_a_repository_keeps_installed_extensions_after_confirmation() {
         .expect("installed row survives");
     assert_eq!(installed.signer_fingerprint, FINGERPRINT);
     assert!(jar.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removal_rechecks_the_installed_count_before_reporting_it() {
+    let dir = test_dir("remove-recount");
+    let jar = dir.path().join("extensions/alpha.jar");
+    fs::create_dir_all(jar.parent().expect("artifact directory")).expect("create directory");
+    fs::write(&jar, b"artifact").expect("write artifact");
+    let beta_jar = dir.path().join("extensions/beta.jar");
+    fs::write(&beta_jar, b"artifact").expect("write second artifact");
+    let url = "http://127.0.0.1:1/index.pb";
+    {
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .add_repository_with_extensions(
+                &repository(url),
+                &[],
+                &[extension(
+                    "dev.example.alpha",
+                    1,
+                    "1.6",
+                    Some("http://files.test/a.jar"),
+                )],
+            )
+            .expect("seed repository");
+        store
+            .insert_installed(&InstalledExtension {
+                package: "dev.example.alpha".to_owned(),
+                version_code: 1,
+                version_name: "1.6.1".to_owned(),
+                jar_path: jar.to_string_lossy().into_owned(),
+                signer_fingerprint: FINGERPRINT.to_owned(),
+                extension_lib: "1.6".to_owned(),
+                origin_index_url: Some(url.to_owned()),
+            })
+            .expect("seed installed extension");
+    }
+
+    // The first prompt runs after inspection; answering it installs a second
+    // extension from the same repository before the delete runs.
+    let database = dir.path().join("zxcp.sqlite3");
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&prompts);
+    let confirmation: Confirmation = Box::new(move |prompt| {
+        let mut seen = seen.lock().expect("prompt log");
+        seen.push(prompt.to_owned());
+        if seen.len() == 1 {
+            let store = Store::open(&database).expect("open database during prompt");
+            store
+                .insert_installed(&InstalledExtension {
+                    package: "dev.example.beta".to_owned(),
+                    version_code: 1,
+                    version_name: "1.6.1".to_owned(),
+                    jar_path: beta_jar.to_string_lossy().into_owned(),
+                    signer_fingerprint: FINGERPRINT.to_owned(),
+                    extension_lib: "1.6".to_owned(),
+                    origin_index_url: Some(url.to_owned()),
+                })
+                .expect("install second extension during prompt");
+        }
+        true
+    });
+
+    let (code, stdout, stderr) = dispatch(
+        repo_remove(dir.path(), "Comic Repository", true, false),
+        confirmation,
+    )
+    .await;
+
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let seen = prompts.lock().expect("prompt log");
+    assert_eq!(seen.len(), 2, "prompts: {seen:?}");
+    assert!(seen[0].contains("has 1 installed extension"), "{seen:?}");
+    assert!(seen[1].contains("has 2 installed extension"), "{seen:?}");
+    let data = parse_json(&stdout);
+    assert_eq!(data["keptInstalledExtensions"], 2);
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    assert_eq!(store.list_repositories().expect("list").len(), 0);
+    assert!(
+        store
+            .find_installed("dev.example.beta")
+            .expect("find installed")
+            .is_some()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn declining_the_rechecked_count_keeps_the_repository() {
+    let dir = test_dir("remove-decline-recount");
+    let jar = dir.path().join("extensions/alpha.jar");
+    fs::create_dir_all(jar.parent().expect("artifact directory")).expect("create directory");
+    fs::write(&jar, b"artifact").expect("write artifact");
+    let beta_jar = dir.path().join("extensions/beta.jar");
+    fs::write(&beta_jar, b"artifact").expect("write second artifact");
+    let url = "http://127.0.0.1:1/index.pb";
+    {
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .add_repository_with_extensions(
+                &repository(url),
+                &[],
+                &[extension(
+                    "dev.example.alpha",
+                    1,
+                    "1.6",
+                    Some("http://files.test/a.jar"),
+                )],
+            )
+            .expect("seed repository");
+        store
+            .insert_installed(&InstalledExtension {
+                package: "dev.example.alpha".to_owned(),
+                version_code: 1,
+                version_name: "1.6.1".to_owned(),
+                jar_path: jar.to_string_lossy().into_owned(),
+                signer_fingerprint: FINGERPRINT.to_owned(),
+                extension_lib: "1.6".to_owned(),
+                origin_index_url: Some(url.to_owned()),
+            })
+            .expect("seed installed extension");
+    }
+
+    // Answering the first prompt installs a second extension from the same
+    // repository; the re-prompt showing the fresh count is declined.
+    let database = dir.path().join("zxcp.sqlite3");
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&prompts);
+    let confirmation: Confirmation = Box::new(move |prompt| {
+        let mut seen = seen.lock().expect("prompt log");
+        seen.push(prompt.to_owned());
+        if seen.len() == 1 {
+            let store = Store::open(&database).expect("open database during prompt");
+            store
+                .insert_installed(&InstalledExtension {
+                    package: "dev.example.beta".to_owned(),
+                    version_code: 1,
+                    version_name: "1.6.1".to_owned(),
+                    jar_path: beta_jar.to_string_lossy().into_owned(),
+                    signer_fingerprint: FINGERPRINT.to_owned(),
+                    extension_lib: "1.6".to_owned(),
+                    origin_index_url: Some(url.to_owned()),
+                })
+                .expect("install second extension during prompt");
+            true
+        } else {
+            false
+        }
+    });
+
+    let (code, stdout, stderr) = dispatch(
+        repo_remove(dir.path(), "Comic Repository", true, false),
+        confirmation,
+    )
+    .await;
+
+    assert_eq!(code, EXIT_TRUST_CONFIRMATION_REQUIRED, "stderr: {stderr}");
+    let seen = prompts.lock().expect("prompt log");
+    assert_eq!(seen.len(), 2, "prompts: {seen:?}");
+    assert!(seen[0].contains("has 1 installed extension"), "{seen:?}");
+    assert!(seen[1].contains("has 2 installed extension"), "{seen:?}");
+    let error = parse_json(&stdout);
+    assert_eq!(error["ok"], false);
+    assert_eq!(error["code"], "confirmation_required");
+    assert_eq!(error["details"]["installedExtensions"], 2);
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    assert_eq!(store.list_repositories().expect("list").len(), 1);
+    assert!(
+        store
+            .find_installed("dev.example.alpha")
+            .expect("find installed")
+            .is_some()
+    );
+    assert!(
+        store
+            .find_installed("dev.example.beta")
+            .expect("find installed")
+            .is_some()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removal_proceeds_when_the_installed_count_drops_after_confirmation() {
+    let dir = test_dir("remove-count-drops");
+    let jar = dir.path().join("extensions/alpha.jar");
+    fs::create_dir_all(jar.parent().expect("artifact directory")).expect("create directory");
+    fs::write(&jar, b"artifact").expect("write artifact");
+    let beta_jar = dir.path().join("extensions/beta.jar");
+    fs::write(&beta_jar, b"artifact").expect("write second artifact");
+    let url = "http://127.0.0.1:1/index.pb";
+    {
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .add_repository_with_extensions(
+                &repository(url),
+                &[],
+                &[extension(
+                    "dev.example.alpha",
+                    1,
+                    "1.6",
+                    Some("http://files.test/a.jar"),
+                )],
+            )
+            .expect("seed repository");
+        for (package, path) in [("dev.example.alpha", &jar), ("dev.example.beta", &beta_jar)] {
+            store
+                .insert_installed(&InstalledExtension {
+                    package: package.to_owned(),
+                    version_code: 1,
+                    version_name: "1.6.1".to_owned(),
+                    jar_path: path.to_string_lossy().into_owned(),
+                    signer_fingerprint: FINGERPRINT.to_owned(),
+                    extension_lib: "1.6".to_owned(),
+                    origin_index_url: Some(url.to_owned()),
+                })
+                .expect("seed installed extension");
+        }
+    }
+
+    // Answering the prompt at two installed extensions removes one of them
+    // before the delete runs; removal proceeds and reports the fresh count.
+    let database = dir.path().join("zxcp.sqlite3");
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&prompts);
+    let confirmation: Confirmation = Box::new(move |prompt| {
+        seen.lock().expect("prompt log").push(prompt.to_owned());
+        let store = Store::open(&database).expect("open database during prompt");
+        store
+            .remove_installed("dev.example.beta")
+            .expect("remove installed extension during prompt");
+        true
+    });
+
+    let (code, stdout, stderr) = dispatch(
+        repo_remove(dir.path(), "Comic Repository", true, false),
+        confirmation,
+    )
+    .await;
+
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let seen = prompts.lock().expect("prompt log");
+    assert_eq!(seen.len(), 1, "prompts: {seen:?}");
+    assert!(seen[0].contains("has 2 installed extension"), "{seen:?}");
+    let data = parse_json(&stdout);
+    assert_eq!(data["keptInstalledExtensions"], 1);
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    assert_eq!(store.list_repositories().expect("list").len(), 0);
+    assert!(
+        store
+            .find_installed("dev.example.alpha")
+            .expect("find installed")
+            .is_some()
+    );
+    assert!(
+        store
+            .find_installed("dev.example.beta")
+            .expect("find installed")
+            .is_none()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1921,6 +2183,127 @@ async fn updating_all_records_an_ambiguous_package_and_updates_the_rest() {
         installed_row(dir.path(), "dev.example.beta").version_code,
         106_002
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_connect_failure_after_preparation_keeps_recorded_package_outcomes() {
+    let dir = test_dir("all-ambiguous-connect-failure");
+    let (url, server) = serve_artifact(b"new artifact".to_vec()).await;
+    {
+        let mut store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        let mut second = repository("http://127.0.0.1:2/index.pb");
+        second.name = "Second Repository".to_owned();
+        store
+            .add_repository_with_extensions(
+                &repository("http://127.0.0.1:1/index.pb"),
+                &[],
+                &[
+                    extension("dev.example.alpha", 106_002, "1.6", Some(&url)),
+                    extension("dev.example.beta", 106_002, "1.6", Some(&url)),
+                    extension("dev.example.gamma", 106_002, "1.6", Some(&url)),
+                ],
+            )
+            .expect("seed first repository");
+        store
+            .add_repository_with_extensions(
+                &second,
+                &[],
+                &[extension("dev.example.alpha", 106_002, "1.6", Some(&url))],
+            )
+            .expect("seed second repository");
+    }
+    let alpha_jar = dir.path().join("extensions/alpha.jar");
+    let beta_jar = dir.path().join("extensions/beta.jar");
+    seed_installed(dir.path(), "dev.example.alpha", 106_001, "1.6", &alpha_jar);
+    seed_installed(dir.path(), "dev.example.beta", 106_001, "1.6", &beta_jar);
+    let gamma_jar = dir.path().join("extensions/gamma.jar");
+    seed_installed(dir.path(), "dev.example.gamma", 106_002, "1.6", &gamma_jar);
+
+    // dev.example.alpha is recorded as ambiguous and dev.example.gamma as
+    // already at the published version during preparation, while
+    // dev.example.beta is prepared; the bridge connection then fails. The
+    // recorded outcomes must survive alongside the bridge error, and beta's
+    // pending install must be discarded.
+    let (code, stdout, stderr) = dispatch_with(
+        ext_update(dir.path(), None, true, true, false),
+        failing_factory(),
+        no_confirmation(),
+    )
+    .await;
+
+    assert_eq!(code, EXIT_BRIDGE_UNAVAILABLE, "stderr: {stderr}");
+    let data = parse_json(&stdout);
+    assert_eq!(data["code"], "bridge_unavailable");
+    let bridge_message = data["message"].as_str().expect("bridge message");
+    assert!(
+        bridge_message.contains("not embedded"),
+        "message: {bridge_message}"
+    );
+    let results = data["details"]["results"].as_array().expect("results");
+    assert_eq!(results.len(), 2, "results: {results:?}");
+    assert_eq!(results[0]["package"], "dev.example.alpha");
+    assert_eq!(results[0]["ok"], false);
+    let message = results[0]["message"].as_str().expect("ambiguous message");
+    assert!(
+        message.contains("multiple repositories"),
+        "message: {message}"
+    );
+    assert_eq!(results[1]["package"], "dev.example.gamma");
+    assert_eq!(results[1]["ok"], false);
+    let message = results[1]["message"].as_str().expect("no-newer message");
+    assert!(message.contains("no newer version"), "message: {message}");
+    assert!(stderr.contains("dev.example.alpha"), "stderr: {stderr}");
+    assert!(stderr.contains("multiple repositories"), "stderr: {stderr}");
+    assert!(stderr.contains("dev.example.gamma"), "stderr: {stderr}");
+    assert!(stderr.contains("no newer version"), "stderr: {stderr}");
+    assert_eq!(
+        installed_row(dir.path(), "dev.example.alpha").version_code,
+        106_001
+    );
+    assert_eq!(
+        installed_row(dir.path(), "dev.example.beta").version_code,
+        106_001
+    );
+    assert_eq!(
+        installed_row(dir.path(), "dev.example.gamma").version_code,
+        106_002
+    );
+    let staging = dir.path().join("extensions/staging");
+    let staging_empty = !staging.exists()
+        || fs::read_dir(&staging)
+            .expect("read staging")
+            .next()
+            .is_none();
+    assert!(staging_empty, "prepared update left staging bytes behind");
+
+    // The same failure in human mode keeps the recorded outcome and the
+    // bridge error on stderr.
+    let (code, stdout, stderr) = dispatch_with(
+        ext_update(dir.path(), None, true, false, false),
+        failing_factory(),
+        no_confirmation(),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, EXIT_BRIDGE_UNAVAILABLE, "stderr: {stderr}");
+    assert!(stdout.is_empty(), "stdout: {stdout}");
+    assert!(stderr.contains("dev.example.alpha"), "stderr: {stderr}");
+    assert!(stderr.contains("multiple repositories"), "stderr: {stderr}");
+    assert!(stderr.contains("not embedded"), "stderr: {stderr}");
+    let outcome_at = stderr.find("dev.example.alpha").expect("outcome line");
+    let bridge_at = stderr.find("not embedded").expect("bridge line");
+    assert!(
+        outcome_at < bridge_at,
+        "recorded outcome must precede the bridge message: {stderr}"
+    );
+    let staging = dir.path().join("extensions/staging");
+    let staging_empty = !staging.exists()
+        || fs::read_dir(&staging)
+            .expect("read staging")
+            .next()
+            .is_none();
+    assert!(staging_empty, "prepared update left staging bytes behind");
 }
 
 #[tokio::test(flavor = "multi_thread")]

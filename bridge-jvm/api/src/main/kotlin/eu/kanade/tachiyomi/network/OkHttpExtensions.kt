@@ -26,9 +26,13 @@ fun Call.asObservable(): Observable<Response> =
             }
             try {
                 val response = call.execute()
-                delivered.set(true)
                 if (!cancelled.get()) {
+                    // A directly attached synchronous operator (such as parsing in
+                    // HttpSource's map) runs inside onNext, so delivery is complete
+                    // only once that call returns. Chains that defer work to another
+                    // thread (such as observeOn) are outside this guarantee.
                     emitter.onNext(response)
+                    delivered.set(true)
                     emitter.onCompleted()
                 } else {
                     response.close()

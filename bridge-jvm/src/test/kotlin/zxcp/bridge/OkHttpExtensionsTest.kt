@@ -84,6 +84,35 @@ class OkHttpExtensionsTest {
     }
 
     @Test
+    fun `cancellation during synchronous downstream parse still cancels the call`() {
+        val fakeCall = FakeCall(blocking = false)
+        val parseEntered = CountDownLatch(1)
+        val parseRelease = CountDownLatch(1)
+        val parseFinished = CountDownLatch(1)
+
+        val subscription =
+            fakeCall
+                .asObservable()
+                .map { response ->
+                    parseEntered.countDown()
+                    try {
+                        parseRelease.await(5, TimeUnit.SECONDS)
+                        response.body.string()
+                    } finally {
+                        parseFinished.countDown()
+                    }
+                }.subscribeOn(Schedulers.newThread())
+                .subscribe({}, {}, {})
+
+        assertTrue(parseEntered.await(5, TimeUnit.SECONDS), "parsing did not start")
+        subscription.unsubscribe()
+        parseRelease.countDown()
+        assertTrue(parseFinished.await(5, TimeUnit.SECONDS), "parsing did not finish")
+
+        assertTrue(fakeCall.isCanceled(), "the call was not cancelled during parsing")
+    }
+
+    @Test
     fun `response is closed when cancellation prevents resumed delivery`() {
         val harness = AwaitHarness()
 

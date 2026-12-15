@@ -50,6 +50,15 @@ class ImageHeadersTest {
     }
 
     @Test
+    fun `a throwing image request yields no page headers`() {
+        val page = Page(0, "https://example.invalid/1.png", "https://cdn.other.test/1.png", null)
+
+        val headers = dispatcher.pageHeaders(ThrowingImageSource(), page)
+
+        assertEquals(emptyMap(), headers)
+    }
+
+    @Test
     fun `source headers initialise inside the source preference namespace`() =
         runBlocking {
             val directory = Files.createTempDirectory("zxcp-headers-init-").toFile()
@@ -170,6 +179,37 @@ private class HeaderSource : HttpSource() {
             .addHeader("X-Multi", "first")
             .addHeader("X-Multi", "second")
             .build()
+
+    override suspend fun getPopularManga(page: Int): MangasPage = unsupported()
+
+    override suspend fun getLatestUpdates(page: Int): MangasPage = unsupported()
+
+    override suspend fun getSearchManga(
+        page: Int,
+        query: String,
+        filters: FilterList,
+    ): MangasPage = unsupported()
+
+    override suspend fun getMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate = unsupported()
+
+    override suspend fun getPageList(chapter: SChapter): List<Page> = unsupported()
+
+    private fun unsupported(): Nothing = throw UnsupportedOperationException("test double")
+}
+
+private class ThrowingImageSource : HttpSource() {
+    override val name: String = "Throwing Image Source"
+    override val lang: String = "en"
+    override val baseUrl: String = "https://example.invalid"
+
+    override fun headersBuilder(): Headers.Builder = super.headersBuilder().add("Authorization", "Bearer chapter-token")
+
+    override fun imageRequest(page: Page): Request = throw IllegalArgumentException("no image request")
 
     override suspend fun getPopularManga(page: Int): MangasPage = unsupported()
 

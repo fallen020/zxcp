@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1047,7 +1048,7 @@ class DoctorAccuracyTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "POSIX shell script fixture")
     def test_probe_honors_java_home(self) -> None:
-        """probe_tool_version("java") uses JAVA_HOME like build-bridge."""
+        """probe_tool_version("java") uses JAVA_HOME like the Gradle wrapper."""
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             java = home / "bin" / "java"
@@ -1057,6 +1058,45 @@ class DoctorAccuracyTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"JAVA_HOME": str(home)}):
                 probed = check.probe_tool_version("java")
         self.assertIn("17.0.9", probed or "")
+
+    def test_probe_windows_quoted_java_home_uses_unquoted_path(self) -> None:
+        """probe_tool_version strips quotes from JAVA_HOME on Windows."""
+        calls: list[list[str]] = []
+
+        def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            """Record the probe argv and report a Java 21 version."""
+            calls.append(list(command))
+            return completed(command, stdout='openjdk version "21.0.5" 2025-10-21\n')
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "jdk"
+            with (
+                mock.patch.object(check.zxcp_ci, "is_windows", return_value=True),
+                mock.patch.dict(os.environ, {"JAVA_HOME": f'"{home}"'}),
+                mock.patch.object(subprocess, "run", side_effect=run),
+            ):
+                probed = check.probe_tool_version("java")
+        self.assertIn("21.0.5", probed or "")
+        self.assertEqual(calls, [[str(home / "bin" / "java.exe"), "-version"]])
+
+    def test_probe_windows_empty_java_home_does_not_fall_back_to_path(self) -> None:
+        """A set-but-empty JAVA_HOME probes nothing on Windows, never PATH java."""
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "jdk"
+            for value in ("", '""', '"'):
+                with (
+                    self.subTest(value=value),
+                    mock.patch.object(check.zxcp_ci, "is_windows", return_value=True),
+                    mock.patch.dict(os.environ, {"JAVA_HOME": value}),
+                    mock.patch.object(
+                        check.shutil, "which", return_value=str(home / "bin" / "java.exe")
+                    ) as which,
+                    mock.patch.object(subprocess, "run") as run,
+                ):
+                    probed = check.probe_tool_version("java")
+                self.assertIsNone(probed)
+                which.assert_not_called()
+                run.assert_not_called()
 
     @unittest.skipIf(os.name == "nt", "POSIX shell script fixture")
     def test_uv_probe_exit_status_decides_installed(self) -> None:
@@ -1100,6 +1140,113 @@ class DoctorAccuracyTests(unittest.TestCase):
         self.assertEqual(result, 3)
         self.assertIn("doctor", payload)
         self.assertEqual(payload["doctor"][0]["tool"], "git")
+
+
+class FingerprintTests(unittest.TestCase):
+    """Check fingerprints are by file type and never follow links."""
+
+    def _fingerprint(self, path: Path) -> str | None:
+        """Return a fingerprint, failing if it does not return promptly.
+
+        Args:
+            path: Path to fingerprint.
+
+        Returns:
+            The fingerprint of path.
+        """
+        results: list[object] = []
+
+        def run() -> None:
+            """Compute the fingerprint on a guarded thread."""
+            try:
+                results.append(check._file_fingerprint(path))
+            except BaseException as error:  # noqa: BLE001 - re-raised below
+                results.append(error)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive(), f"fingerprinting {path} did not return promptly")
+        result = results[0]
+        if isinstance(result, BaseException):
+            raise result
+        return result  # type: ignore[return-value]  # exceptions re-raised above
+
+    def _make_symlink(self, link: Path, target: str) -> None:
+        """Create a symlink, skipping when the platform refuses.
+
+        Args:
+            link: Link path to create.
+            target: Link target text.
+        """
+        try:
+            link.symlink_to(target)
+        except OSError as error:
+            self.skipTest(f"symlink creation unavailable on this platform: {error}")
+
+    def test_symlink_to_device_file_fingerprints_link_text(self) -> None:
+        """A link to a device file fingerprints its text without reading it."""
+        target = "/dev/zero" if Path("/dev/zero").exists() else "missing-target"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._make_symlink(root / "zero-a", target)
+            self._make_symlink(root / "zero-b", target)
+            self._make_symlink(root / "other", "some-other-target")
+            (root / "regular").write_text(target, encoding="utf-8")
+            fingerprint = self._fingerprint(root / "zero-a")
+            self.assertIsNotNone(fingerprint)
+            self.assertEqual(fingerprint, self._fingerprint(root / "zero-b"))
+            self.assertNotEqual(fingerprint, self._fingerprint(root / "other"))
+            self.assertNotEqual(fingerprint, self._fingerprint(root / "regular"))
+
+    def test_regular_file_fingerprint_tracks_content(self) -> None:
+        """Regular files fingerprint by content; missing files give None."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "a.txt").write_text("same\n", encoding="utf-8")
+            (root / "b.txt").write_text("same\n", encoding="utf-8")
+            (root / "c.txt").write_text("different\n", encoding="utf-8")
+            self.assertEqual(self._fingerprint(root / "a.txt"), self._fingerprint(root / "b.txt"))
+            self.assertNotEqual(
+                self._fingerprint(root / "a.txt"), self._fingerprint(root / "c.txt")
+            )
+            self.assertIsNone(self._fingerprint(root / "missing.txt"))
+            self.assertIsNone(self._fingerprint(root))
+
+    def test_non_regular_file_is_skipped(self) -> None:
+        """A FIFO is skipped by type instead of blocking on read."""
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("mkfifo unavailable on this platform")
+        with tempfile.TemporaryDirectory() as directory:
+            fifo = Path(directory) / "pipe"
+            os.mkfifo(fifo)
+            self.assertIsNone(self._fingerprint(fifo))
+
+    def test_fixed_files_detects_link_retarget(self) -> None:
+        """Post-run fingerprints see a retargeted link as a changed file."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._make_symlink(root / "link", "first-target")
+            before = {"link": self._fingerprint(root / "link")}
+            with mock.patch.object(check, "_working_tree_paths", return_value={"link"}):
+                self.assertEqual(check._fixed_files(root, before), [])
+                (root / "link").unlink()
+                self._make_symlink(root / "link", "second-target")
+                self.assertEqual(check._fixed_files(root, before), ["link"])
+
+    def test_regular_file_cannot_mimic_symlink_fingerprint(self) -> None:
+        """A file swapped for a link to its prefixed bytes is a changed file."""
+        target = "some-target"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "swap").write_bytes(b"symlink\0" + target.encode("utf-8"))
+            self._make_symlink(root / "link", target)
+            self.assertNotEqual(self._fingerprint(root / "swap"), self._fingerprint(root / "link"))
+            before = {"swap": self._fingerprint(root / "swap")}
+            (root / "swap").unlink()
+            self._make_symlink(root / "swap", target)
+            with mock.patch.object(check, "_working_tree_paths", return_value={"swap"}):
+                self.assertEqual(check._fixed_files(root, before), ["swap"])
 
 
 class FixReportingMainTests(unittest.TestCase):

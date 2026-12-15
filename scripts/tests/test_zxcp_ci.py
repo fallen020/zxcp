@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from typing import Self
 from unittest import mock
 
 import zxcp_ci
@@ -89,6 +90,129 @@ class FakeChildProcess:
     def kill(self) -> None:
         """Mark the fake child killed."""
         self.returncode = -9
+
+
+class BlockedStream:
+    """Binary stream whose reads block until the test pushes a chunk."""
+
+    def __init__(self) -> None:
+        """Create a stream with no chunks available."""
+        self._condition = threading.Condition()
+        self._chunks: list[bytes] = []
+        self._closed = False
+        self._reads = 0
+        self.second_read = threading.Event()
+
+    def read1(self, size: int = -1) -> bytes:
+        """Return the next pushed chunk, blocking while none is available.
+
+        Args:
+            size: Ignored; pushed chunks are returned whole.
+
+        Returns:
+            The next chunk, or ``b""`` once closed and drained.
+        """
+        with self._condition:
+            self._reads += 1
+            if self._reads >= 2:
+                self.second_read.set()
+            while not self._chunks and not self._closed:
+                self._condition.wait()
+            if self._chunks:
+                return self._chunks.pop(0)
+            return b""
+
+    def read(self, size: int = -1) -> bytes:
+        """Return the next pushed chunk, like ``read1``.
+
+        Args:
+            size: Ignored; pushed chunks are returned whole.
+
+        Returns:
+            The next chunk, or ``b""`` once closed and drained.
+        """
+        return self.read1(size)
+
+    def push(self, chunk: bytes) -> None:
+        """Make one chunk available to the reader.
+
+        Args:
+            chunk: Bytes the next read returns.
+        """
+        with self._condition:
+            self._chunks.append(chunk)
+            self._condition.notify_all()
+
+    def close(self) -> None:
+        """End the stream once pushed chunks are drained."""
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+
+
+class SignallingLock:
+    """Lock wrapper signalling when a thread tries to acquire the real lock."""
+
+    def __init__(self, lock: threading.Lock) -> None:
+        """Wrap ``lock``, signalling acquisition attempts.
+
+        Args:
+            lock: Real lock to acquire on entry.
+        """
+        self._lock = lock
+        self.attempted = threading.Event()
+
+    def __enter__(self) -> Self:
+        """Signal the attempt, then acquire the real lock.
+
+        Returns:
+            This wrapper.
+        """
+        self.attempted.set()
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        """Release the real lock."""
+        self._lock.release()
+
+
+class BlockingRunner:
+    """Fake runner whose step blocks until released or killed."""
+
+    def __init__(self) -> None:
+        """Create a runner with no step started and nothing released."""
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.killed = False
+
+    def run(
+        self,
+        step: Step,
+        *,
+        fix: bool = False,
+        timeout: float | None = None,
+        on_tick: object = None,
+    ) -> StepResult:
+        """Block until released, then report a pass.
+
+        Args:
+            step: Step to run.
+            fix: Ignored.
+            timeout: Ignored.
+            on_tick: Ignored.
+
+        Returns:
+            A passing result for the step.
+        """
+        self.started.set()
+        self.release.wait(timeout=30)
+        return StepResult(step=step, status="pass", exit_code=0, seconds=0.0, output="")
+
+    def kill_active(self) -> None:
+        """Record the kill and release the blocked step."""
+        self.killed = True
+        self.release.set()
 
 
 def make_step(step_id: str = "a:b", **kwargs: object) -> Step:
@@ -376,6 +500,57 @@ class ParallelTests(unittest.TestCase):
         if not zxcp_ci.is_windows():
             self.assertEqual(result.exit_code, -9)
 
+    def test_interrupt_during_lane_submission_kills_active_lane(self) -> None:
+        """Ctrl-C while submitting cancels the lane already running."""
+        steps = [make_step("a:x"), make_step("b:y")]
+        runner = BlockingRunner()
+        filled: list[zxcp_ci.StepResult | None] = [None, None]
+        captured: list[BaseException] = []
+        real_submit = zxcp_ci.ThreadPoolExecutor.submit
+        submissions = 0
+
+        def submit(pool: object, fn: object, /, *args: object, **kwargs: object) -> object:
+            """Submit the first lane, then interrupt the second submission."""
+            nonlocal submissions
+            submissions += 1
+            if submissions > 1:
+                raise KeyboardInterrupt
+            future = real_submit(pool, fn, *args, **kwargs)  # type: ignore[arg-type]  # untyped pool submit
+            if not runner.started.wait(timeout=5):
+                raise AssertionError("first lane never started")
+            return future
+
+        def invoke() -> None:
+            """Run the parallel lanes, capturing whatever escapes."""
+            try:
+                zxcp_ci._run_steps_parallel(
+                    steps,
+                    runner,
+                    keep_going=True,
+                    timeout=None,
+                    log_dir=None,
+                    fix=False,
+                    jobs=2,
+                    before=None,
+                    cancelled=threading.Event(),
+                    filled=filled,
+                )
+            except BaseException as error:  # noqa: BLE001 - asserted below
+                captured.append(error)
+
+        worker = threading.Thread(target=invoke, daemon=True)
+        with mock.patch.object(zxcp_ci.ThreadPoolExecutor, "submit", submit):
+            worker.start()
+            try:
+                worker.join(timeout=10)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(len(captured), 1)
+                self.assertIsInstance(captured[0], KeyboardInterrupt)
+                self.assertTrue(runner.killed)
+            finally:
+                runner.release.set()
+                worker.join(timeout=5)
+
 
 class RunnerRobustnessTests(unittest.TestCase):
     """Check the real subprocess runner against hostile children."""
@@ -649,6 +824,73 @@ class RunnerRobustnessTests(unittest.TestCase):
         self.assertIn("warning: cannot write log for a:b", stderr.getvalue())
 
 
+class TeeStreamTests(unittest.TestCase):
+    """Check verbose teeing stops when the step has finished."""
+
+    def test_tee_stops_writing_after_bounded_join_expires(self) -> None:
+        """Late chunks after join expiry are neither shown nor captured."""
+        stream = BlockedStream()
+        dest = io.StringIO()
+        captured: list[str] = []
+        lock = threading.Lock()
+        stop = threading.Event()
+        thread = threading.Thread(
+            target=zxcp_ci._tee_stream,
+            args=(stream, dest, captured, lock, stop),
+            daemon=True,
+        )
+        thread.start()
+        try:
+            stream.push(b"first")
+            self.assertTrue(stream.second_read.wait(timeout=5))
+            zxcp_ci._join_tee_threads([thread], grace=0.05, stop=stop)
+            self.assertTrue(stop.is_set())
+            self.assertTrue(thread.is_alive())
+            stream.push(b"late")
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(dest.getvalue(), "first")
+            self.assertEqual("".join(captured), "first")
+        finally:
+            stop.set()
+            stream.close()
+            thread.join(timeout=5)
+
+    def test_chunk_waiting_on_capture_lock_at_stop_is_discarded(self) -> None:
+        """A chunk decoded before stop but held on the lock is dropped whole."""
+        stream = BlockedStream()
+        dest = io.StringIO()
+        captured: list[str] = []
+        real_lock = threading.Lock()
+        lock = SignallingLock(real_lock)
+        stop = threading.Event()
+        thread = threading.Thread(
+            target=zxcp_ci._tee_stream,
+            args=(stream, dest, captured, lock, stop),
+            daemon=True,
+        )
+        real_lock.acquire()
+        held = True
+        thread.start()
+        try:
+            stream.push(b"held")
+            self.assertTrue(lock.attempted.wait(timeout=5))
+            stop.set()
+            real_lock.release()
+            held = False
+            stream.close()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(dest.getvalue(), "")
+            self.assertEqual(captured, [])
+        finally:
+            stop.set()
+            if held:
+                real_lock.release()
+            stream.close()
+            thread.join(timeout=5)
+
+
 class RegistrationCancellationTests(unittest.TestCase):
     """Check registration and cancellation agree on exactly one kill."""
 
@@ -861,15 +1103,109 @@ class WindowsTimeoutCleanupTests(unittest.TestCase):
         run_case(None, 1)
 
 
-def _interrupt_signal() -> int:
-    """Return the signal that interrupts a driver process.
+def _interrupt_driver(driver: subprocess.Popen[str]) -> None:
+    """Deliver an interrupt to a driver process group.
 
-    Returns:
-        ``CTRL_C_EVENT`` on Windows, otherwise ``SIGINT``.
+    On Windows, ``GenerateConsoleCtrlEvent`` with ``CTRL_C_EVENT`` and a
+    nonzero group id succeeds but is not received by that group, so the
+    group-addressable ``CTRL_BREAK_EVENT`` targets the driver pid (its
+    process group, via ``CREATE_NEW_PROCESS_GROUP``) instead.
+    ``send_signal`` reaches ``GenerateConsoleCtrlEvent(event, pid)``
+    through ``os.kill``. Test drivers translate the resulting
+    ``SIGBREAK`` into the same ``KeyboardInterrupt`` a SIGINT handler
+    raises. On POSIX, SIGINT is sent to the driver pid as before.
+
+    Args:
+        driver: Driver process to interrupt.
+
+    Raises:
+        OSError: When the Windows console event cannot be sent.
     """
     if zxcp_ci.is_windows():
-        return getattr(signal, "CTRL_C_EVENT", 0)
-    return signal.SIGINT
+        driver.send_signal(getattr(signal, "CTRL_BREAK_EVENT", 1))
+    else:
+        driver.send_signal(signal.SIGINT)
+
+
+# Installed at the top of every SIGINT test driver: translate SIGBREAK to
+# KeyboardInterrupt, recording cancellation without taking the runner lock.
+# The handler reads the driver's ``cancelled`` event or its runner's
+# bound cancellation event from globals at delivery time, so it may be
+# installed before either exists. It is a no-op where SIGBREAK is absent.
+_DRIVER_BREAK_SNIPPET = (
+    "import signal as _break_signal\n"
+    "_sigbreak = getattr(_break_signal, 'SIGBREAK', None)\n"
+    "if _sigbreak is not None:\n"
+    "    def _handle_break(signum, frame):\n"
+    "        _cancelled = globals().get('cancelled')\n"
+    "        if _cancelled is None:\n"
+    "            _runner = globals().get('runner')\n"
+    "            _cancelled = (\n"
+    "                getattr(_runner, '_cancelled_event', None)\n"
+    "                if _runner is not None\n"
+    "                else None\n"
+    "            )\n"
+    "        if _cancelled is not None:\n"
+    "            _cancelled.set()\n"
+    "        raise KeyboardInterrupt\n"
+    "    _break_signal.signal(_sigbreak, _handle_break)\n"
+)
+
+# Lane children inherit the driver process group on Windows
+# (``start_new_session`` is POSIX-only there), so the targeted break
+# would reach them too. Ignore SIGBREAK before publishing readiness:
+# only the driver receives the interrupt and the runner kills the
+# children, mirroring POSIX SIGINT-to-driver-pid delivery.
+_CHILD_IGNORE_SIGBREAK = (
+    "import signal as _child_signal\n"
+    "_child_sigbreak = getattr(_child_signal, 'SIGBREAK', None)\n"
+    "if _child_sigbreak is not None:\n"
+    "    _child_signal.signal(_child_sigbreak, _child_signal.SIG_IGN)\n"
+)
+
+_SINGLE_CHILD_CODE = (
+    _CHILD_IGNORE_SIGBREAK
+    + "import sys, time\n"
+    + 'open(sys.argv[2], "w").write("ready")\n'
+    + "time.sleep(1.5)\n"
+    + 'open(sys.argv[1], "w").write("x")\n'
+)
+
+_PARALLEL_CHILD_CODE = (
+    _CHILD_IGNORE_SIGBREAK
+    + "import sys, time\n"
+    + 'open(sys.argv[1], "w").write("ready")\n'
+    + "time.sleep(1.5)\n"
+)
+
+
+def _wait_for_files(
+    paths: list[Path],
+    timeout: float = 10,
+    driver: subprocess.Popen[str] | None = None,
+) -> bool:
+    """Wait on a bounded latch until every path exists.
+
+    Args:
+        paths: Marker files that must all exist.
+        timeout: Maximum seconds to wait.
+        driver: Driver process; if it exits first, fail at once with
+            its exit code instead of burning the full timeout.
+
+    Returns:
+        Whether every path existed before the deadline.
+
+    Raises:
+        AssertionError: When the driver exits before every path exists.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if all(path.exists() for path in paths):
+            return True
+        if driver is not None and (returncode := driver.poll()) is not None:
+            raise AssertionError(f"driver exited {returncode} before markers appeared: {paths}")
+        time.sleep(0.05)
+    return all(path.exists() for path in paths)
 
 
 def _interrupt_creationflags() -> int:
@@ -886,18 +1222,55 @@ def _interrupt_creationflags() -> int:
 class SigintTests(unittest.TestCase):
     """Check Ctrl-C kills the child, prints a summary, and exits 130."""
 
-    def test_interrupt_mechanism_follows_platform(self) -> None:
-        """Windows drivers get CTRL_C_EVENT; POSIX drivers get SIGINT."""
+    def test_windows_driver_gets_ctrl_break_event_posix_gets_sigint(self) -> None:
+        """Windows drivers get CTRL_BREAK_EVENT; POSIX drivers get SIGINT."""
+
+        class FakeDriver:
+            """Driver stand-in recording signal delivery."""
+
+            pid = 4242
+
+            def __init__(self) -> None:
+                self.sent: list[int] = []
+
+            def send_signal(self, sig: int) -> None:
+                """Record the signal instead of delivering it."""
+                self.sent.append(sig)
+
+        windows_driver = FakeDriver()
         with mock.patch.object(zxcp_ci, "is_windows", return_value=True):
-            self.assertEqual(_interrupt_signal(), getattr(signal, "CTRL_C_EVENT", 0))
+            _interrupt_driver(windows_driver)  # type: ignore[arg-type]
             self.assertEqual(
                 _interrupt_creationflags(),
                 getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             )
-            self.assertNotEqual(_interrupt_signal(), signal.SIGINT)
+        self.assertEqual(
+            windows_driver.sent,
+            [getattr(signal, "CTRL_BREAK_EVENT", 1)],
+        )
+        self.assertNotEqual(
+            windows_driver.sent[0],
+            getattr(signal, "CTRL_C_EVENT", 0),
+        )
+        posix_driver = FakeDriver()
         with mock.patch.object(zxcp_ci, "is_windows", return_value=False):
-            self.assertEqual(_interrupt_signal(), signal.SIGINT)
+            _interrupt_driver(posix_driver)  # type: ignore[arg-type]
             self.assertEqual(_interrupt_creationflags(), 0)
+        self.assertEqual(posix_driver.sent, [signal.SIGINT])
+
+    def test_lane_children_ignore_sigbreak_before_ready_marker(self) -> None:
+        """Child snippets ignore SIGBREAK before writing readiness (construction pin).
+
+        This asserts snippet construction only; it runs on Linux and
+        executes no Windows delivery.
+        """
+        for code, ready_argv in (
+            (_SINGLE_CHILD_CODE, "sys.argv[2]"),
+            (_PARALLEL_CHILD_CODE, "sys.argv[1]"),
+        ):
+            self.assertIn("getattr(_child_signal, 'SIGBREAK', None)", code)
+            ignore_at = code.index("_child_signal.signal(_child_sigbreak, _child_signal.SIG_IGN)")
+            self.assertLess(ignore_at, code.index(ready_argv))
 
     def test_sigint_kills_child_and_summarizes(self) -> None:
         """SIGINT to the driver kills its child and exits 130."""
@@ -911,14 +1284,13 @@ class SigintTests(unittest.TestCase):
                 f"sys.path.insert(0, {str(scripts_dir)!r})\n"
                 "import zxcp_ci\n"
                 "from pathlib import Path\n"
-                "step = zxcp_ci.Step(id='a:slow', "
-                "cmd=(sys.executable, '-c', "
-                '\'import time,sys; open(sys.argv[2], "w").write("ready"); '
-                "time.sleep(1.5); "
-                'open(sys.argv[1], "w").write("x")\', '
+                + _DRIVER_BREAK_SNIPPET
+                + "step = zxcp_ci.Step(id='a:slow', "
+                f"cmd=(sys.executable, '-c', {_SINGLE_CHILD_CODE!r}, "
                 f"{str(marker)!r}, {str(ready)!r}), "
                 "cwd=Path('.'))\n"
-                "results, code = zxcp_ci.run_steps([step], zxcp_ci.SubprocessRunner(), "
+                "runner = zxcp_ci.SubprocessRunner()\n"
+                "results, code = zxcp_ci.run_steps([step], runner, "
                 "zxcp_ci.PlainReporter())\n"
                 "print('CODE', code, flush=True)\n"
                 "sys.exit(code)\n"
@@ -935,7 +1307,7 @@ class SigintTests(unittest.TestCase):
                 while not ready.exists() and time.monotonic() < deadline:
                     time.sleep(0.05)
                 self.assertTrue(ready.exists())
-                driver.send_signal(_interrupt_signal())
+                _interrupt_driver(driver)
                 output, _ = driver.communicate(timeout=10)
             finally:
                 if driver.poll() is None:
@@ -957,7 +1329,8 @@ class SigintTests(unittest.TestCase):
                 f"sys.path.insert(0, {str(scripts_dir)!r})\n"
                 "import zxcp_ci\n"
                 "from pathlib import Path\n"
-                "runner = zxcp_ci.SubprocessRunner()\n"
+                + _DRIVER_BREAK_SNIPPET
+                + "runner = zxcp_ci.SubprocessRunner()\n"
                 "cancelled = threading.Event()\n"
                 "previous = zxcp_ci.install_sigint_handler(runner, cancelled)\n"
                 "try:\n"
@@ -984,7 +1357,7 @@ class SigintTests(unittest.TestCase):
                 while not ready.exists() and time.monotonic() < deadline:
                     time.sleep(0.05)
                 self.assertTrue(ready.exists())
-                driver.send_signal(_interrupt_signal())
+                _interrupt_driver(driver)
                 try:
                     output, _ = driver.communicate(timeout=5)
                 except subprocess.TimeoutExpired:
@@ -1004,14 +1377,15 @@ class SigintTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             marker_a = Path(directory) / "a-finished.txt"
             marker_b = Path(directory) / "b-finished.txt"
-            ready = Path(directory) / "ready.txt"
-            child_code = 'import time,sys; time.sleep(1.5); open(sys.argv[1], "w").write("x")'
+            ready_a = Path(directory) / "a-ready.txt"
+            ready_b = Path(directory) / "b-ready.txt"
 
-            def slow_step(step_id: str, marker: Path) -> str:
+            def slow_step(step_id: str, marker: Path, ready: Path) -> str:
                 return (
                     "zxcp_ci.Step(id="
                     f"{step_id!r}, "
-                    f"cmd=(sys.executable, '-c', {child_code!r}, {str(marker)!r}), "
+                    f"cmd=(sys.executable, '-c', {_SINGLE_CHILD_CODE!r}, "
+                    f"{str(marker)!r}, {str(ready)!r}), "
                     "cwd=Path('.'))"
                 )
 
@@ -1020,11 +1394,12 @@ class SigintTests(unittest.TestCase):
                 f"sys.path.insert(0, {str(scripts_dir)!r})\n"
                 "import zxcp_ci\n"
                 "from pathlib import Path\n"
-                f"Path({str(ready)!r}).write_text('ready')\n"
-                f"steps = [{slow_step('a:slow', marker_a)}, "
-                f"{slow_step('b:slow', marker_b)}]\n"
+                + _DRIVER_BREAK_SNIPPET
+                + f"steps = [{slow_step('a:slow', marker_a, ready_a)}, "
+                f"{slow_step('b:slow', marker_b, ready_b)}]\n"
+                "runner = zxcp_ci.SubprocessRunner()\n"
                 "results, code = zxcp_ci.run_steps([step for step in steps], "
-                "zxcp_ci.SubprocessRunner(), zxcp_ci.PlainReporter(), jobs=2)\n"
+                "runner, zxcp_ci.PlainReporter(), jobs=2)\n"
                 "print('CODE', code, flush=True)\n"
                 "sys.exit(code)\n"
             )
@@ -1036,12 +1411,11 @@ class SigintTests(unittest.TestCase):
                 creationflags=_interrupt_creationflags(),
             )
             try:
-                deadline = time.monotonic() + 10
-                while not ready.exists() and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                self.assertTrue(ready.exists())
-                time.sleep(0.5)
-                driver.send_signal(_interrupt_signal())
+                self.assertTrue(
+                    _wait_for_files([ready_a, ready_b], driver=driver),
+                    "both parallel lanes must publish readiness before SIGINT",
+                )
+                _interrupt_driver(driver)
                 output, _ = driver.communicate(timeout=10)
             finally:
                 if driver.poll() is None:
@@ -1058,14 +1432,14 @@ class SigintTests(unittest.TestCase):
 
         scripts_dir = Path(__file__).resolve().parent.parent
         with tempfile.TemporaryDirectory() as directory:
-            ready = Path(directory) / "ready.txt"
-            child_code = "import time; time.sleep(1.5)"
+            ready_a = Path(directory) / "a-ready.txt"
+            ready_b = Path(directory) / "b-ready.txt"
 
-            def slow_step(step_id: str) -> str:
+            def slow_step(step_id: str, ready: Path) -> str:
                 return (
                     "zxcp_ci.Step(id="
                     f"{step_id!r}, "
-                    f"cmd=(sys.executable, '-c', {child_code!r}), "
+                    f"cmd=(sys.executable, '-c', {_PARALLEL_CHILD_CODE!r}, {str(ready)!r}), "
                     "cwd=Path('.'))"
                 )
 
@@ -1074,9 +1448,10 @@ class SigintTests(unittest.TestCase):
                 f"sys.path.insert(0, {str(scripts_dir)!r})\n"
                 "import zxcp_ci\n"
                 "from pathlib import Path\n"
-                f"Path({str(ready)!r}).write_text('ready')\n"
-                f"steps = [{slow_step('a:slow')}, {slow_step('b:slow')}]\n"
-                "results, code = zxcp_ci.run_steps(steps, zxcp_ci.SubprocessRunner(), "
+                + _DRIVER_BREAK_SNIPPET
+                + f"steps = [{slow_step('a:slow', ready_a)}, {slow_step('b:slow', ready_b)}]\n"
+                "runner = zxcp_ci.SubprocessRunner()\n"
+                "results, code = zxcp_ci.run_steps(steps, runner, "
                 "zxcp_ci.JsonReporter(), jobs=2)\n"
                 "print('CODE', code, flush=True)\n"
                 "sys.exit(code)\n"
@@ -1089,12 +1464,11 @@ class SigintTests(unittest.TestCase):
                 creationflags=_interrupt_creationflags(),
             )
             try:
-                deadline = time.monotonic() + 10
-                while not ready.exists() and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                self.assertTrue(ready.exists())
-                time.sleep(0.5)
-                driver.send_signal(_interrupt_signal())
+                self.assertTrue(
+                    _wait_for_files([ready_a, ready_b], driver=driver),
+                    "both parallel lanes must publish readiness before SIGINT",
+                )
+                _interrupt_driver(driver)
                 try:
                     output, _ = driver.communicate(timeout=10)
                 except subprocess.TimeoutExpired:
@@ -1204,11 +1578,29 @@ class PreflightSkipTests(unittest.TestCase):
         uv = {tool.name: tool for tool in missing}["uv"]
         self.assertIn("--only python:unittest", uv.hint)
 
+    def test_hint_names_step_ids_for_disjoint_scopes(self) -> None:
+        """Disjoint scopes still name exact ids, not expandable scopes."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "gradlew").write_text("", encoding="utf-8")
+            (root / "gradlew.bat").write_text("", encoding="utf-8")
+            steps = [
+                make_step("python:unittest"),
+                Step(id="jvm:gradle", cmd=("true",), cwd=root),
+            ]
+            with mock.patch.dict(os.environ, {"JAVA_HOME": ""}):
+                missing = zxcp_ci.preflight(
+                    steps,
+                    which=lambda name: None if name == "java" else "/bin/tool",
+                )
+        self.assertEqual([tool.name for tool in missing], ["java"])
+        self.assertEqual(missing[0].hint, "run with --only python:unittest to skip it")
+
     def test_java_missing_hint_excludes_jvm_step(self) -> None:
         """Missing java hints at scopes that do not need the JVM step."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "gradlew").write_text("", encoding="utf-8")
+            zxcp_ci.gradle_wrapper_path(root).write_text("", encoding="utf-8")
             steps = [
                 Step(id="jvm:gradle", cmd=("true",), cwd=root),
                 make_step("rust:fmt"),
@@ -1221,7 +1613,7 @@ class PreflightSkipTests(unittest.TestCase):
                 )
         self.assertEqual([tool.name for tool in missing], ["java"])
         self.assertEqual(missing[0].step_ids, ("jvm:gradle",))
-        self.assertEqual(missing[0].hint, "run with --only rust,python to skip it")
+        self.assertEqual(missing[0].hint, "run with --only rust:fmt,python:unittest to skip it")
 
     def test_wrapper_missing_hint_excludes_jvm_step(self) -> None:
         """A missing wrapper hints at scopes without the JVM step."""
@@ -1235,7 +1627,7 @@ class PreflightSkipTests(unittest.TestCase):
                 which=lambda name: "/bin/tool" if name == "cargo" else None,
             )
         self.assertEqual(missing[0].step_ids, ("jvm:gradle",))
-        self.assertEqual(missing[0].hint, "run with --only rust to skip it")
+        self.assertEqual(missing[0].hint, "run with --only rust:fmt to skip it")
 
 
 class JavaHomePreflightTests(unittest.TestCase):
@@ -1251,7 +1643,7 @@ class JavaHomePreflightTests(unittest.TestCase):
             A jvm:gradle step rooted at directory.
         """
         root = Path(directory)
-        (root / "gradlew").write_text("", encoding="utf-8")
+        zxcp_ci.gradle_wrapper_path(root).write_text("", encoding="utf-8")
         return Step(id="jvm:gradle", cmd=("true",), cwd=root)
 
     def _java_home(self, directory: str, executable: bool = True) -> Path:
@@ -1299,6 +1691,107 @@ class JavaHomePreflightTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"JAVA_HOME": str(home)}):
                 missing = zxcp_ci.preflight([step], which=lambda _name: "/bin/java")
         self.assertEqual([tool.name for tool in missing], ["java"])
+
+    def _both_wrappers_and_executables(self, directory: str) -> tuple[Step, Path]:
+        """Build a step and JDK usable under either mocked platform.
+
+        Args:
+            directory: Directory holding the fake wrapper and JDK.
+
+        Returns:
+            A jvm:gradle step and its fake JAVA_HOME directory.
+        """
+        step = self._jvm_step(directory)
+        Path(directory, "gradlew").write_text("", encoding="utf-8")
+        Path(directory, "gradlew.bat").write_text("", encoding="utf-8")
+        home = self._java_home(directory)
+        for name in ("java", "java.exe"):
+            exe = home / "bin" / name
+            exe.write_text("", encoding="utf-8")
+            if name == "java" and not zxcp_ci.is_windows():
+                exe.chmod(0o755)
+        return step, home
+
+    def test_windows_quoted_java_home_passes_preflight(self) -> None:
+        """A quoted JAVA_HOME passes on Windows, as gradlew.bat reads it."""
+        with tempfile.TemporaryDirectory() as directory:
+            step, home = self._both_wrappers_and_executables(directory)
+            with (
+                mock.patch.object(zxcp_ci, "is_windows", return_value=True),
+                mock.patch.dict(os.environ, {"JAVA_HOME": f'"{home}"'}),
+            ):
+                missing = zxcp_ci.preflight([step], which=lambda _name: None)
+        self.assertEqual(missing, [])
+
+    def test_posix_quoted_java_home_is_literal(self) -> None:
+        """A quoted JAVA_HOME fails on POSIX; gradlew uses the literal value."""
+        with tempfile.TemporaryDirectory() as directory:
+            step, home = self._both_wrappers_and_executables(directory)
+            with (
+                mock.patch.object(zxcp_ci, "is_windows", return_value=False),
+                mock.patch.dict(os.environ, {"JAVA_HOME": f'"{home}"'}),
+            ):
+                missing = zxcp_ci.preflight([step], which=lambda _name: "/bin/java")
+        self.assertEqual([tool.name for tool in missing], ["java"])
+
+    def test_posix_trailing_space_java_home_is_literal(self) -> None:
+        """A trailing-space JAVA_HOME fails on POSIX, never stripped."""
+        with tempfile.TemporaryDirectory() as directory:
+            step, home = self._both_wrappers_and_executables(directory)
+            with (
+                mock.patch.object(zxcp_ci, "is_windows", return_value=False),
+                mock.patch.dict(os.environ, {"JAVA_HOME": f"{home} "}),
+            ):
+                missing = zxcp_ci.preflight([step], which=lambda _name: "/bin/java")
+        self.assertEqual([tool.name for tool in missing], ["java"])
+
+    def test_windows_unset_java_home_falls_back_to_path(self) -> None:
+        """An unset JAVA_HOME falls back to PATH java on Windows."""
+        with tempfile.TemporaryDirectory() as directory:
+            step, _home = self._both_wrappers_and_executables(directory)
+            with (
+                mock.patch.object(zxcp_ci, "is_windows", return_value=True),
+                mock.patch.dict(os.environ),
+            ):
+                os.environ.pop("JAVA_HOME", None)
+                missing = zxcp_ci.preflight([step], which=lambda _name: "/bin/java")
+        self.assertEqual(missing, [])
+
+    def test_windows_empty_java_home_does_not_fall_back_to_path(self) -> None:
+        """A set-but-empty JAVA_HOME is invalid on Windows, with no PATH fallback."""
+        with tempfile.TemporaryDirectory() as directory:
+            step, _home = self._both_wrappers_and_executables(directory)
+            for value in ("", '""', '"'):
+                with (
+                    self.subTest(value=value),
+                    mock.patch.object(zxcp_ci, "is_windows", return_value=True),
+                    mock.patch.dict(os.environ, {"JAVA_HOME": value}),
+                ):
+                    missing = zxcp_ci.preflight([step], which=lambda _name: "/bin/java")
+                self.assertEqual([tool.name for tool in missing], ["java"])
+
+    def test_posix_unset_java_home_falls_back_to_path(self) -> None:
+        """An unset JAVA_HOME falls back to PATH java on POSIX."""
+        with tempfile.TemporaryDirectory() as directory:
+            step, _home = self._both_wrappers_and_executables(directory)
+            with (
+                mock.patch.object(zxcp_ci, "is_windows", return_value=False),
+                mock.patch.dict(os.environ),
+            ):
+                os.environ.pop("JAVA_HOME", None)
+                missing = zxcp_ci.preflight([step], which=lambda _name: "/bin/java")
+        self.assertEqual(missing, [])
+
+    def test_posix_empty_java_home_falls_back_to_path(self) -> None:
+        """An empty JAVA_HOME falls back to PATH java on POSIX, as gradlew does."""
+        with tempfile.TemporaryDirectory() as directory:
+            step, _home = self._both_wrappers_and_executables(directory)
+            with (
+                mock.patch.object(zxcp_ci, "is_windows", return_value=False),
+                mock.patch.dict(os.environ, {"JAVA_HOME": ""}),
+            ):
+                missing = zxcp_ci.preflight([step], which=lambda _name: "/bin/java")
+        self.assertEqual(missing, [])
 
     @unittest.skipIf(zxcp_ci.is_windows(), "POSIX executable bit fixture")
     def test_non_executable_java_home_does_not_fall_back_to_path(self) -> None:

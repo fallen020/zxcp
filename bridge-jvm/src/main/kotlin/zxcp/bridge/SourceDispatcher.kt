@@ -167,8 +167,9 @@ class SourceDispatcher {
             httpSource.imageRequestHeaders(page).toMultimap()
         } catch (_: IllegalArgumentException) {
             // An image request built from an unresolvable URL must not discard the
-            // page; the source headers still describe what the downloader may send.
-            httpSource.headers.toMultimap()
+            // page, but no image request was built, so no per-page headers exist.
+            // The downloader then applies its filtered source-wide fallback.
+            emptyMap()
         }
     }
 

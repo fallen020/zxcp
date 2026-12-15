@@ -1532,6 +1532,532 @@ async fn two_sources_with_the_same_name_both_run() {
 }
 
 #[tokio::test]
+async fn an_explicit_selection_reuses_a_legacy_job_for_a_same_named_source() {
+    let dir = test_dir("legacy-explicit-selection");
+    let mut routes = HashMap::new();
+    routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
+    routes.insert("/page-1.bin".to_owned(), PNG.to_vec());
+    let (base, server) = image_server(routes, None).await;
+    let mut first = Spec::new(0, &base, true);
+    let mut second = Spec::new(1, &base, true);
+    first.name = "Same Source".to_owned();
+    second.name = first.name.clone();
+    let specs = vec![first, second.clone()];
+    seed(dir.path(), &specs);
+    let legacy_id = {
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_job(&second.chapter_url, &second.series_url, &second.name)
+            .expect("queue the legacy job")
+    };
+    let output = dir.path().join("out");
+    let (code, stdout, stderr) = run(
+        url_run(dir.path(), &output, &second.chapter_url, &second.source_id),
+        factory(&base, specs),
+    )
+    .await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["chapterUrl"], second.chapter_url, "data: {data}");
+    assert_eq!(data["job"], legacy_id, "the legacy job was not reused");
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    assert!(
+        store
+            .find_unfinished_jobs()
+            .expect("unfinished jobs")
+            .is_empty(),
+        "the selected chapter stayed unfinished"
+    );
+}
+
+#[tokio::test]
+async fn a_queued_legacy_job_with_an_ambiguous_name_fails_without_a_selection() {
+    let dir = test_dir("legacy-ambiguous-name");
+    let (base, server) = image_server(HashMap::new(), None).await;
+    let mut first = Spec::new(0, &base, true);
+    let mut second = Spec::new(1, &base, true);
+    first.name = "Same Source".to_owned();
+    second.name = first.name.clone();
+    let specs = vec![first, second.clone()];
+    seed(dir.path(), &specs);
+    {
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_job(&second.chapter_url, &second.series_url, &second.name)
+            .expect("queue the legacy job");
+    }
+    let output = dir.path().join("out");
+    let (code, stdout, stderr) = run(queue_run(dir.path(), &output), factory(&base, specs)).await;
+    server.abort();
+
+    assert_eq!(code, 1, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["ok"], false, "data: {data}");
+    let failed = data["details"]["failed"].as_array().expect("failed items");
+    assert_eq!(failed.len(), 1, "data: {data}");
+    assert_eq!(failed[0]["chapterUrl"], second.chapter_url, "data: {data}");
+    assert_eq!(
+        failed[0]["message"], "no source is available for Same Source",
+        "data: {data}"
+    );
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let unfinished = store.find_unfinished_jobs().expect("unfinished jobs");
+    assert_eq!(
+        unfinished.len(),
+        1,
+        "the ambiguous job must not be consumed"
+    );
+    assert_eq!(
+        unfinished[0].source_id, None,
+        "no source may be silently adopted for the ambiguous job"
+    );
+}
+
+#[tokio::test]
+async fn a_package_qualified_queued_run_does_not_adopt_an_ambiguous_legacy_job() {
+    let dir = test_dir("legacy-ambiguous-qualified");
+    let mut routes = HashMap::new();
+    routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
+    routes.insert("/page-0.bin".to_owned(), PNG.to_vec());
+    routes.insert("/page-1.bin".to_owned(), PNG.to_vec());
+    let (base, server) = image_server(routes, None).await;
+    let mut first = Spec::new(0, &base, true);
+    let mut second = Spec::new(1, &base, true);
+    first.name = "Same Source".to_owned();
+    second.name = first.name.clone();
+    let specs = vec![first, second.clone()];
+    seed(dir.path(), &specs);
+    {
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_job(&second.chapter_url, &second.series_url, &second.name)
+            .expect("queue the legacy job");
+    }
+    let output = dir.path().join("out");
+    let mut cli = queue_run(dir.path(), &output);
+    if let Command::Download { source, .. } = &mut cli.command {
+        *source = Some("dev.example.source2:201".to_owned());
+    }
+    let (code, stdout, stderr) = run(cli, factory(&base, specs)).await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["ok"], true, "data: {data}");
+    assert_eq!(
+        data["chapters"],
+        json!([]),
+        "the ambiguous legacy job must not run: {data}"
+    );
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let unfinished = store.find_unfinished_jobs().expect("unfinished jobs");
+    assert_eq!(
+        unfinished.len(),
+        1,
+        "the ambiguous job must stay queued, not run through the qualified package"
+    );
+    assert_eq!(
+        unfinished[0].source_id, None,
+        "no source may be silently adopted for the ambiguous job"
+    );
+    assert_eq!(
+        unfinished[0].jar_path, None,
+        "no artifact may be silently adopted for the ambiguous job"
+    );
+}
+
+#[tokio::test]
+async fn a_package_qualified_queued_run_does_not_adopt_a_legacy_job_when_a_namesake_listing_fails()
+{
+    let dir = test_dir("legacy-ambiguous-qualified-listing-fails");
+    let mut routes = HashMap::new();
+    routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
+    routes.insert("/page-0.bin".to_owned(), PNG.to_vec());
+    routes.insert("/page-1.bin".to_owned(), PNG.to_vec());
+    let (base, server) = image_server(routes, None).await;
+    let mut first = Spec::new(0, &base, true);
+    let mut second = Spec::new(1, &base, true);
+    first.name = "Same Source".to_owned();
+    second.name = first.name.clone();
+    let specs = vec![first, second.clone()];
+    seed(dir.path(), &specs);
+    {
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_job(&second.chapter_url, &second.series_url, &second.name)
+            .expect("queue the legacy job");
+    }
+    let handler_specs = specs.clone();
+    let base_for_handler = base.clone();
+    let namesake_jar = handler_specs[0].jar_path.clone();
+    let soft_failing_factory = respond::responding_with(
+        Arc::new(move |method, message| {
+            let jar = message["params"]["jarPath"].as_str().unwrap_or_default();
+            let url = message["params"]["url"].as_str().unwrap_or_default();
+            if method == "source.list" && jar.ends_with(&namesake_jar) {
+                return Some(Reply::Error {
+                    code: -32000,
+                    message: "namesake listing rejected".to_owned(),
+                });
+            }
+            let spec = handler_specs.iter().find(|spec| {
+                jar.ends_with(&spec.jar_path) || url == spec.series_url || url == spec.chapter_url
+            });
+            match (method, spec) {
+                ("source.list", Some(spec)) => Some(Reply::Result(json!({
+                    "sources": [{"id": spec.source_id, "name": spec.name, "language": "en"}]
+                }))),
+                ("getMangaUpdate", Some(spec)) => Some(Reply::Result(details(spec))),
+                ("getPageList", Some(spec)) if url == spec.chapter_url => {
+                    Some(Reply::Result(json!([{
+                        "index": 0,
+                        "url": format!("{base_for_handler}{}", spec.page_path),
+                        "imageUrl": null
+                    }])))
+                }
+                ("getPageList", Some(_)) => Some(Reply::Result(json!([]))),
+                _ => None,
+            }
+        }),
+        None,
+    );
+    let output = dir.path().join("out");
+    let mut cli = queue_run(dir.path(), &output);
+    if let Command::Download { source, .. } = &mut cli.command {
+        *source = Some("dev.example.source2:201".to_owned());
+    }
+    let (code, stdout, stderr) = run(cli, soft_failing_factory).await;
+    server.abort();
+
+    assert!(
+        stderr.contains("cannot list sources for dev.example.source1"),
+        "the namesake listing failure must be reported: {stderr}"
+    );
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["ok"], true, "data: {data}");
+    assert_eq!(
+        data["chapters"],
+        json!([]),
+        "the legacy job must not run against an incomplete catalog: {data}"
+    );
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let unfinished = store.find_unfinished_jobs().expect("unfinished jobs");
+    assert_eq!(
+        unfinished.len(),
+        1,
+        "the ambiguous job must stay queued, not run through the qualified package"
+    );
+    assert_eq!(
+        unfinished[0].source_id, None,
+        "no source may be silently adopted for the ambiguous job"
+    );
+    assert_eq!(
+        unfinished[0].jar_path, None,
+        "no artifact may be silently adopted for the ambiguous job"
+    );
+}
+
+#[tokio::test]
+async fn an_unqualified_queued_run_does_not_adopt_a_legacy_job_when_a_namesake_listing_fails() {
+    let dir = test_dir("legacy-ambiguous-unqualified-listing-fails");
+    let mut routes = HashMap::new();
+    routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
+    routes.insert("/page-0.bin".to_owned(), PNG.to_vec());
+    routes.insert("/page-1.bin".to_owned(), PNG.to_vec());
+    let (base, server) = image_server(routes, None).await;
+    let mut first = Spec::new(0, &base, true);
+    let mut second = Spec::new(1, &base, true);
+    first.name = "Same Source".to_owned();
+    second.name = first.name.clone();
+    let specs = vec![first, second.clone()];
+    seed(dir.path(), &specs);
+    {
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_job(&second.chapter_url, &second.series_url, &second.name)
+            .expect("queue the legacy job");
+    }
+    let handler_specs = specs.clone();
+    let base_for_handler = base.clone();
+    let namesake_jar = handler_specs[0].jar_path.clone();
+    let soft_failing_factory = respond::responding_with(
+        Arc::new(move |method, message| {
+            let jar = message["params"]["jarPath"].as_str().unwrap_or_default();
+            let url = message["params"]["url"].as_str().unwrap_or_default();
+            if method == "source.list" && jar.ends_with(&namesake_jar) {
+                return Some(Reply::Error {
+                    code: -32000,
+                    message: "namesake listing rejected".to_owned(),
+                });
+            }
+            let spec = handler_specs.iter().find(|spec| {
+                jar.ends_with(&spec.jar_path) || url == spec.series_url || url == spec.chapter_url
+            });
+            match (method, spec) {
+                ("source.list", Some(spec)) => Some(Reply::Result(json!({
+                    "sources": [{"id": spec.source_id, "name": spec.name, "language": "en"}]
+                }))),
+                ("getMangaUpdate", Some(spec)) => Some(Reply::Result(details(spec))),
+                ("getPageList", Some(spec)) if url == spec.chapter_url => {
+                    Some(Reply::Result(json!([{
+                        "index": 0,
+                        "url": format!("{base_for_handler}{}", spec.page_path),
+                        "imageUrl": null
+                    }])))
+                }
+                ("getPageList", Some(_)) => Some(Reply::Result(json!([]))),
+                _ => None,
+            }
+        }),
+        None,
+    );
+    let output = dir.path().join("out");
+    let (code, stdout, stderr) = run(queue_run(dir.path(), &output), soft_failing_factory).await;
+    server.abort();
+
+    assert!(
+        stderr.contains("cannot list sources for dev.example.source1"),
+        "the namesake listing failure must be reported: {stderr}"
+    );
+    assert_eq!(code, 1, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["ok"], false, "data: {data}");
+    let failed = data["details"]["failed"].as_array().expect("failed items");
+    assert_eq!(failed.len(), 1, "data: {data}");
+    assert_eq!(failed[0]["chapterUrl"], second.chapter_url, "data: {data}");
+    assert_eq!(
+        failed[0]["message"], "no source is available for Same Source",
+        "data: {data}"
+    );
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+    let unfinished = store.find_unfinished_jobs().expect("unfinished jobs");
+    assert_eq!(
+        unfinished.len(),
+        1,
+        "the ambiguous job must stay queued, not run against an incomplete catalog"
+    );
+    assert_eq!(
+        unfinished[0].source_id, None,
+        "no source may be silently adopted for the ambiguous job"
+    );
+    assert_eq!(
+        unfinished[0].jar_path, None,
+        "no artifact may be silently adopted for the ambiguous job"
+    );
+}
+
+#[tokio::test]
+async fn a_direct_run_does_not_adopt_a_source_when_a_namesake_listing_fails() {
+    let dir = test_dir("direct-ambiguous-listing-fails");
+    let mut routes = HashMap::new();
+    routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
+    routes.insert("/page-0.bin".to_owned(), PNG.to_vec());
+    routes.insert("/page-1.bin".to_owned(), PNG.to_vec());
+    let (base, server) = image_server(routes, None).await;
+    let mut first = Spec::new(0, &base, true);
+    let mut second = Spec::new(1, &base, true);
+    first.name = "Same Source".to_owned();
+    second.name = first.name.clone();
+    let specs = vec![first, second.clone()];
+    seed(dir.path(), &specs);
+    let handler_specs = specs.clone();
+    let base_for_handler = base.clone();
+    let namesake_jar = handler_specs[0].jar_path.clone();
+    let soft_failing_factory = respond::responding_with(
+        Arc::new(move |method, message| {
+            let jar = message["params"]["jarPath"].as_str().unwrap_or_default();
+            let url = message["params"]["url"].as_str().unwrap_or_default();
+            if method == "source.list" && jar.ends_with(&namesake_jar) {
+                return Some(Reply::Error {
+                    code: -32000,
+                    message: "namesake listing rejected".to_owned(),
+                });
+            }
+            let spec = handler_specs.iter().find(|spec| {
+                jar.ends_with(&spec.jar_path) || url == spec.series_url || url == spec.chapter_url
+            });
+            match (method, spec) {
+                ("source.list", Some(spec)) => Some(Reply::Result(json!({
+                    "sources": [{"id": spec.source_id, "name": spec.name, "language": "en"}]
+                }))),
+                ("getMangaUpdate", Some(spec)) => Some(Reply::Result(details(spec))),
+                ("getPageList", Some(spec)) if url == spec.chapter_url => {
+                    Some(Reply::Result(json!([{
+                        "index": 0,
+                        "url": format!("{base_for_handler}{}", spec.page_path),
+                        "imageUrl": null
+                    }])))
+                }
+                ("getPageList", Some(_)) => Some(Reply::Result(json!([]))),
+                _ => None,
+            }
+        }),
+        None,
+    );
+    let output = dir.path().join("out");
+    let (code, stdout, stderr) = run(
+        url_run(dir.path(), &output, &second.chapter_url, &second.source_id),
+        soft_failing_factory,
+    )
+    .await;
+    server.abort();
+
+    assert!(
+        stderr.contains("cannot list sources for dev.example.source1"),
+        "the namesake listing failure must be reported: {stderr}"
+    );
+    assert_eq!(code, 1, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["ok"], false, "data: {data}");
+    assert_eq!(data["code"], "error", "data: {data}");
+    assert!(
+        data["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("source is ambiguous")
+                && message.contains("dev.example.source2:201")),
+        "the single visible source must not be adopted from an incomplete catalog: {data}"
+    );
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+    assert!(
+        store
+            .find_unfinished_jobs()
+            .expect("unfinished jobs")
+            .is_empty(),
+        "no job may be enqueued against an incomplete catalog"
+    );
+}
+
+#[tokio::test]
+async fn a_package_qualified_queued_run_does_not_adopt_a_partially_identified_legacy_job() {
+    let dir = test_dir("legacy-partial-qualified");
+    let mut routes = HashMap::new();
+    routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
+    routes.insert("/page-0.bin".to_owned(), PNG.to_vec());
+    routes.insert("/page-1.bin".to_owned(), PNG.to_vec());
+    let (base, server) = image_server(routes, None).await;
+    let mut first = Spec::new(0, &base, true);
+    let mut second = Spec::new(1, &base, true);
+    first.name = "Same Source".to_owned();
+    second.name = first.name.clone();
+    let specs = vec![first, second.clone()];
+    seed(dir.path(), &specs);
+    {
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        store
+            .insert_job_with_source(
+                &second.chapter_url,
+                &second.series_url,
+                &second.name,
+                Some(&second.source_id),
+                None,
+            )
+            .expect("queue the partially identified job");
+    }
+    let output = dir.path().join("out");
+    let mut cli = queue_run(dir.path(), &output);
+    if let Command::Download { source, .. } = &mut cli.command {
+        *source = Some("dev.example.source2:201".to_owned());
+    }
+    let (code, stdout, stderr) = run(cli, factory(&base, specs)).await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["ok"], true, "data: {data}");
+    assert_eq!(
+        data["chapters"],
+        json!([]),
+        "the partially identified job must not run: {data}"
+    );
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let unfinished = store.find_unfinished_jobs().expect("unfinished jobs");
+    assert_eq!(
+        unfinished.len(),
+        1,
+        "the partially identified job must stay queued"
+    );
+    assert_eq!(
+        unfinished[0].source_id.as_deref(),
+        Some(second.source_id.as_str()),
+        "the recorded identity must be left as queued"
+    );
+    assert_eq!(
+        unfinished[0].jar_path, None,
+        "no artifact may be silently adopted for the ambiguous job"
+    );
+}
+
+#[tokio::test]
+async fn a_package_qualified_queued_run_runs_a_stable_job_beside_an_ambiguous_legacy_job() {
+    let dir = test_dir("legacy-mixed-qualified");
+    let mut routes = HashMap::new();
+    routes.insert("/cover.jpg".to_owned(), b"GIF89acover".to_vec());
+    routes.insert("/page-0.bin".to_owned(), PNG.to_vec());
+    routes.insert("/page-1.bin".to_owned(), PNG.to_vec());
+    let (base, server) = image_server(routes, None).await;
+    let mut first = Spec::new(0, &base, true);
+    let mut second = Spec::new(1, &base, true);
+    first.name = "Same Source".to_owned();
+    second.name = first.name.clone();
+    let specs = vec![first, second.clone()];
+    seed(dir.path(), &specs);
+    {
+        let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("open database");
+        let jar = dir
+            .path()
+            .join(&second.jar_path)
+            .to_string_lossy()
+            .into_owned();
+        store
+            .insert_job_with_source(
+                &second.chapter_url,
+                &second.series_url,
+                &second.name,
+                Some(&second.source_id),
+                Some(&jar),
+            )
+            .expect("queue the stable job");
+        store
+            .insert_job(&second.chapter_url, &second.series_url, &second.name)
+            .expect("queue the legacy job");
+    }
+    let output = dir.path().join("out");
+    let mut cli = queue_run(dir.path(), &output);
+    if let Command::Download { source, .. } = &mut cli.command {
+        *source = Some("dev.example.source2:201".to_owned());
+    }
+    let (code, stdout, stderr) = run(cli, factory(&base, specs)).await;
+    server.abort();
+
+    assert_eq!(code, 0, "stderr: {stderr}, stdout: {stdout}");
+    let data = parse(&stdout);
+    assert_eq!(data["ok"], true, "data: {data}");
+    assert_eq!(
+        data["chapterUrl"], second.chapter_url,
+        "the stable job must run: {data}"
+    );
+    let store = Store::open(dir.path().join("zxcp.sqlite3")).expect("reopen database");
+    let unfinished = store.find_unfinished_jobs().expect("unfinished jobs");
+    assert_eq!(
+        unfinished.len(),
+        1,
+        "the ambiguous legacy job must stay queued beside the stable job"
+    );
+    assert_eq!(unfinished[0].chapter_url, second.chapter_url);
+    assert_eq!(
+        unfinished[0].source_id, None,
+        "no source may be silently adopted for the ambiguous job"
+    );
+    assert_eq!(
+        unfinished[0].jar_path, None,
+        "no artifact may be silently adopted for the ambiguous job"
+    );
+}
+
+#[tokio::test]
 async fn a_selector_on_a_queued_run_downloads_only_matching_jobs() {
     let dir = test_dir("queued-selector");
     let mut routes = HashMap::new();

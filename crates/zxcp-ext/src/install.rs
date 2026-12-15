@@ -203,6 +203,29 @@ fn recover(data_dir: &Path, store: &Store) -> Result<()> {
     }
 }
 
+/// Replays leftover publish markers when a store open never reaches a
+/// prepare, so a crash between rename and commit is reconciled before a
+/// reader uses a stored path. Skipped while a live publisher holds the
+/// lock; that publisher owns its in-flight state. Removal markers and
+/// sweeps remain prepare-time only.
+pub(crate) fn replay_published_markers(data_dir: &Path, store: &Store) -> Result<()> {
+    if !store.begin_immediate_if_free()? {
+        return Ok(());
+    }
+    let extensions_dir = data_dir.join("extensions");
+    let markers = publish_markers(&extensions_dir);
+    match reconcile_markers_locked(&markers, store) {
+        Ok(discards) => {
+            store.finish_immediate(true)?;
+            discard_intents(&discards)
+        }
+        Err(error) => {
+            store.finish_immediate(false)?;
+            Err(error)
+        }
+    }
+}
+
 fn sweep_old_backups(extensions_dir: &Path, discards: &[(PathBuf, Option<PathBuf>)]) {
     // Backups of reconciled markers are discarded only after the transaction
     // commits, so the sweep must leave them for that discard.
@@ -348,7 +371,7 @@ pub fn select_signer(pinned: &str, digests: &[String]) -> Result<String> {
 /// trust pin one reconcilable sequence, and failed publication discards
 /// staging bytes. On success unfinished queued jobs are pointed at the
 /// new artifact, and the previous version's artifact is removed on a
-/// best-effort basis (a later prepare sweeps any remainder).
+/// best-effort basis.
 ///
 /// # Errors
 ///
@@ -419,14 +442,16 @@ fn publish(
                 return Ok(locked.outcome);
             }
             // The row is committed; cleanup failures here must not report a failed
-            // install. A leftover marker is reconciled by the next recovery, and a
-            // leftover stale artifact is swept by the next prepare.
+            // install. A leftover marker is reconciled by the next recovery. A
+            // missed previous-file removal leaves at most one unreferenced
+            // file per package behind (a same-version canonical name is not
+            // swept while the version matches); no row points at it.
             let _ = remove_path(&locked.marker_path);
             if let Some((_, backup)) = &locked.previous_backup {
                 discard_path(backup);
             }
             if let Some((previous, _)) = &locked.previous_backup
-                && !same_path(&previous.jar_path, &pending.final_path)
+                && !same_path(&previous.jar_path, Path::new(&locked.outcome.jar_path))
             {
                 let _ = remove_path(Path::new(&previous.jar_path));
             }
@@ -479,15 +504,15 @@ fn rollback_failed_publish(
             store,
             rollback_previous,
             rollback_backup,
-            &pending.final_path,
+            &failure.artifact_path,
             &pending.extension.package,
         )?;
     } else if failure.phase == PublishPhase::Artifact {
         match &failure.previous_backup {
             Some((_, backup)) if backup.is_file() => {
-                restore_backup(backup, &pending.final_path)?;
+                restore_backup(backup, &failure.artifact_path)?;
             }
-            _ => remove_path(&pending.final_path)?,
+            _ => remove_path(&failure.artifact_path)?,
         }
     }
     remove_path(&failure.marker_path)?;
@@ -517,6 +542,7 @@ struct PublishFailure {
     leave_intent: bool,
     previous_backup: Option<(InstalledExtension, PathBuf)>,
     marker_path: PathBuf,
+    artifact_path: PathBuf,
 }
 
 #[expect(
@@ -530,18 +556,29 @@ fn publish_locked(
     expected: Option<&InstalledExtension>,
 ) -> std::result::Result<LockedPublish, Box<PublishFailure>> {
     let marker_path = publish_marker_path(&pending.final_path);
-    let fail = |error, phase, previous_backup: Option<(InstalledExtension, PathBuf)>| {
+    let fail = |error,
+                phase,
+                previous_backup: Option<(InstalledExtension, PathBuf)>,
+                artifact_path: PathBuf| {
         Box::new(PublishFailure {
             error,
             phase,
             leave_intent: false,
             previous_backup,
             marker_path: marker_path.clone(),
+            artifact_path,
         })
     };
     let current_repository = store
         .find_repository(&pending.repository.index_url)
-        .map_err(|error| fail(error, PublishPhase::Marker, None))?;
+        .map_err(|error| {
+            fail(
+                error,
+                PublishPhase::Marker,
+                None,
+                pending.final_path.clone(),
+            )
+        })?;
     let current_repository = match current_repository {
         None => {
             return Err(fail(
@@ -550,6 +587,7 @@ fn publish_locked(
                 },
                 PublishPhase::Marker,
                 None,
+                pending.final_path.clone(),
             ));
         }
         Some(repository) if repository.signing_key != pending.repository.signing_key => {
@@ -560,13 +598,21 @@ fn publish_locked(
                 },
                 PublishPhase::Marker,
                 None,
+                pending.final_path.clone(),
             ));
         }
         Some(repository) => repository,
     };
     let existing = store
         .find_installed(&pending.extension.package)
-        .map_err(|error| fail(error, PublishPhase::Marker, None))?;
+        .map_err(|error| {
+            fail(
+                error,
+                PublishPhase::Marker,
+                None,
+                pending.final_path.clone(),
+            )
+        })?;
     if let Some(existing) = &existing
         && existing.version_code == pending.extension.version_code
         && existing.extension_lib == pending.extension.extension_lib
@@ -591,9 +637,18 @@ fn publish_locked(
             },
             PublishPhase::Marker,
             None,
+            pending.final_path.clone(),
         ));
     }
     let previous = existing;
+    // Same-path replacement: publish to a fresh generation path so the
+    // committed file is never overwritten before the row commits.
+    let generation_path = previous.as_ref().and_then(|row| {
+        same_path(&row.jar_path, &pending.final_path).then(|| generation_path(&pending.final_path))
+    });
+    let effective_path = generation_path
+        .clone()
+        .unwrap_or_else(|| pending.final_path.clone());
     let previous_backup = previous.as_ref().map(|row| {
         let backup = pending
             .final_path
@@ -604,13 +659,14 @@ fn publish_locked(
         package: pending.extension.package.clone(),
         version_code: pending.extension.version_code,
         version_name: pending.extension.version_name.clone(),
-        jar_path: pending.final_path.to_string_lossy().into_owned(),
+        jar_path: effective_path.to_string_lossy().into_owned(),
         signer_fingerprint: fingerprint.to_owned(),
         extension_lib: pending.extension.extension_lib.clone(),
         origin_index_url: Some(current_repository.index_url.clone()),
     };
     let mut backup_path: Option<PathBuf> = None;
     if let Some((_, backup)) = &previous_backup
+        && generation_path.is_none()
         && pending.final_path.exists()
     {
         let copied = fs::copy(&pending.final_path, backup)
@@ -618,7 +674,12 @@ fn publish_locked(
             .and_then(|_| sync_file(backup).map_err(|error| io_error(&error)))
             .and_then(|()| sync_parent_dir(backup).map_err(|error| io_error(&error)));
         if let Err(error) = copied {
-            return Err(fail(error, PublishPhase::Marker, previous_backup));
+            return Err(fail(
+                error,
+                PublishPhase::Marker,
+                previous_backup,
+                effective_path.clone(),
+            ));
         }
         backup_path = Some(backup.clone());
     }
@@ -630,19 +691,39 @@ fn publish_locked(
         expected_pin: pending.repository.signing_key.clone(),
     };
     if let Err(error) = write_publish_marker(&marker_path, &intent) {
-        return Err(fail(error, PublishPhase::Marker, previous_backup));
+        return Err(fail(
+            error,
+            PublishPhase::Marker,
+            previous_backup,
+            effective_path.clone(),
+        ));
     }
-    if let Err(error) = publish_artifact(pending) {
-        return Err(fail(error, PublishPhase::Artifact, previous_backup));
+    if let Err(error) = publish_artifact(&pending.staging_path, &effective_path) {
+        return Err(fail(
+            error,
+            PublishPhase::Artifact,
+            previous_backup,
+            effective_path.clone(),
+        ));
     }
     if let Err(error) = store.insert_installed(&installed) {
-        return Err(fail(error, PublishPhase::Row, previous_backup));
+        return Err(fail(
+            error,
+            PublishPhase::Row,
+            previous_backup,
+            effective_path.clone(),
+        ));
     }
     if let Some(previous) = &previous
-        && !same_path(&previous.jar_path, &pending.final_path)
+        && !same_path(&previous.jar_path, &effective_path)
         && let Err(error) = store.rewrite_queue_jar_path(&previous.jar_path, &installed.jar_path)
     {
-        return Err(fail(error, PublishPhase::Row, previous_backup));
+        return Err(fail(
+            error,
+            PublishPhase::Row,
+            previous_backup,
+            effective_path.clone(),
+        ));
     }
     if pending.repository.signing_key != fingerprint {
         match store.confirm_signing_key_if_expected(
@@ -652,7 +733,12 @@ fn publish_locked(
         ) {
             Ok(()) => {}
             Err(error @ (Error::FingerprintChanged { .. } | Error::RepositoryNotFound { .. })) => {
-                return Err(fail(error, PublishPhase::Row, previous_backup));
+                return Err(fail(
+                    error,
+                    PublishPhase::Row,
+                    previous_backup,
+                    effective_path.clone(),
+                ));
             }
             Err(error) => {
                 return Err(Box::new(PublishFailure {
@@ -661,6 +747,7 @@ fn publish_locked(
                     leave_intent: true,
                     previous_backup,
                     marker_path,
+                    artifact_path: effective_path,
                 }));
             }
         }
@@ -673,10 +760,10 @@ fn publish_locked(
     })
 }
 
-fn publish_artifact(pending: &PendingInstall) -> Result<()> {
-    sync_file(&pending.staging_path).map_err(|error| io_error(&error))?;
-    fs::rename(&pending.staging_path, &pending.final_path).map_err(|error| io_error(&error))?;
-    sync_parent_dir(&pending.final_path).map_err(|error| io_error(&error))
+fn publish_artifact(staging_path: &Path, target: &Path) -> Result<()> {
+    sync_file(staging_path).map_err(|error| io_error(&error))?;
+    fs::rename(staging_path, target).map_err(|error| io_error(&error))?;
+    sync_parent_dir(target).map_err(|error| io_error(&error))
 }
 
 fn rollback_to_previous(
@@ -724,6 +811,19 @@ struct PublishIntent {
 
 fn publish_marker_path(final_path: &Path) -> PathBuf {
     marker_path_next_to(final_path, ".publish")
+}
+
+/// Builds a fresh generation path next to `final_path` for a same-path
+/// replacement, so the previously committed artifact is never overwritten
+/// before the replacement commits.
+fn generation_path(final_path: &Path) -> PathBuf {
+    let mut name = final_path
+        .file_stem()
+        .map_or_else(std::ffi::OsString::new, |stem| stem.to_owned());
+    name.push("-");
+    name.push(unique_id());
+    name.push(".jar");
+    final_path.with_file_name(name)
 }
 
 /// Builds the marker path next to `path` from its file name alone, so a
@@ -915,15 +1015,9 @@ fn reconcile_intent(store: &Store, intent: &PublishIntent) -> Result<()> {
             )?;
             return Ok(());
         }
-        if !confirm_intent_pin(store, intent)? {
-            rollback_to_previous(
-                store,
-                intent.previous.as_ref(),
-                intent.backup_path.as_deref(),
-                intended_path,
-                &intent.intended.package,
-            )?;
-        }
+        // The intended row is durable, so publication committed before the
+        // marker could be discarded; a surviving marker never rolls it back.
+        let _ = confirm_intent_pin(store, intent)?;
         return Ok(());
     }
     // A marker owns only the transition it recorded: the intended row, or the
@@ -984,10 +1078,10 @@ fn confirm_intent_pin(store: &Store, intent: &PublishIntent) -> Result<bool> {
 /// artifact aside to a unique backup name, and the row deletion run under
 /// one immediate transaction, the publication lock, so a replacement cannot
 /// commit between the check and the delete. Artifacts are unlinked only
-/// after that transaction commits; a failure before the commit renames them
-/// back, so a failed database write never leaves the row pointing at a
-/// missing artifact. A leftover removal marker is reconciled by the next
-/// recovery.
+/// after that transaction commits; a failure before or during the commit
+/// renames them back, so a failed database write never leaves the row
+/// pointing at a missing artifact. A leftover removal marker is reconciled
+/// by the next recovery.
 ///
 /// # Errors
 ///
@@ -1015,19 +1109,46 @@ fn remove_inner(
         return Err(error);
     }
     match remove_locked(&store, data_dir, expected, before_artifacts) {
-        Ok(locked) => {
-            store.finish_immediate(true)?;
-            // The row delete is committed; cleanup failures here must not
-            // report a failed removal. A leftover marker is reconciled by
-            // the next recovery, and a leftover backup is swept by age.
-            if let Some(marker) = &locked.marker_path {
-                let _ = remove_path(marker);
+        Ok(locked) => match store.finish_immediate(true) {
+            Ok(()) => {
+                // The row delete is committed; cleanup failures here must not
+                // report a failed removal. A leftover marker is reconciled by
+                // the next recovery, and a leftover backup is swept by age.
+                if let Some(marker) = &locked.marker_path {
+                    let _ = remove_path(marker);
+                }
+                for backup in &locked.backups {
+                    discard_path(backup);
+                }
+                Ok(locked.removed)
             }
-            for backup in &locked.backups {
-                discard_path(backup);
+            Err(commit_error) => {
+                // The commit failed, so the row delete is not durable.
+                // Restore the renamed artifacts inside the transaction, as
+                // a failed removal does, then roll back instead of retrying
+                // the commit that just failed: the delete is already undone
+                // at the savepoint, so rolling back keeps the installed
+                // row. If the restore fails, the rollback leaves the marker
+                // and backups in place for the next recovery. The rollback
+                // is best-effort: its failure must not mask the commit or
+                // restore error, and the store drop rolls back on close.
+                let failure = RemovalFailure {
+                    error: commit_error,
+                    marker_path: locked.marker_path,
+                    pairs: locked.pairs,
+                };
+                match restore_failed_removal(&store, &failure) {
+                    Ok(()) => {
+                        let _ = store.finish_immediate(false);
+                    }
+                    Err(error) => {
+                        let _ = store.finish_immediate(false);
+                        return Err(error);
+                    }
+                }
+                Err(failure.error)
             }
-            Ok(locked.removed)
-        }
+        },
         Err(failure) => {
             // The write lock stays held until the filesystem rollback is
             // done: rolling back to the savepoint undoes the failed row
@@ -1051,6 +1172,7 @@ struct LockedRemoval {
     removed: InstalledExtension,
     marker_path: Option<PathBuf>,
     backups: Vec<PathBuf>,
+    pairs: Vec<(PathBuf, PathBuf)>,
 }
 
 struct RemovalFailure {
@@ -1141,6 +1263,7 @@ fn remove_locked(
             removed: current,
             marker_path: None,
             backups: Vec::new(),
+            pairs: Vec::new(),
         });
     }
     let pairs: Vec<(PathBuf, PathBuf)> = targets
@@ -1180,6 +1303,7 @@ fn remove_locked(
         removed: current,
         backups: pairs.iter().map(|(_, backup)| backup.clone()).collect(),
         marker_path: Some(marker_path),
+        pairs,
     })
 }
 
@@ -1723,18 +1847,18 @@ mod tests {
 
     #[test]
     fn recovery_fails_closed_when_the_backup_is_missing_for_a_same_path_update() {
+        // The committed artifact is missing and no backup can restore it.
         let dir = tempfile::tempdir().expect("temporary directory");
         let extensions = dir.path().join("extensions");
         fs::create_dir_all(&extensions).expect("create extensions directory");
         let database = dir.path().join("zxcp.sqlite3");
         let final_path = extensions.join("alpha.jar");
-        fs::write(&final_path, b"new artifact").expect("write published artifact");
         let intended = row("1.6.2", OTHER_FINGERPRINT, &final_path);
         let previous = row("1.6.1", FINGERPRINT, &final_path);
         {
             let mut store = Store::open(&database).expect("open database");
             store
-                .add_repository_with_extensions(&repository(CHANGED_FINGERPRINT), &[], &[])
+                .add_repository_with_extensions(&repository(FINGERPRINT), &[], &[])
                 .expect("store repository");
             store
                 .insert_installed(&intended)
@@ -1761,10 +1885,7 @@ mod tests {
                 .is_none(),
             "row survived a rollback with no backup for the same path"
         );
-        assert!(
-            !final_path.exists(),
-            "new bytes survived fail-closed rollback"
-        );
+        assert!(!marker.exists(), "publish marker survived recovery");
     }
 
     #[test]
@@ -1839,6 +1960,7 @@ mod tests {
             leave_intent: false,
             previous_backup: None,
             marker_path: publish_marker_path(&final_path),
+            artifact_path: final_path.clone(),
         };
         let database = dir.path().join("zxcp.sqlite3");
         let store = Store::open(&database).expect("open database");
@@ -2166,6 +2288,108 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_listing_open_after_a_same_path_crash_sees_the_previous_bytes() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let final_path = dir.path().join("extensions/alpha.jar");
+        let (database, previous) = seeded_previous(dir.path(), &final_path);
+        let pending = manual_update(dir.path(), &final_path);
+        let backup = final_path.with_extension("jar.backup-4242");
+        fs::copy(&final_path, &backup).expect("copy previous artifact to backup");
+        let intended = row("1.6.2", FINGERPRINT, &final_path);
+        let marker = write_intent(
+            &final_path,
+            &intended,
+            Some(&backup),
+            &previous,
+            FINGERPRINT,
+        );
+        fs::rename(&pending.staging_path, &final_path).expect("publish new bytes");
+
+        // A listing command opens the store directly; no prepare runs first.
+        let store = Store::open(&database).expect("open database for listing");
+        let listed = store
+            .find_installed("dev.example.alpha")
+            .expect("find row")
+            .expect("row survives");
+
+        assert_eq!(listed, previous);
+        assert_eq!(
+            fs::read(&listed.jar_path).expect("read listed artifact"),
+            b"old artifact",
+            "listing saw the uncommitted generation at the old row path"
+        );
+        assert!(!marker.exists(), "publish marker survived the listing open");
+    }
+
+    #[test]
+    fn a_same_path_replacement_publishes_to_a_generation_path() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let final_path = dir.path().join("extensions/alpha.jar");
+        let (database, previous) = seeded_previous(dir.path(), &final_path);
+        let mut pending = manual_update(dir.path(), &final_path);
+        pending.extension.version_code = 106_002;
+        pending.extension.version_name = "1.6.2".to_owned();
+
+        let outcome = finish(&database, pending, FINGERPRINT).expect("publish replacement");
+
+        assert_ne!(
+            outcome.jar_path,
+            final_path.to_string_lossy().into_owned(),
+            "replacement was recorded at the previously committed path"
+        );
+        assert_eq!(
+            fs::read(&outcome.jar_path).expect("read published artifact"),
+            b"new artifact"
+        );
+        let stored = Store::open(&database)
+            .expect("reopen database")
+            .find_installed("dev.example.alpha")
+            .expect("find row")
+            .expect("row exists");
+        assert_eq!(stored.jar_path, outcome.jar_path);
+        assert_eq!(stored.version_code, 106_002);
+        assert_ne!(stored, previous);
+        assert!(
+            !final_path.exists(),
+            "previous artifact survived the committed replacement"
+        );
+        assert!(
+            !publish_marker_path(&final_path).exists(),
+            "publish marker survived the committed replacement"
+        );
+    }
+
+    #[test]
+    fn opening_the_store_after_a_generation_crash_discards_the_uncommitted_generation() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let final_path = dir.path().join("extensions/alpha.jar");
+        let (database, previous) = seeded_previous(dir.path(), &final_path);
+        let generation_path = dir.path().join("extensions/alpha-generation.jar");
+        fs::write(&generation_path, b"new artifact").expect("write uncommitted generation");
+        let mut intended = row("1.6.2", FINGERPRINT, &generation_path);
+        intended.version_code = 106_002;
+        let marker = write_intent(&final_path, &intended, None, &previous, FINGERPRINT);
+
+        let store = Store::open(&database).expect("open database for listing");
+        let listed = store
+            .find_installed("dev.example.alpha")
+            .expect("find row")
+            .expect("row survives");
+
+        assert_eq!(listed, previous);
+        assert_eq!(
+            fs::read(&listed.jar_path).expect("read listed artifact"),
+            b"old artifact",
+            "listing saw bytes other than the previously committed generation"
+        );
+        assert!(
+            !generation_path.exists(),
+            "uncommitted generation survived the listing open"
+        );
+        assert!(!marker.exists(), "publish marker survived the listing open");
+    }
+
     #[cfg(unix)]
     #[test]
     fn recovery_reconciles_a_pending_marker_before_sweeping_its_aged_backup() {
@@ -2228,6 +2452,13 @@ mod tests {
         let backup = final_path.with_extension("jar.backup-4343");
         fs::copy(&final_path, &backup).expect("copy previous artifact to backup");
         let intended = row("1.6.2", OTHER_FINGERPRINT, &final_path);
+        // Record the intended row before the marker exists: opening the
+        // store replays publish markers, so a later open must already see
+        // the durable intended row, as after a real commit.
+        Store::open(&database)
+            .expect("reopen database")
+            .insert_installed(&intended)
+            .expect("insert intended row");
         let marker = write_intent(
             &final_path,
             &intended,
@@ -2236,10 +2467,6 @@ mod tests {
             FINGERPRINT,
         );
         fs::rename(&pending.staging_path, &final_path).expect("publish new bytes");
-        Store::open(&database)
-            .expect("reopen database")
-            .insert_installed(&intended)
-            .expect("insert intended row");
 
         let restarted = prepare(dir.path(), &database, "dev.example.alpha").expect("restart");
 
@@ -2262,7 +2489,12 @@ mod tests {
         );
     }
 
-    fn seeded_pinned_intent() -> (
+    // Seeds a pinned publish intent whose artifact bytes are already published.
+    // A committed seed also durably records the intended row, as the publish
+    // transaction does; a pending seed leaves the previous row current.
+    fn seeded_pinned_intent(
+        committed: bool,
+    ) -> (
         tempfile::TempDir,
         PathBuf,
         PathBuf,
@@ -2278,6 +2510,13 @@ mod tests {
         let backup = final_path.with_extension("jar.backup-6161");
         fs::copy(&final_path, &backup).expect("copy previous artifact to backup");
         let intended = row("1.6.2", FINGERPRINT, &final_path);
+        // Before the marker: Store::open replays publish markers.
+        if committed {
+            Store::open(&database)
+                .expect("reopen database")
+                .insert_installed(&intended)
+                .expect("insert intended row");
+        }
         let marker = write_intent(
             &final_path,
             &intended,
@@ -2286,19 +2525,15 @@ mod tests {
             FINGERPRINT,
         );
         fs::rename(&pending.staging_path, &final_path).expect("publish new bytes");
-        Store::open(&database)
-            .expect("reopen database")
-            .insert_installed(&intended)
-            .expect("insert intended row");
         (
             dir, database, final_path, marker, backup, previous, intended,
         )
     }
 
     #[test]
-    fn recovery_rolls_back_a_pinned_intent_after_the_repository_is_repinned() {
+    fn recovery_rolls_back_a_pending_pinned_intent_after_the_repository_is_repinned() {
         let (dir, database, final_path, marker, backup, previous, _intended) =
-            seeded_pinned_intent();
+            seeded_pinned_intent(false);
         let index_url = repository(FINGERPRINT).index_url;
         Store::open(&database)
             .expect("reopen database")
@@ -2323,9 +2558,9 @@ mod tests {
     }
 
     #[test]
-    fn recovery_rolls_back_a_pinned_intent_after_the_repository_is_removed() {
+    fn recovery_rolls_back_a_pending_pinned_intent_after_the_repository_is_removed() {
         let (dir, database, final_path, marker, backup, previous, _intended) =
-            seeded_pinned_intent();
+            seeded_pinned_intent(false);
         let index_url = repository(FINGERPRINT).index_url;
         Store::open(&database)
             .expect("reopen database")
@@ -2350,9 +2585,9 @@ mod tests {
     }
 
     #[test]
-    fn recovery_keeps_a_pinned_intent_when_the_pin_is_unchanged() {
+    fn recovery_keeps_a_committed_pinned_intent_when_the_pin_is_unchanged() {
         let (dir, database, final_path, marker, backup, _previous, intended) =
-            seeded_pinned_intent();
+            seeded_pinned_intent(true);
 
         let store = Store::open(&database).expect("open database");
         recover(dir.path(), &store).expect("reconcile publish marker");
@@ -2367,6 +2602,156 @@ mod tests {
         );
         assert!(!marker.exists(), "publish marker survived recovery");
         assert!(!backup.exists(), "backup survived recovery");
+    }
+
+    #[test]
+    fn recovery_keeps_a_committed_install_after_the_repository_is_repinned() {
+        let (dir, database, final_path, marker, backup, _previous, intended) =
+            seeded_pinned_intent(true);
+        let index_url = repository(FINGERPRINT).index_url;
+        // Rotate on a raw connection: opening the store would replay the
+        // surviving marker before the rotation.
+        let rotation = rusqlite::Connection::open(&database).expect("open rotation connection");
+        rotation
+            .execute(
+                "UPDATE repos SET signing_key = ?1 WHERE index_url = ?2 AND signing_key = ?3",
+                rusqlite::params![CHANGED_FINGERPRINT, index_url, FINGERPRINT],
+            )
+            .expect("re-pin repository");
+        drop(rotation);
+        assert!(marker.exists(), "publish marker did not survive the re-pin");
+
+        let store = Store::open(&database).expect("open database");
+        recover(dir.path(), &store).expect("reconcile publish marker");
+
+        assert_eq!(
+            store.find_installed("dev.example.alpha").expect("find row"),
+            Some(intended.clone()),
+            "committed install was rolled back after a re-pin"
+        );
+        assert_eq!(
+            fs::read(&final_path).expect("read published bytes"),
+            b"new artifact",
+            "committed bytes were replaced after a re-pin"
+        );
+        assert!(!marker.exists(), "publish marker survived recovery");
+        assert!(!backup.exists(), "backup survived recovery");
+
+        recover(dir.path(), &store).expect("repeat recovery");
+        assert_eq!(
+            store.find_installed("dev.example.alpha").expect("find row"),
+            Some(intended),
+            "repeated recovery removed the committed install"
+        );
+        assert_eq!(
+            fs::read(&final_path).expect("read published bytes"),
+            b"new artifact",
+            "repeated recovery replaced the committed bytes"
+        );
+    }
+
+    #[test]
+    fn recovery_keeps_a_committed_install_after_the_repository_is_removed() {
+        let (dir, database, final_path, marker, backup, _previous, intended) =
+            seeded_pinned_intent(true);
+        let index_url = repository(FINGERPRINT).index_url;
+        let rotation = rusqlite::Connection::open(&database).expect("open rotation connection");
+        rotation
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("enable foreign keys");
+        rotation
+            .execute(
+                "DELETE FROM repos WHERE index_url = ?1",
+                rusqlite::params![index_url],
+            )
+            .expect("remove repository");
+        drop(rotation);
+        assert!(
+            marker.exists(),
+            "publish marker did not survive the removal"
+        );
+
+        let store = Store::open(&database).expect("open database");
+        recover(dir.path(), &store).expect("reconcile publish marker");
+
+        assert_eq!(
+            store.find_installed("dev.example.alpha").expect("find row"),
+            Some(intended.clone()),
+            "committed install was rolled back after repository removal"
+        );
+        assert_eq!(
+            fs::read(&final_path).expect("read published bytes"),
+            b"new artifact",
+            "committed bytes were replaced after repository removal"
+        );
+        assert!(!marker.exists(), "publish marker survived recovery");
+        assert!(!backup.exists(), "backup survived recovery");
+
+        recover(dir.path(), &store).expect("repeat recovery");
+        assert_eq!(
+            store.find_installed("dev.example.alpha").expect("find row"),
+            Some(intended),
+            "repeated recovery removed the committed install"
+        );
+        assert_eq!(
+            fs::read(&final_path).expect("read published bytes"),
+            b"new artifact",
+            "repeated recovery replaced the committed bytes"
+        );
+    }
+
+    #[test]
+    fn recovery_keeps_a_committed_fresh_install_after_the_repository_is_repinned() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let extensions = dir.path().join("extensions");
+        fs::create_dir_all(&extensions).expect("create extensions directory");
+        let database = dir.path().join("zxcp.sqlite3");
+        let final_path = extensions.join("alpha.jar");
+        fs::write(&final_path, b"new artifact").expect("write published artifact");
+        let intended = row("1.6.2", FINGERPRINT, &final_path);
+        {
+            let mut store = Store::open(&database).expect("open database");
+            store
+                .add_repository_with_extensions(&repository(FINGERPRINT), &[], &[])
+                .expect("store repository");
+            store
+                .insert_installed(&intended)
+                .expect("insert intended row");
+        }
+        let intent = PublishIntent {
+            intended: intended.clone(),
+            backup_path: None,
+            previous: None,
+            index_url: repository(FINGERPRINT).index_url,
+            expected_pin: FINGERPRINT.to_owned(),
+        };
+        let marker = publish_marker_path(&final_path);
+        write_publish_marker(&marker, &intent).expect("write publish marker");
+        let index_url = repository(FINGERPRINT).index_url;
+        let rotation = rusqlite::Connection::open(&database).expect("open rotation connection");
+        rotation
+            .execute(
+                "UPDATE repos SET signing_key = ?1 WHERE index_url = ?2 AND signing_key = ?3",
+                rusqlite::params![CHANGED_FINGERPRINT, index_url, FINGERPRINT],
+            )
+            .expect("re-pin repository");
+        drop(rotation);
+        assert!(marker.exists(), "publish marker did not survive the re-pin");
+
+        let store = Store::open(&database).expect("open database");
+        recover(dir.path(), &store).expect("reconcile publish marker");
+
+        assert_eq!(
+            store.find_installed("dev.example.alpha").expect("find row"),
+            Some(intended),
+            "committed fresh install was rolled back after a re-pin"
+        );
+        assert_eq!(
+            fs::read(&final_path).expect("read published bytes"),
+            b"new artifact",
+            "committed fresh bytes were removed after a re-pin"
+        );
+        assert!(!marker.exists(), "publish marker survived recovery");
     }
 
     #[test]
@@ -2968,8 +3353,9 @@ mod tests {
              the write lock was released before filesystem rollback"
         );
 
-        finish(&database, pending_v3, FINGERPRINT).expect("publish v3 after the rollback");
-        let mut expected_v3 = row("1.6.3", FINGERPRINT, &final_path);
+        let outcome =
+            finish(&database, pending_v3, FINGERPRINT).expect("publish v3 after the rollback");
+        let mut expected_v3 = row("1.6.3", FINGERPRINT, Path::new(&outcome.jar_path));
         expected_v3.version_code = 106_003;
         expected_v3.origin_index_url = Some("http://127.0.0.1:1/index.pb".to_owned());
         assert_eq!(
@@ -2978,7 +3364,7 @@ mod tests {
             "v3 publish after the rollback was not recorded"
         );
         assert_eq!(
-            fs::read(&final_path).expect("read v3 artifact"),
+            fs::read(&outcome.jar_path).expect("read v3 artifact"),
             b"v3 artifact",
             "v3 publish after the rollback did not keep its artifact"
         );
@@ -3279,6 +3665,97 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "removal marker survived: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn a_removal_commit_failure_restores_the_renamed_artifacts() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let name = artifact_name("dev.example.alpha");
+        let extensions = dir.path().join("extensions");
+        let v1_path = extensions.join(format!("{name}-106001.jar"));
+        let (database, previous) = seeded_previous(dir.path(), &v1_path);
+        let stale_path = extensions.join(format!("{name}-106000.jar"));
+        fs::write(&stale_path, b"stale artifact").expect("write stale artifact");
+
+        // A reader holding a snapshot blocks the remover's COMMIT past its
+        // busy timeout, so the removal transaction cannot commit.
+        let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let reader_database = database.clone();
+        let reader = std::thread::spawn(move || {
+            let connection =
+                rusqlite::Connection::open(&reader_database).expect("open reader database");
+            connection
+                .execute_batch("BEGIN;")
+                .expect("begin reader snapshot");
+            let count: i64 = connection
+                .query_row("SELECT COUNT(*) FROM installed_extensions", [], |row| {
+                    row.get(0)
+                })
+                .expect("read in reader snapshot");
+            assert_eq!(count, 1, "reader snapshot saw the wrong row count");
+            snapshot_tx.send(()).expect("signal reader snapshot");
+            let _ = release_rx.recv();
+            let _ = connection.execute_batch("ROLLBACK;");
+        });
+        snapshot_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("reader acquired its snapshot");
+
+        let result = remove_inner(dir.path(), &database, &previous, &|| {});
+
+        release_tx.send(()).expect("release reader snapshot");
+        reader.join().expect("reader thread finishes");
+
+        assert!(
+            matches!(
+                &result,
+                Err(Error::Database(rusqlite::Error::SqliteFailure(failure, _)))
+                    if failure.code == rusqlite::ffi::ErrorCode::DatabaseBusy
+            ),
+            "removal did not fail with a busy commit while a reader held a snapshot: {result:?}"
+        );
+        assert_eq!(
+            fs::read(&v1_path).expect("read restored current artifact"),
+            b"old artifact",
+            "commit failure left the row pointing at a missing current artifact"
+        );
+        assert_eq!(
+            fs::read(&stale_path).expect("read restored stale artifact"),
+            b"stale artifact",
+            "commit failure did not restore the renamed stale artifact"
+        );
+        let store = Store::open(&database).expect("reopen database");
+        assert_eq!(
+            store.find_installed("dev.example.alpha").expect("find row"),
+            Some(previous.clone()),
+            "failed removal did not keep the installed row"
+        );
+        drop(store);
+        let leftovers: Vec<_> = fs::read_dir(&extensions)
+            .expect("read extensions")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".remove") || name.contains(".jar.backup-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "marker or renamed backup survived the failed removal: {leftovers:?}"
+        );
+
+        // The restored installation can be removed by a retry.
+        let removed = remove(dir.path(), &database, &previous).expect("retry the removal");
+        assert_eq!(removed, previous, "retry returned the wrong row");
+        assert!(!v1_path.exists(), "current artifact survived the retry");
+        assert!(!stale_path.exists(), "stale artifact survived the retry");
+        assert!(
+            Store::open(&database)
+                .expect("reopen database")
+                .find_installed("dev.example.alpha")
+                .expect("find row")
+                .is_none(),
+            "retry did not remove the installed row"
         );
     }
 

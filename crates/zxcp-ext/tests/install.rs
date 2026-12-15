@@ -220,6 +220,7 @@ fn a_failed_publication_discards_staging_and_records_nothing() {
         Preparation::AlreadyInstalled(_) => panic!("unexpected no-op"),
     };
     fs::create_dir_all(&pending.final_path).expect("block the final path with a directory");
+    let blocked_path = pending.final_path.clone();
 
     let error = install::finish(&database, pending, FINGERPRINT).expect_err("publication fails");
     server.join().expect("server thread");
@@ -232,6 +233,9 @@ fn a_failed_publication_discards_staging_and_records_nothing() {
         staging_is_empty(dir.path()),
         "staging file survived the failed publication"
     );
+    // Opening the store replays the leftover publish intent; the blocking
+    // directory must be cleared before that reconciliation can proceed.
+    fs::remove_dir(&blocked_path).expect("clear the blocking directory");
     let store = Store::open(&database).expect("reopen database");
     assert!(
         store.find_installed(PACKAGE).expect("find row").is_none(),
@@ -703,7 +707,7 @@ fn reinstalling_the_same_version_after_the_jar_was_deleted_restores_it() {
 
     assert!(!outcome.already_installed);
     assert_eq!(
-        fs::read(&final_path).expect("read restored artifact"),
+        fs::read(&outcome.jar_path).expect("read restored artifact"),
         b"restored artifact"
     );
     let stored = Store::open(&database)
@@ -712,7 +716,7 @@ fn reinstalling_the_same_version_after_the_jar_was_deleted_restores_it() {
         .expect("find row")
         .expect("row exists");
     assert_eq!(stored.version_code, 106_001);
-    assert_eq!(stored.jar_path, final_path.to_string_lossy().into_owned());
+    assert_eq!(stored.jar_path, outcome.jar_path);
 
     let third = install::prepare(dir.path(), &database, PACKAGE).expect("prepare again");
     assert!(
@@ -742,7 +746,7 @@ fn publishing_the_same_version_restores_a_jar_deleted_before_publish() {
 
     assert!(!outcome.already_installed);
     assert_eq!(
-        fs::read(&final_path).expect("read restored artifact"),
+        fs::read(&outcome.jar_path).expect("read restored artifact"),
         b"restored artifact"
     );
     assert!(publish_leftovers(dir.path()).is_empty());
@@ -1083,7 +1087,7 @@ fn publishing_over_an_existing_destination_replaces_it_without_a_marker() {
 
     assert!(!outcome.already_installed);
     assert_eq!(
-        fs::read(&final_path).expect("read replaced artifact"),
+        fs::read(&outcome.jar_path).expect("read replaced artifact"),
         b"new artifact"
     );
     let leftovers: Vec<String> = fs::read_dir(final_path.parent().expect("extensions directory"))
@@ -1099,6 +1103,7 @@ fn publishing_over_an_existing_destination_replaces_it_without_a_marker() {
         .expect("find row")
         .expect("row exists");
     assert_eq!(stored.version_name, "1.6.2");
+    assert_eq!(stored.jar_path, outcome.jar_path);
 }
 
 #[test]

@@ -24,7 +24,7 @@ pub use error::BridgeError;
 pub use frame::MAX_FRAME_BYTES;
 pub use java::{
     CandidateKind, CommandProbe, JAVA_PROBE_TIMEOUT, JavaCandidate, JavaError, JavaSources,
-    VersionProbe, java_major_version, resolve_java,
+    VersionProbe, java_major_version, resolve_java, resolve_java_candidate,
 };
 pub use jre::{
     AssetFetcher, AssetQuery, HttpFetcher, JreError, ManagedJre, asset_query,
@@ -33,7 +33,7 @@ pub use jre::{
 };
 pub use process::{
     BoxedTransport, BridgeTransport, CHILD_SHUTDOWN_TIMEOUT, SpawnTransport, TransportFuture,
-    drain_stderr, spawn_bridge, wait_for_reaps,
+    drain_stderr, spawn_bridge, terminate_child_groups, wait_for_reaps,
 };
 pub use session::BridgeSession;
 pub use source::{

@@ -743,12 +743,19 @@ fn migration_13_keeps_legacy_rows_with_null_origin() {
                  INSERT INTO repos (name, index_url, badge, website, signing_key)
                      VALUES ('Comic Repository', '{INDEX_URL}', 'verified', '', '{FINGERPRINT}');
                  INSERT INTO index_extensions (repo_id, package, name, version_code, version_name, extension_lib, jar_url)
-                     VALUES (1, 'dev.example.alpha', 'Extension', 1, '1.6.1', '1.6', NULL);
-                 INSERT INTO installed_extensions
-                     (package, version_code, version_name, jar_path, signer_fingerprint, extension_lib)
-                     VALUES ('dev.example.alpha', 1, '1.6.1', '{jar_text}', '{FINGERPRINT}', '1.6');"
+                     VALUES (1, 'dev.example.alpha', 'Extension', 1, '1.6.1', '1.6', NULL);"
             ))
             .expect("create version 12 schema and rows");
+        // Bind the JAR path as a parameter: interpolating it into the SQL
+        // text breaks when the temporary path holds an apostrophe.
+        connection
+            .execute(
+                "INSERT INTO installed_extensions
+                     (package, version_code, version_name, jar_path, signer_fingerprint, extension_lib)
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                rusqlite::params!["dev.example.alpha", 1, "1.6.1", jar_text, FINGERPRINT, "1.6"],
+            )
+            .expect("insert legacy installed row");
     }
 
     let store = Store::open(&path).expect("migrate version 12 database");
@@ -846,10 +853,11 @@ fn removing_an_unchanged_inspected_repository_deletes_it() {
         .expect("find repository")
         .expect("repository exists");
 
-    store
+    let kept = store
         .remove_repository_if_unchanged(&inspected)
         .expect("remove unchanged repository");
 
+    assert_eq!(kept, 0);
     assert_eq!(
         store.list_repositories().expect("list"),
         [] as [zxcp_ext::Repository; 0]
@@ -858,6 +866,120 @@ fn removing_an_unchanged_inspected_repository_deletes_it() {
         .remove_repository_if_unchanged(&inspected)
         .expect_err("removed repository is not found again");
     assert!(matches!(error, Error::RepositoryNotFound { .. }));
+}
+
+#[test]
+fn removal_recounts_installed_extensions_inside_the_delete_transaction() {
+    let (_temp_dir, path) = temp_db("remove-recount");
+    let dir = path.parent().expect("test directory");
+    let jar = dir.join("alpha.jar");
+    let beta_jar = dir.join("beta.jar");
+    fs::write(&jar, b"artifact").expect("write artifact");
+    fs::write(&beta_jar, b"artifact").expect("write second artifact");
+    let mut store = Store::open(&path).expect("open database");
+    store
+        .add_repository_with_extensions(
+            &repository(INDEX_URL, FINGERPRINT),
+            &[],
+            &[
+                extension("dev.example.alpha", 1),
+                extension("dev.example.beta", 1),
+            ],
+        )
+        .expect("store repository");
+    // A legacy row without a recorded origin, counted by index overlap.
+    store
+        .insert_installed(&installed_with_origin("dev.example.alpha", &jar, None))
+        .expect("record installation before inspection");
+    let inspected = store
+        .find_repository(INDEX_URL)
+        .expect("find repository")
+        .expect("repository exists");
+    assert_eq!(
+        store
+            .installed_count_for_index_url(INDEX_URL)
+            .expect("count at inspection"),
+        1
+    );
+    // An install from this repository commits after inspection.
+    store
+        .insert_installed(&installed_with_origin(
+            "dev.example.beta",
+            &beta_jar,
+            Some(INDEX_URL),
+        ))
+        .expect("record installation after inspection");
+
+    let kept = store
+        .remove_repository_if_unchanged(&inspected)
+        .expect("remove unchanged repository");
+
+    assert_eq!(kept, 2);
+    assert_eq!(
+        store.list_repositories().expect("list"),
+        [] as [zxcp_ext::Repository; 0]
+    );
+    assert!(
+        store
+            .find_installed("dev.example.alpha")
+            .expect("find installed")
+            .is_some()
+    );
+    assert!(
+        store
+            .find_installed("dev.example.beta")
+            .expect("find installed")
+            .is_some()
+    );
+}
+
+#[test]
+fn removal_reports_an_install_that_committed_after_a_zero_inspection() {
+    let (_temp_dir, path) = temp_db("remove-recount-zero");
+    let dir = path.parent().expect("test directory");
+    let jar = dir.join("alpha.jar");
+    fs::write(&jar, b"artifact").expect("write artifact");
+    let mut store = Store::open(&path).expect("open database");
+    store
+        .add_repository_with_extensions(
+            &repository(INDEX_URL, FINGERPRINT),
+            &[],
+            &[extension("dev.example.alpha", 1)],
+        )
+        .expect("store repository");
+    let inspected = store
+        .find_repository(INDEX_URL)
+        .expect("find repository")
+        .expect("repository exists");
+    assert_eq!(
+        store
+            .installed_count_for_index_url(INDEX_URL)
+            .expect("count at inspection"),
+        0
+    );
+    store
+        .insert_installed(&installed_with_origin(
+            "dev.example.alpha",
+            &jar,
+            Some(INDEX_URL),
+        ))
+        .expect("record installation after inspection");
+
+    let kept = store
+        .remove_repository_if_unchanged(&inspected)
+        .expect("remove unchanged repository");
+
+    assert_eq!(kept, 1);
+    assert_eq!(
+        store.list_repositories().expect("list"),
+        [] as [zxcp_ext::Repository; 0]
+    );
+    assert!(
+        store
+            .find_installed("dev.example.alpha")
+            .expect("find installed")
+            .is_some()
+    );
 }
 
 #[test]
@@ -1092,6 +1214,52 @@ fn a_stable_identity_match_wins_over_a_legacy_name_match() {
             .expect("queue job matching both identities"),
         stable
     );
+    assert_eq!(store.find_unfinished_jobs().expect("list jobs").len(), 2);
+}
+
+#[test]
+fn reusing_a_legacy_job_preserves_the_explicit_source_identity() {
+    let (_dir, path) = temp_db("legacy-explicit-identity");
+    let store = Store::open(&path).expect("open database");
+
+    let legacy = store
+        .insert_job(
+            "https://series.test/a/50",
+            "https://series.test/a",
+            "Shared Name",
+        )
+        .expect("queue legacy job");
+    let reused = store
+        .insert_job_with_source(
+            "https://series.test/a/50",
+            "https://series.test/a",
+            "Shared Name",
+            Some("102"),
+            Some("/tmp/extension-2.jar"),
+        )
+        .expect("queue with the selected source identity");
+
+    assert_eq!(reused, legacy);
+    let found = store
+        .find_unfinished_job_for("https://series.test/a/50", "102", "/tmp/extension-2.jar")
+        .expect("look up by the selected identity")
+        .expect("the reused job keeps the selected identity");
+    assert_eq!(found.id, legacy);
+    assert_eq!(found.source_id.as_deref(), Some("102"));
+    assert_eq!(found.jar_path.as_deref(), Some("/tmp/extension-2.jar"));
+    assert_eq!(store.find_unfinished_jobs().expect("list jobs").len(), 1);
+
+    // The other same-named source stays a separate job.
+    let other = store
+        .insert_job_with_source(
+            "https://series.test/a/50",
+            "https://series.test/a",
+            "Shared Name",
+            Some("101"),
+            Some("/tmp/extension-1.jar"),
+        )
+        .expect("queue the other same-named source");
+    assert_ne!(other, legacy);
     assert_eq!(store.find_unfinished_jobs().expect("list jobs").len(), 2);
 }
 

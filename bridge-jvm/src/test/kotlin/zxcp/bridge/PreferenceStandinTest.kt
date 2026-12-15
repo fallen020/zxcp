@@ -409,6 +409,50 @@ class PreferenceStandinTest {
     }
 
     @Test
+    fun `maximally encoded and long store names stay within the component limit and keep separate files`() {
+        val directory = Files.createTempDirectory("zxcp-data-").toFile()
+        val previous = System.getProperty("zxcp.dataDir")
+        try {
+            System.setProperty("zxcp.dataDir", directory.absolutePath)
+            val stores =
+                listOf(
+                    "a ".repeat(50) to "encoded",
+                    "a ".repeat(50) + "x" to "encoded-tail",
+                    "a".repeat(300) to "plain-long",
+                    "界".repeat(100) to "wide-long",
+                )
+            for ((name, marker) in stores) {
+                PreferenceManager
+                    .getSharedPreferences(Context(), name)
+                    .edit()
+                    .putString("v", marker)
+                    .apply()
+            }
+
+            val root = File(directory, "preferences")
+            val files = root.walkTopDown().filter { it.isFile }.toList()
+            assertTrue(files.isNotEmpty(), "expected store files under ${root.path}")
+            for (file in files) {
+                assertTrue(
+                    file.name.toByteArray(Charsets.UTF_8).size <= 255,
+                    "component exceeds 255 bytes: ${file.name}",
+                )
+            }
+            val properties = files.filter { it.name.endsWith(".properties") }
+            assertEquals(stores.size, properties.size, "expected one store file per name, got $properties")
+            val markers = properties.map { InMemorySharedPreferences(it).getString("v", null) }.toSet()
+            assertEquals(stores.map { it.second }.toSet(), markers)
+        } finally {
+            if (previous == null) {
+                System.clearProperty("zxcp.dataDir")
+            } else {
+                System.setProperty("zxcp.dataDir", previous)
+            }
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `preference files are created private and rewrites keep them private`() {
         val directory = Files.createTempDirectory("zxcp-prefs-").toFile()
         try {

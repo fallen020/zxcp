@@ -616,38 +616,70 @@ pub(crate) async fn run_repo_remove(
             json,
         );
     }
-    if installed_count > 0 && !yes {
-        let prompt = format!(
-            "repository {} ({}) has {installed_count} installed extension(s); remove it? [y/N]",
-            escape_terminal(&target.name),
-            target.index_url
-        );
-        let accepted = confirm_prompt(&prompt, yes, stderr, confirmation).await;
-        if !accepted {
-            return Failure::ConfirmationRequired.report_with_details(
-                stdout,
-                stderr,
-                "removal needs confirmation because installed extensions came from this repository; pass --yes or answer y at the prompt to confirm",
-                json,
-                &json!({
-                    "installedExtensions": installed_count,
-                    "indexUrl": target.index_url,
-                }),
-            );
+    if !yes {
+        // Prompt with the inspected count, then re-read it before deleting and
+        // prompt again while the count grows past what was shown. An install can
+        // still commit between the last re-read and the delete transaction, so
+        // the prompt can lag by that install; the reported count always comes
+        // from inside the delete transaction.
+        let mut count = installed_count;
+        let mut shown_count = 0;
+        loop {
+            if count > shown_count {
+                let prompt = format!(
+                    "repository {} ({}) has {count} installed extension(s); remove it? [y/N]",
+                    escape_terminal(&target.name),
+                    target.index_url
+                );
+                let accepted = confirm_prompt(&prompt, yes, stderr, confirmation).await;
+                if !accepted {
+                    return Failure::ConfirmationRequired.report_with_details(
+                        stdout,
+                        stderr,
+                        "removal needs confirmation because installed extensions came from this repository; pass --yes or answer y at the prompt to confirm",
+                        json,
+                        &json!({
+                            "installedExtensions": count,
+                            "indexUrl": target.index_url,
+                        }),
+                    );
+                }
+                shown_count = count;
+            }
+            let fresh_database = database.clone();
+            let fresh_url = target.index_url.clone();
+            let fresh = match tokio::task::spawn_blocking(move || {
+                let store = Store::open(&fresh_database)?;
+                store.installed_count_for_index_url(&fresh_url)
+            })
+            .await
+            {
+                Ok(Ok(fresh)) => fresh,
+                Ok(Err(error)) => {
+                    return Failure::Error.report(stdout, stderr, &error.to_string(), json);
+                }
+                Err(error) => {
+                    return Failure::Error.report(stdout, stderr, &error.to_string(), json);
+                }
+            };
+            if fresh <= shown_count {
+                break;
+            }
+            count = fresh;
         }
     }
     let remove_database = database.clone();
     let inspected = target.clone();
-    match tokio::task::spawn_blocking(move || {
+    let installed_count = match tokio::task::spawn_blocking(move || {
         let store = Store::open(&remove_database)?;
         store.remove_repository_if_unchanged(&inspected)
     })
     .await
     {
-        Ok(Ok(())) => {}
+        Ok(Ok(kept)) => kept,
         Ok(Err(error)) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
         Err(error) => return Failure::Error.report(stdout, stderr, &error.to_string(), json),
-    }
+    };
     let data = json!({
         "ok": true,
         "command": "repo remove",

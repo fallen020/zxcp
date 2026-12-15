@@ -60,6 +60,13 @@ impl JobHandle for RecordingJob {
         std::future::ready(Ok(()))
     }
 
+    fn verify_claim(
+        &self,
+        _staging: &Path,
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
     fn fail(
         &self,
         staging: Option<&Path>,
@@ -98,6 +105,13 @@ impl JobHandle for FailingFinishJob {
         _downloaded: usize,
     ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
         std::future::ready(Err(FinishError::Other("database is locked".to_owned())))
+    }
+
+    fn verify_claim(
+        &self,
+        _staging: &Path,
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
+        std::future::ready(Ok(()))
     }
 
     fn fail(
@@ -146,6 +160,144 @@ impl JobHandle for GatedClaimLostJob {
         }
     }
 
+    fn verify_claim(
+        &self,
+        _staging: &Path,
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn fail(
+        &self,
+        _staging: Option<&Path>,
+        _total: usize,
+        _downloaded: usize,
+        _error: &str,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+}
+
+/// A job whose finish blocks until released, then returns Ok.
+struct GatedFinishJob {
+    entered: mpsc::UnboundedSender<()>,
+    release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+}
+
+impl JobHandle for GatedFinishJob {
+    fn start(
+        &self,
+        _staging: &Path,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn finish(
+        &self,
+        _staging: &Path,
+        _total: usize,
+        _downloaded: usize,
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
+        let entered = self.entered.clone();
+        let release = Arc::clone(&self.release);
+        async move {
+            let _ = entered.send(());
+            let receiver = release.lock().expect("release is usable").take();
+            if let Some(receiver) = receiver {
+                let _ = receiver.await;
+            }
+            Ok(())
+        }
+    }
+
+    fn verify_claim(
+        &self,
+        _staging: &Path,
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn fail(
+        &self,
+        _staging: Option<&Path>,
+        _total: usize,
+        _downloaded: usize,
+        _error: &str,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+}
+
+/// A job whose claim is already lost before anything is published.
+struct ClaimLostBeforePublishJob;
+
+impl JobHandle for ClaimLostBeforePublishJob {
+    fn start(
+        &self,
+        _staging: &Path,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn verify_claim(
+        &self,
+        _staging: &Path,
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
+        std::future::ready(Err(FinishError::ClaimLost(
+            "job 1 result was not recorded because this run no longer holds the claim on it"
+                .to_owned(),
+        )))
+    }
+
+    fn finish(
+        &self,
+        _staging: &Path,
+        _total: usize,
+        _downloaded: usize,
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
+        std::future::poll_fn(|_| {
+            panic!("finish must not run when claim verification fails before publishing")
+        })
+    }
+
+    fn fail(
+        &self,
+        _staging: Option<&Path>,
+        _total: usize,
+        _downloaded: usize,
+        _error: &str,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+}
+
+/// A job whose claim check hits a transient store error before publishing.
+struct OtherVerifyJob;
+
+impl JobHandle for OtherVerifyJob {
+    fn start(
+        &self,
+        _staging: &Path,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn verify_claim(
+        &self,
+        _staging: &Path,
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
+        std::future::ready(Err(FinishError::Other("database is locked".to_owned())))
+    }
+
+    fn finish(
+        &self,
+        _staging: &Path,
+        _total: usize,
+        _downloaded: usize,
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
     fn fail(
         &self,
         _staging: Option<&Path>,
@@ -174,6 +326,13 @@ impl JobHandle for PanicFinishJob {
         _downloaded: usize,
     ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
         std::future::poll_fn(|_| panic!("simulated crash between rename and finish"))
+    }
+
+    fn verify_claim(
+        &self,
+        _staging: &Path,
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
+        std::future::ready(Ok(()))
     }
 
     fn fail(
@@ -797,15 +956,23 @@ async fn a_stale_worker_finish_refusal_removes_only_its_published_files() {
     let zombie = zombie_task
         .await
         .expect("zombie task")
-        .expect("stale finish refusal stays a warning");
-    assert_eq!(zombie.path, zombie_destination);
+        .expect_err("claim loss after publishing is a failure");
     assert!(
-        zombie
-            .warning
-            .as_deref()
-            .is_some_and(|warning| warning.contains("no longer holds the claim")),
-        "unexpected zombie warning: {:?}",
-        zombie.warning
+        zombie.message.contains("no longer holds the claim"),
+        "unexpected zombie failure: {}",
+        zombie.message
+    );
+    assert!(
+        !zombie
+            .message
+            .contains(&zombie_destination.display().to_string()),
+        "failure names the archive path its cleanup deleted: {}",
+        zombie.message
+    );
+    assert!(
+        !zombie.message.contains(&zombie_cover.display().to_string()),
+        "failure names the cover path its cleanup deleted: {}",
+        zombie.message
     );
 
     assert!(
@@ -823,6 +990,553 @@ async fn a_stale_worker_finish_refusal_removes_only_its_published_files() {
     );
     assert!(successor.cover.is_file(), "successor cover was removed");
     assert_eq!(archive_names(&series), ["Chapter 012.5-2.cbz"]);
+}
+
+#[tokio::test]
+async fn a_predecessor_finish_refusal_keeps_the_files_its_successor_adopted() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let series = series_dir(root.path());
+
+    let (finish_entered_tx, mut finish_entered_rx) = mpsc::unbounded_channel::<()>();
+    let (finish_release_tx, finish_release_rx) = oneshot::channel::<()>();
+    let predecessor_job = GatedClaimLostJob {
+        entered: finish_entered_tx,
+        release: Arc::new(Mutex::new(Some(finish_release_rx))),
+    };
+    let predecessor_fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+    let predecessor_chapter = request(root.path());
+    let predecessor_task = tokio::spawn(async move {
+        download_chapter(
+            predecessor_chapter,
+            3,
+            predecessor_fetch,
+            &predecessor_job,
+            Retry::none(),
+            page_slots(),
+        )
+        .await
+    });
+    finish_entered_rx
+        .recv()
+        .await
+        .expect("predecessor reached its finish after publishing");
+
+    // The predecessor has published its cover and archive and is suspended
+    // in finish, where its claim token check will refuse. A successor with
+    // the same Page URLs then adopts exactly those files through marker
+    // recovery and records the job downloaded.
+    let adopted_destination = series.join("Chapter 012.5.cbz");
+    let adopted_cover = series.join("cover.png");
+    assert!(
+        adopted_destination.is_file(),
+        "predecessor archive was not published"
+    );
+    assert!(
+        adopted_cover.is_file(),
+        "predecessor cover was not published"
+    );
+    let staging = find_staging(&series);
+
+    let mut successor_chapter = request(root.path());
+    successor_chapter.resume_staging = Some(staging.clone());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let successor_fetch = move |url: String, _headers: Vec<(String, String)>| {
+        let recorded = Arc::clone(&recorded);
+        async move {
+            recorded.lock().expect("recording is usable").push(url);
+            Ok::<Vec<u8>, String>(PNG.to_vec())
+        }
+    };
+    let successor_job = RecordingJob::default();
+    let successor = download_chapter(
+        successor_chapter,
+        3,
+        successor_fetch,
+        &successor_job,
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("successor adopts the published archive");
+    assert_eq!(successor.warning, None, "adopting finish gained a warning");
+    assert_eq!(successor.path, adopted_destination);
+    assert_eq!(successor.cover, adopted_cover);
+    assert!(
+        calls.lock().expect("recording is usable").is_empty(),
+        "successor refetched instead of adopting the published archive"
+    );
+    assert!(
+        successor_job
+            .states
+            .lock()
+            .expect("recording is usable")
+            .iter()
+            .any(|state| state == "downloaded"),
+        "successor did not record the job downloaded"
+    );
+
+    finish_release_tx
+        .send(())
+        .expect("release the predecessor finish");
+    let predecessor = predecessor_task
+        .await
+        .expect("predecessor task")
+        .expect_err("claim loss after publishing is a failure");
+    assert!(
+        predecessor.message.contains("no longer holds the claim"),
+        "unexpected predecessor failure: {}",
+        predecessor.message
+    );
+    assert!(
+        predecessor
+            .message
+            .contains(&adopted_destination.display().to_string()),
+        "predecessor failure does not describe the retained archive: {}",
+        predecessor.message
+    );
+    assert!(
+        predecessor
+            .message
+            .contains(&adopted_cover.display().to_string()),
+        "predecessor failure does not describe the retained cover: {}",
+        predecessor.message
+    );
+
+    assert!(
+        adopted_cover.is_file(),
+        "successor-adopted cover was deleted by the predecessor"
+    );
+    assert_eq!(
+        cbz_page_bytes(&adopted_destination, "001.png"),
+        PNG,
+        "successor-adopted archive was deleted or corrupted by the predecessor"
+    );
+    assert_eq!(archive_names(&series), ["Chapter 012.5.cbz"]);
+}
+
+#[tokio::test]
+async fn completion_cleanup_cannot_delete_a_rerun_active_staging() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let series = series_dir(root.path());
+
+    let (finish_entered_tx, mut finish_entered_rx) = mpsc::unbounded_channel::<()>();
+    let (finish_release_tx, finish_release_rx) = oneshot::channel::<()>();
+    let first_job = GatedFinishJob {
+        entered: finish_entered_tx,
+        release: Arc::new(Mutex::new(Some(finish_release_rx))),
+    };
+    let first_fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+    let first_chapter = request(root.path());
+    let first_task = tokio::spawn(async move {
+        download_chapter(
+            first_chapter,
+            3,
+            first_fetch,
+            &first_job,
+            Retry::none(),
+            page_slots(),
+        )
+        .await
+    });
+    finish_entered_rx
+        .recv()
+        .await
+        .expect("first run reached its finish after publishing");
+
+    // The first run has published and recorded nothing yet: its completion
+    // cleanup is still pending behind the gated finish. A rerun borrowing
+    // the previous run's staging binds its own attempt there and is blocked
+    // fetching its page when the first run cleanup finally runs.
+    let staging = find_staging(&series);
+    let mut rerun_chapter = request(root.path());
+    rerun_chapter.page_urls = vec!["https://series.test/two.bin".to_owned()];
+    rerun_chapter.resume_staging = Some(staging.clone());
+    let (fetch_entered_tx, mut fetch_entered_rx) = mpsc::unbounded_channel::<()>();
+    let (fetch_release_tx, fetch_release_rx) = oneshot::channel::<()>();
+    let fetch_release = Arc::new(Mutex::new(Some(fetch_release_rx)));
+    let rerun_fetch = move |_url: String, _headers: Vec<(String, String)>| {
+        let entered = fetch_entered_tx.clone();
+        let release = Arc::clone(&fetch_release);
+        async move {
+            let _ = entered.send(());
+            let receiver = release.lock().expect("release is usable").take();
+            if let Some(receiver) = receiver {
+                let _ = receiver.await;
+            }
+            Ok::<Vec<u8>, String>(PNG.to_vec())
+        }
+    };
+    let rerun_task = tokio::spawn(async move {
+        download_chapter(
+            rerun_chapter,
+            3,
+            rerun_fetch,
+            &RecordingJob::default(),
+            Retry::none(),
+            page_slots(),
+        )
+        .await
+    });
+    fetch_entered_rx
+        .recv()
+        .await
+        .expect("rerun reached its page fetch inside the borrowed staging");
+
+    finish_release_tx
+        .send(())
+        .expect("release the first finish");
+    let first = first_task
+        .await
+        .expect("first task")
+        .expect("first run completes after its cleanup");
+    assert!(first.path.is_file(), "first archive was not published");
+
+    fetch_release_tx.send(()).expect("release the rerun fetch");
+    let rerun = rerun_task
+        .await
+        .expect("rerun task")
+        .expect("rerun completes after the previous run cleanup");
+    assert_eq!(cbz_page_bytes(&rerun.path, "001.png"), PNG);
+    assert!(
+        rerun.path.is_file(),
+        "rerun archive left by the previous run cleanup is missing"
+    );
+    assert!(
+        first.path.is_file(),
+        "first archive was removed by the rerun cleanup"
+    );
+    assert!(!staging.exists(), "staging survived both cleanups");
+}
+
+#[tokio::test]
+async fn recovered_cleanup_cannot_delete_a_rerun_active_staging() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let series = series_dir(root.path());
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+    let first = download_chapter(
+        request(root.path()),
+        3,
+        fetch,
+        &FailingFinishJob,
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("finish failure after publication is a warning");
+    assert!(first.warning.is_some());
+    let staging = find_staging(&series);
+
+    // The second run recovers the published archive and is gated inside
+    // its finish, so its recovered-site completion cleanup is pending.
+    let (finish_entered_tx, mut finish_entered_rx) = mpsc::unbounded_channel::<()>();
+    let (finish_release_tx, finish_release_rx) = oneshot::channel::<()>();
+    let recovering_job = GatedFinishJob {
+        entered: finish_entered_tx,
+        release: Arc::new(Mutex::new(Some(finish_release_rx))),
+    };
+    let mut recovering_chapter = request(root.path());
+    recovering_chapter.resume_staging = Some(staging.clone());
+    let recovering_fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+    let recovering_task = tokio::spawn(async move {
+        download_chapter(
+            recovering_chapter,
+            3,
+            recovering_fetch,
+            &recovering_job,
+            Retry::none(),
+            page_slots(),
+        )
+        .await
+    });
+    finish_entered_rx
+        .recv()
+        .await
+        .expect("recovering run reached its finish");
+
+    // A third run with a changed page list discards the recovered marker,
+    // binds its own attempt in the borrowed container, and blocks in its
+    // page fetch while the recovering run cleanup is still pending.
+    let mut rerun_chapter = request(root.path());
+    rerun_chapter.page_urls = vec!["https://series.test/two.bin".to_owned()];
+    rerun_chapter.resume_staging = Some(staging.clone());
+    let (fetch_entered_tx, mut fetch_entered_rx) = mpsc::unbounded_channel::<()>();
+    let (fetch_release_tx, fetch_release_rx) = oneshot::channel::<()>();
+    let fetch_release = Arc::new(Mutex::new(Some(fetch_release_rx)));
+    let rerun_fetch = move |_url: String, _headers: Vec<(String, String)>| {
+        let entered = fetch_entered_tx.clone();
+        let release = Arc::clone(&fetch_release);
+        async move {
+            let _ = entered.send(());
+            let receiver = release.lock().expect("release is usable").take();
+            if let Some(receiver) = receiver {
+                let _ = receiver.await;
+            }
+            Ok::<Vec<u8>, String>(PNG.to_vec())
+        }
+    };
+    let rerun_task = tokio::spawn(async move {
+        download_chapter(
+            rerun_chapter,
+            3,
+            rerun_fetch,
+            &RecordingJob::default(),
+            Retry::none(),
+            page_slots(),
+        )
+        .await
+    });
+    fetch_entered_rx
+        .recv()
+        .await
+        .expect("rerun reached its page fetch inside the borrowed staging");
+
+    finish_release_tx
+        .send(())
+        .expect("release the recovering finish");
+    let recovered = recovering_task
+        .await
+        .expect("recovering task")
+        .expect("recovering run completes after its cleanup");
+    assert_eq!(recovered.path, first.path);
+    assert!(recovered.path.is_file(), "recovered archive is missing");
+
+    fetch_release_tx.send(()).expect("release the rerun fetch");
+    let rerun = rerun_task
+        .await
+        .expect("rerun task")
+        .expect("rerun completes after the recovered cleanup");
+    assert_eq!(cbz_page_bytes(&rerun.path, "001.png"), PNG);
+    assert!(
+        rerun.path.is_file(),
+        "rerun archive left by the recovered cleanup is missing"
+    );
+    assert!(
+        first.path.is_file(),
+        "published archive was removed by a later cleanup"
+    );
+    assert!(!staging.exists(), "staging survived both cleanups");
+}
+
+#[tokio::test]
+async fn a_recovered_archive_whose_finish_loses_the_claim_is_a_failure_naming_the_retained_files() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let series = series_dir(root.path());
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+    let first = download_chapter(
+        request(root.path()),
+        3,
+        fetch,
+        &FailingFinishJob,
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("finish failure after publication is a warning");
+    assert!(first.warning.is_some());
+    let destination = series.join("Chapter 012.5.cbz");
+    let cover = series.join("cover.png");
+    assert!(destination.is_file(), "first archive was not published");
+    assert!(cover.is_file(), "first cover was not published");
+    let staging = find_staging(&series);
+
+    // The rerun recovers the published archive, then loses its claim at
+    // finish. The published files are retained for a later retry, so the
+    // failure must describe them instead of reporting success.
+    let (finish_entered_tx, mut finish_entered_rx) = mpsc::unbounded_channel::<()>();
+    let (finish_release_tx, finish_release_rx) = oneshot::channel::<()>();
+    let recovering_job = GatedClaimLostJob {
+        entered: finish_entered_tx,
+        release: Arc::new(Mutex::new(Some(finish_release_rx))),
+    };
+    let mut chapter = request(root.path());
+    chapter.resume_staging = Some(staging.clone());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    let recovering_fetch = move |url: String, _headers: Vec<(String, String)>| {
+        let recorded = Arc::clone(&recorded);
+        async move {
+            recorded.lock().expect("recording is usable").push(url);
+            Ok::<Vec<u8>, String>(PNG.to_vec())
+        }
+    };
+    let recovering_task = tokio::spawn(async move {
+        download_chapter(
+            chapter,
+            3,
+            recovering_fetch,
+            &recovering_job,
+            Retry::none(),
+            page_slots(),
+        )
+        .await
+    });
+    finish_entered_rx
+        .recv()
+        .await
+        .expect("recovering run reached its finish");
+    assert!(
+        calls.lock().expect("recording is usable").is_empty(),
+        "recovering run refetched instead of adopting the published archive"
+    );
+
+    finish_release_tx
+        .send(())
+        .expect("release the recovering finish");
+    let failure = recovering_task
+        .await
+        .expect("recovering task")
+        .expect_err("claim loss on a recovered archive is a failure");
+    assert!(
+        failure.message.contains("no longer holds the claim"),
+        "unexpected recovering failure: {}",
+        failure.message
+    );
+    assert!(
+        failure.message.contains(&destination.display().to_string()),
+        "failure does not describe the retained archive: {}",
+        failure.message
+    );
+    assert!(
+        failure.message.contains(&cover.display().to_string()),
+        "failure does not describe the retained cover: {}",
+        failure.message
+    );
+    assert!(
+        destination.is_file(),
+        "retained archive was removed by the claim-loss failure"
+    );
+    assert!(
+        cover.is_file(),
+        "retained cover was removed by the claim-loss failure"
+    );
+    assert!(
+        staging.is_dir(),
+        "staging was removed instead of being kept for a retry"
+    );
+}
+
+#[tokio::test]
+async fn a_claim_lost_before_publishing_never_occupies_the_output_names() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let series = series_dir(root.path());
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+
+    let failure = download_chapter(
+        request(root.path()),
+        3,
+        fetch,
+        &ClaimLostBeforePublishJob,
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect_err("claim loss before publishing is a failure");
+
+    assert!(
+        failure.message.contains("no longer holds the claim"),
+        "unexpected failure: {}",
+        failure.message
+    );
+    assert_eq!(
+        archive_names(&series),
+        Vec::<String>::new(),
+        "claim-lost attempt occupied an archive name"
+    );
+    assert!(
+        !series.join("cover.png").exists(),
+        "claim-lost attempt occupied the cover name"
+    );
+}
+
+#[tokio::test]
+async fn a_transient_verify_failure_proceeds_to_publish_and_finish() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let series = series_dir(root.path());
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+
+    let result = download_chapter(
+        request(root.path()),
+        3,
+        fetch,
+        &OtherVerifyJob,
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("transient verify failure does not fail the chapter");
+
+    assert_eq!(result.warning, None, "transient verify failure warned");
+    assert_eq!(archive_names(&series).len(), 1, "archive was not published");
+    assert!(result.cover.is_file(), "published cover is missing");
+}
+
+#[tokio::test]
+async fn a_marker_write_failure_removes_only_the_attempts_own_published_files() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let series = series_dir(root.path());
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+    let first = download_chapter(
+        request(root.path()),
+        3,
+        fetch,
+        &FailingFinishJob,
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect("finish failure after publication is a warning");
+    assert!(first.warning.is_some());
+    let staging = find_staging(&series);
+    let attempt = the_attempt_dir(&staging);
+    // A directory where the marker file belongs makes the next attempt's
+    // marker write fail after it has published its own archive and Cover.
+    let marker_path = attempt.join(".published");
+    fs::remove_file(&marker_path).expect("remove first marker file");
+    fs::create_dir(&marker_path).expect("seed marker path as a directory");
+
+    let mut chapter = request(root.path());
+    chapter.resume_staging = Some(staging);
+    let fetch = |_url: String, _headers: Vec<(String, String)>| async {
+        Ok::<Vec<u8>, String>(PNG.to_vec())
+    };
+    let failure = download_chapter(
+        chapter,
+        3,
+        fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect_err("marker write failure fails the chapter");
+    assert!(!failure.message.is_empty());
+
+    assert_eq!(archive_names(&series), ["Chapter 012.5.cbz"]);
+    assert!(
+        series.join("cover.png").is_file(),
+        "first run cover was removed by the failed attempt"
+    );
+    assert!(
+        !series.join("cover-2.png").exists(),
+        "failed attempt cover was left behind"
+    );
 }
 
 #[tokio::test]
@@ -1308,6 +2022,243 @@ async fn a_zombie_and_its_successor_write_to_distinct_attempt_staging() {
 }
 
 #[tokio::test]
+async fn two_takeovers_never_recycle_a_suspended_workers_attempt_path() {
+    let root = tempfile::tempdir().expect("temporary directory");
+    let series = series_dir(root.path());
+    let staging = series.join(".staging");
+    fs::create_dir_all(&staging).expect("create staging directory");
+    seed_owner(&staging);
+
+    let mut zombie_png = PNG.to_vec();
+    zombie_png.extend_from_slice(b"zombie page bytes");
+    let mut adopted_png = PNG.to_vec();
+    adopted_png.extend_from_slice(b"adopted page bytes");
+    let mut third_png = PNG.to_vec();
+    third_png.extend_from_slice(b"third generation page bytes");
+
+    // First generation: suspended mid-fetch, holding its own attempt path
+    // by name while it waits.
+    let mut first_chapter = request(root.path());
+    first_chapter.resume_staging = Some(staging.clone());
+    let page_url = first_chapter.page_urls[0].clone();
+    let cover_url = first_chapter.cover_url.clone().expect("cover URL");
+
+    let (first_page_seen_tx, mut first_page_seen_rx) = mpsc::unbounded_channel::<()>();
+    let (first_page_release_tx, first_page_release_rx) = oneshot::channel::<()>();
+    let first_page_release_rx = Arc::new(Mutex::new(Some(first_page_release_rx)));
+    let first_fetch = {
+        let page_release = Arc::clone(&first_page_release_rx);
+        let page_url = page_url.clone();
+        let bytes = zombie_png.clone();
+        move |url: String, _headers: Vec<(String, String)>| {
+            let page_seen = first_page_seen_tx.clone();
+            let page_release = Arc::clone(&page_release);
+            let page_url = page_url.clone();
+            let bytes = bytes.clone();
+            async move {
+                if url == page_url {
+                    let _ = page_seen.send(());
+                    let release = page_release.lock().expect("release usable").take();
+                    if let Some(release) = release {
+                        let _ = release.await;
+                    }
+                }
+                Ok::<Vec<u8>, String>(bytes)
+            }
+        }
+    };
+    let first_job = RecordingJob::default();
+    let first_task = tokio::spawn(async move {
+        download_chapter(
+            first_chapter,
+            3,
+            first_fetch,
+            &first_job,
+            Retry::none(),
+            page_slots(),
+        )
+        .await
+    });
+    first_page_seen_rx
+        .recv()
+        .await
+        .expect("first generation reached its page fetch");
+    let first_attempts = attempt_dirs(&staging);
+    assert_eq!(
+        first_attempts.len(),
+        1,
+        "first generation has no attempt staging of its own: {first_attempts:?}"
+    );
+    let first_attempt = first_attempts[0].clone();
+
+    // Second generation: takes over, stages its page in a renamed attempt
+    // directory, then fails at the cover step with staging kept.
+    let mut second_chapter = request(root.path());
+    second_chapter.resume_staging = Some(staging.clone());
+    let second_fetch = {
+        let cover_url = cover_url.clone();
+        let bytes = adopted_png.clone();
+        move |url: String, _headers: Vec<(String, String)>| {
+            let cover_url = cover_url.clone();
+            let bytes = bytes.clone();
+            async move {
+                if url == cover_url {
+                    Err::<Vec<u8>, String>("cover unavailable".to_owned())
+                } else {
+                    Ok(bytes)
+                }
+            }
+        }
+    };
+    let second_failure = download_chapter(
+        second_chapter,
+        3,
+        second_fetch,
+        &RecordingJob::default(),
+        Retry::none(),
+        page_slots(),
+    )
+    .await
+    .expect_err("second generation fails at the cover step");
+    assert!(
+        second_failure.message.contains("no usable cover"),
+        "unexpected second generation failure: {}",
+        second_failure.message
+    );
+    let second_attempts = attempt_dirs(&staging);
+    assert_eq!(
+        second_attempts.len(),
+        1,
+        "attempt directories after the second generation: {second_attempts:?}"
+    );
+    let second_attempt = second_attempts[0].clone();
+    assert_ne!(
+        second_attempt, first_attempt,
+        "second generation writes into the first generation's attempt directory"
+    );
+    assert!(
+        !first_attempt.exists(),
+        "first attempt path was not renamed away: {first_attempt:?}"
+    );
+    assert_eq!(
+        fs::read(second_attempt.join("001.png")).expect("read second generation staged page"),
+        adopted_png,
+        "second generation page is not in its own attempt staging"
+    );
+
+    // Third generation: takes over from the kept staging and suspends at
+    // its cover fetch, after adopting the second generation's page.
+    let mut third_chapter = request(root.path());
+    third_chapter.resume_staging = Some(staging.clone());
+    let (third_cover_seen_tx, mut third_cover_seen_rx) = mpsc::unbounded_channel::<()>();
+    let (third_cover_release_tx, third_cover_release_rx) = oneshot::channel::<()>();
+    let third_cover_release_rx = Arc::new(Mutex::new(Some(third_cover_release_rx)));
+    let third_fetch = {
+        let cover_release = Arc::clone(&third_cover_release_rx);
+        let cover_url = cover_url.clone();
+        let bytes = third_png.clone();
+        move |url: String, _headers: Vec<(String, String)>| {
+            let cover_seen = third_cover_seen_tx.clone();
+            let cover_release = Arc::clone(&cover_release);
+            let cover_url = cover_url.clone();
+            let bytes = bytes.clone();
+            async move {
+                if url == cover_url {
+                    let _ = cover_seen.send(());
+                    let release = cover_release.lock().expect("release usable").take();
+                    if let Some(release) = release {
+                        let _ = release.await;
+                    }
+                    Ok::<Vec<u8>, String>(PNG.to_vec())
+                } else {
+                    Ok::<Vec<u8>, String>(bytes)
+                }
+            }
+        }
+    };
+    let third_task = tokio::spawn(async move {
+        download_chapter(
+            third_chapter,
+            3,
+            third_fetch,
+            &RecordingJob::default(),
+            Retry::none(),
+            page_slots(),
+        )
+        .await
+    });
+    third_cover_seen_rx
+        .recv()
+        .await
+        .expect("third generation reached its cover fetch");
+
+    let third_attempts = attempt_dirs(&staging);
+    assert_eq!(
+        third_attempts.len(),
+        1,
+        "attempt directories after the third generation binds: {third_attempts:?}"
+    );
+    let third_attempt = third_attempts[0].clone();
+    assert_ne!(
+        third_attempt, first_attempt,
+        "third generation reuses the first generation's attempt path"
+    );
+    assert_ne!(
+        third_attempt, second_attempt,
+        "third generation reuses the second generation's attempt path"
+    );
+    assert!(
+        !first_attempt.exists(),
+        "first attempt path was given back to the third generation: {first_attempt:?}"
+    );
+    assert_eq!(
+        fs::read(third_attempt.join("001.png")).expect("read third generation staged page"),
+        adopted_png,
+        "third generation did not adopt the second generation's page"
+    );
+
+    // Resuming the first generation must fail its page write instead of
+    // landing zombie bytes under the third generation's staging directory.
+    first_page_release_tx
+        .send(())
+        .expect("release first generation page fetch");
+    let first_failure = first_task
+        .await
+        .expect("first generation task")
+        .expect_err("suspended first generation must not write into successor staging");
+    assert_eq!(first_failure.failed_pages, [page_url]);
+    assert_eq!(
+        fs::read(third_attempt.join("001.png"))
+            .expect("read third generation staged page after first generation resumes"),
+        adopted_png,
+        "suspended first generation overwrote the third generation's page"
+    );
+
+    third_cover_release_tx
+        .send(())
+        .expect("release third generation cover fetch");
+    let third_result = third_task
+        .await
+        .expect("third generation task")
+        .expect("third generation publishes from its own staging");
+    assert_eq!(
+        cbz_page_bytes(&third_result.path, "001.png"),
+        adopted_png,
+        "third generation archive contains the suspended first generation's page"
+    );
+    assert_eq!(
+        archive_names(&series),
+        ["Chapter 012.5.cbz"],
+        "suspended first generation published a second archive: {:?}",
+        archive_names(&series)
+    );
+    assert!(
+        !first_attempt.exists(),
+        "first attempt path exists under the third generation: {first_attempt:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_resume_skips_staged_pages_and_publishes_without_refetching() {
     let root = tempfile::tempdir().expect("temporary directory");
     let mut chapter = request(root.path());
@@ -1395,7 +2346,17 @@ async fn a_failed_cover_rebuild_does_not_change_the_published_cover() {
     // after the staged cover has been written.
     fs::set_permissions(&series, fs::Permissions::from_mode(0o555))
         .expect("make the series directory read-only");
-    let failure = download_chapter(
+    // Prove the fixture can induce the failure before relying on it. A
+    // privileged process (euid 0 / CAP_DAC_OVERRIDE) bypasses mode bits, so
+    // an accepted probe means this runner cannot induce a read-only series
+    // directory and there is nothing to test; restore and skip rather
+    // than fail.
+    if fs::write(series.join(".probe-induction"), b"probe").is_ok() {
+        let _ = fs::remove_file(series.join(".probe-induction"));
+        let _ = fs::set_permissions(&series, fs::Permissions::from_mode(0o755));
+        return;
+    }
+    let result = download_chapter(
         chapter.clone(),
         3,
         fetch,
@@ -1403,9 +2364,9 @@ async fn a_failed_cover_rebuild_does_not_change_the_published_cover() {
         Retry::none(),
         page_slots(),
     )
-    .await
-    .expect_err("a read-only series directory fails the rebuilt cover publish");
+    .await;
     let _ = fs::set_permissions(&series, fs::Permissions::from_mode(0o755));
+    let failure = result.expect_err("a read-only series directory fails the rebuilt cover publish");
     assert_eq!(
         failure.staging.as_deref(),
         Some(staging.as_path()),
@@ -1513,15 +2474,31 @@ async fn resume_fails_when_a_stale_page_cannot_be_removed_and_keeps_the_old_mani
     fs::create_dir_all(&staging).expect("create staging directory");
     seed_owner(&staging);
     let old_manifest = "https://series.test/old.bin\n";
-    fs::write(staging.join(".pages"), old_manifest).expect("write stale manifest");
+    // Seed inside a predecessor attempt directory: binding renames the
+    // whole predecessor into the fresh attempt, so the failure lands in
+    // the stale-page discard during staging, not in an adoption rename
+    // of the stale entry itself.
+    let predecessor = staging.join(".staging-attempt");
+    fs::create_dir(&predecessor).expect("create predecessor attempt directory");
+    fs::write(predecessor.join(".pages"), old_manifest).expect("write stale manifest");
     // The stale page is a read-only directory holding a file: removing it
-    // fails, while the staging directory itself stays writable, so only the
+    // fails, while the attempt directory itself stays writable, so only the
     // discard step (never the manifest write) is forced to fail.
-    let stale_page = staging.join("001.png");
+    let stale_page = predecessor.join("001.png");
     fs::create_dir(&stale_page).expect("create stale page directory");
     fs::write(stale_page.join("inner"), b"stale").expect("write stale page contents");
     fs::set_permissions(&stale_page, fs::Permissions::from_mode(0o555))
         .expect("make the stale page unremovable");
+    // Prove the fixture can induce the failure before relying on it. A
+    // privileged process (euid 0 / CAP_DAC_OVERRIDE) bypasses mode bits, so
+    // an accepted probe means this runner cannot make the stale page
+    // unremovable and there is nothing to test; restore and skip rather
+    // than fail.
+    if fs::write(stale_page.join(".probe-induction"), b"probe").is_ok() {
+        let _ = fs::remove_file(stale_page.join(".probe-induction"));
+        let _ = fs::set_permissions(&stale_page, fs::Permissions::from_mode(0o755));
+        return;
+    }
     chapter.resume_staging = Some(staging.clone());
     let calls = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&calls);
@@ -1533,7 +2510,7 @@ async fn resume_fails_when_a_stale_page_cannot_be_removed_and_keeps_the_old_mani
         }
     };
 
-    let failure = download_chapter(
+    let result = download_chapter(
         chapter,
         3,
         fetch,
@@ -1541,16 +2518,20 @@ async fn resume_fails_when_a_stale_page_cannot_be_removed_and_keeps_the_old_mani
         Retry::none(),
         page_slots(),
     )
-    .await
-    .expect_err("resume fails when a stale page cannot be removed");
+    .await;
 
-    // The manifest moved into the attempt directory first; the stale entry
-    // whose move was refused stays at its seeded path in the chapter root.
+    // Binding renamed the predecessor into the fresh attempt, so the
+    // stale page now sits under the attempt directory; restore its
+    // permissions there (and at the seeded path if it never moved)
+    // before asserting, so a failure cannot strand a read-only tree.
     let attempt = the_attempt_dir(&staging);
+    let _ = fs::set_permissions(attempt.join("001.png"), fs::Permissions::from_mode(0o755));
     let _ = fs::set_permissions(&stale_page, fs::Permissions::from_mode(0o755));
+    let failure = result.expect_err("resume fails when a stale page cannot be removed");
     assert!(
-        failure.message.contains("001.png"),
-        "failure does not name the stale page: {}",
+        failure.message.contains("cannot remove stale staged entry")
+            && failure.message.contains("001.png"),
+        "failure did not come from stale-page removal: {}",
         failure.message
     );
     assert!(
@@ -1563,7 +2544,7 @@ async fn resume_fails_when_a_stale_page_cannot_be_removed_and_keeps_the_old_mani
         "new URLs were recorded over a surviving stale page"
     );
     assert!(
-        stale_page.exists(),
+        attempt.join("001.png").exists(),
         "stale page vanished despite the failure"
     );
     assert!(!series.join("Chapter 012.5.cbz").exists());
@@ -1842,6 +2823,13 @@ impl JobHandle for FailingFailJob {
         std::future::ready(Ok(()))
     }
 
+    fn verify_claim(
+        &self,
+        _staging: &Path,
+    ) -> impl std::future::Future<Output = Result<(), FinishError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
     fn fail(
         &self,
         _staging: Option<&Path>,
@@ -2057,6 +3045,63 @@ async fn a_write_failure_retries_the_whole_page_attempt() {
 
     assert_eq!(result.pages, 2);
     assert_eq!(page_calls.load(Ordering::SeqCst), 2, "page was not retried");
+}
+
+// Mode bits exist only on Unix; the fallback logic itself is
+// platform-independent.
+#[cfg(unix)]
+#[tokio::test]
+async fn takeover_falls_back_when_the_inherited_staging_is_not_writable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let (mut chapter, staging) = kept_staging_after_a_page_failure(root.path()).await;
+    let container = staging
+        .parent()
+        .expect("attempt staging has a chapter container")
+        .to_path_buf();
+    // The inherited container becomes read-only, as when the output moved
+    // to a read-only filesystem between attempts.
+    fs::set_permissions(&container, fs::Permissions::from_mode(0o555))
+        .expect("make the inherited staging read-only");
+    // Prove the fixture can induce the failure before relying on it. A
+    // privileged process (euid 0 / CAP_DAC_OVERRIDE) bypasses mode bits, so
+    // an accepted probe means this runner cannot induce read-only staging
+    // and there is nothing to test; restore and skip rather than fail.
+    if fs::create_dir(container.join(".probe-induction")).is_ok() {
+        let _ = fs::remove_dir(container.join(".probe-induction"));
+        let _ = fs::set_permissions(&container, fs::Permissions::from_mode(0o755));
+        return;
+    }
+    let fresh_root = tempfile::tempdir().expect("temporary directory");
+    chapter.output = fresh_root.path().to_path_buf();
+    chapter.resume_staging = Some(staging);
+    let (calls, fetch) = recording_png_fetch();
+    let job = RecordingJob::default();
+
+    let result = download_chapter(chapter, 3, fetch, &job, Retry::none(), page_slots()).await;
+    let _ = fs::set_permissions(&container, fs::Permissions::from_mode(0o755));
+    let result = result.expect("takeover publishes from fresh staging");
+
+    assert_eq!(result.pages, 2);
+    assert_eq!(
+        result.path,
+        series_dir(fresh_root.path()).join("Chapter 012.5.cbz")
+    );
+    assert!(result.path.is_file());
+    let calls = calls.lock().expect("recording is usable");
+    assert!(
+        calls.contains(&"https://series.test/first.bin".to_owned()),
+        "first page was not refetched into fresh staging: {calls:?}"
+    );
+    let states = job.states.lock().expect("recording is usable");
+    let fresh_staging = series_dir(fresh_root.path()).join(".staging");
+    assert!(
+        states
+            .iter()
+            .any(|state| state == &format!("downloading:{}", fresh_staging.display())),
+        "the claim was not recorded against fresh staging: {states:?}"
+    );
 }
 
 #[tokio::test]
