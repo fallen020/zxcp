@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="fixture.extension">
+    <uses-feature android:name="tachiyomi.extension" />
+    <application>
+        <meta-data android:name="tachiyomix.name" android:value="Fixture Extension" />
+        <meta-data android:name="tachiyomix.extensionLib" android:value="1.6" />
+        <meta-data android:name="tachiyomi.extension.class" android:value="fixture.FixtureFactory" />
+    </application>
+</manifest>

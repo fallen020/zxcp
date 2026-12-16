@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      minor-patch-updates:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+      security-patches:
+        applies-to: security-updates
+        patterns:
+          - "*"
+        update-types:
+          - patch
+          - minor
+    labels:
+      - dependencies
+      - cargo
+    commit-message:
+      prefix: deps
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      minor-patch-updates:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+      security-patches:
+        applies-to: security-updates
+        patterns:
+          - "*"
+        update-types:
+          - patch
+          - minor
+    labels:
+      - dependencies
+      - github-actions
+    commit-message:
+      prefix: deps
+  - package-ecosystem: gradle
+    directory: /bridge-jvm
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      minor-patch-updates:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+      security-patches:
+        applies-to: security-updates
+        patterns:
+          - "*"
+        update-types:
+          - patch
+          - minor
+    labels:
+      - dependencies
+      - gradle
+    commit-message:
+      prefix: deps
+  - package-ecosystem: uv
+    directory: /scripts
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      minor-patch-updates:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+      security-patches:
+        applies-to: security-updates
+        patterns:
+          - "*"
+        update-types:
+          - patch
+          - minor
+    labels:
+      - dependencies
+      - uv
+    commit-message:
+      prefix: deps

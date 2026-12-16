@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Build bridge JAR
+description: Build the bridge JAR (assumes a JDK is already installed, for example via setup-toolchain)
+
+runs:
+  using: composite
+  steps:
+    - name: Build bridge JAR
+      shell: bash
+      run: |
+        case "$(uname -s)" in
+          MINGW*|MSYS*|CYGWIN*) python scripts/build-bridge.py ;;
+          *)
+            if command -v python3 >/dev/null 2>&1; then
+              python3 scripts/build-bridge.py
+            else
+              python scripts/build-bridge.py
+            fi
+            ;;
+        esac
