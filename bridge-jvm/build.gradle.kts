@@ -5,8 +5,8 @@ import org.gradle.jvm.tasks.Jar
 import org.gradle.kotlin.dsl.getByType
 
 plugins {
-    kotlin("jvm") version "2.4.10"
-    kotlin("plugin.serialization") version "2.4.10"
+    kotlin("jvm") version "2.5.0"
+    kotlin("plugin.serialization") version "2.5.0"
     application
     id("org.jlleitschuh.gradle.ktlint") version "13.1.0"
     id("io.gitlab.arturbosch.detekt") version "1.23.8"
@@ -25,26 +25,26 @@ configurations["integrationTestImplementation"].extendsFrom(configurations["runt
 
 dependencies {
     implementation(project(":api"))
-    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.4.10")
+    implementation("org.jetbrains.kotlin:kotlin-stdlib:2.5.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json-okio:1.11.0")
-    implementation("com.squareup.okhttp3:okhttp:5.5.0")
-    implementation("com.squareup.okhttp3:okhttp-zstd:5.5.0")
-    implementation("org.jsoup:jsoup:1.23.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json-okio:1.13.0")
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
+    implementation("com.squareup.okhttp3:okhttp-zstd:5.5.1")
+    implementation("org.jsoup:jsoup:1.24.1")
 
     testImplementation(kotlin("test"))
     testImplementation("io.reactivex:rxjava:1.3.8")
     "fixtureCompileOnly"(project(":api"))
-    "fixtureCompileOnly"("org.jetbrains.kotlin:kotlin-stdlib:2.4.10")
+    "fixtureCompileOnly"("org.jetbrains.kotlin:kotlin-stdlib:2.5.0")
 
     "probeCompileOnly"(project(":api"))
-    "probeCompileOnly"("org.jetbrains.kotlin:kotlin-stdlib:2.4.10")
-    "probeCompileOnly"("com.squareup.okhttp3:okhttp:5.5.0")
-    "probeCompileOnly"("org.jsoup:jsoup:1.23.1")
+    "probeCompileOnly"("org.jetbrains.kotlin:kotlin-stdlib:2.5.0")
+    "probeCompileOnly"("com.squareup.okhttp3:okhttp:5.5.1")
+    "probeCompileOnly"("org.jsoup:jsoup:1.24.1")
 
     "integrationTestImplementation"(sourceSets.main.get().output)
-    "integrationTestImplementation"("org.jetbrains.kotlin:kotlin-test-junit5:2.4.10")
+    "integrationTestImplementation"("org.jetbrains.kotlin:kotlin-test-junit5:2.5.0")
 }
 
 kotlin {
