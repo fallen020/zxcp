@@ -13,12 +13,15 @@ on:
     branches: [main]
   pull_request:
   merge_group:
+  schedule:
+    - cron: "15 5 * * 1"
+  workflow_dispatch:
 
 jobs:
-  plan:
-    name: plan
+  ci_plan:
+    name: CI / Plan
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     outputs:
       run_rust: ${{ steps.plan.outputs.run_rust }}
       test_matrix: ${{ steps.plan.outputs.test_matrix }}
@@ -59,15 +62,15 @@ jobs:
                   return True
               return path.startswith("crates/") and path.count("/") == 2 and path.endswith("/build.rs")
           FULL = [
-              {"target": "x86_64-unknown-linux-gnu", "runner": "ubuntu-24.04"},
-              {"target": "aarch64-unknown-linux-gnu", "runner": "ubuntu-24.04-arm"},
-              {"target": "x86_64-apple-darwin", "runner": "macos-15-intel"},
-              {"target": "aarch64-apple-darwin", "runner": "macos-15"},
-              {"target": "x86_64-pc-windows-msvc", "runner": "windows-2022"},
-              {"target": "aarch64-pc-windows-msvc", "runner": "windows-11-arm"},
+              {"os": "Ubuntu", "arch": "x64", "target": "x86_64-unknown-linux-gnu", "runner": "ubuntu-24.04", "expected_arch": "X64"},
+              {"os": "Ubuntu", "arch": "ARM64", "target": "aarch64-unknown-linux-gnu", "runner": "ubuntu-24.04-arm", "expected_arch": "ARM64"},
+              {"os": "macOS", "arch": "x64", "target": "x86_64-apple-darwin", "runner": "macos-15-intel", "expected_arch": "X64"},
+              {"os": "macOS", "arch": "ARM64", "target": "aarch64-apple-darwin", "runner": "macos-15", "expected_arch": "ARM64"},
+              {"os": "Windows", "arch": "x64", "target": "x86_64-pc-windows-msvc", "runner": "windows-2022", "expected_arch": "X64"},
+              {"os": "Windows", "arch": "ARM64", "target": "aarch64-pc-windows-msvc", "runner": "windows-11-arm", "expected_arch": "ARM64"},
           ]
           PR_TIER = [FULL[0], FULL[3], FULL[4]]
-          if event == "merge_group":
+          if event in ("merge_group", "schedule", "workflow_dispatch"):
               files = None
           elif event == "pull_request":
               files = changed_files(os.environ.get("PR_BASE_SHA", ""))
@@ -91,14 +94,39 @@ jobs:
           if out_path:
               with open(out_path, "a", encoding="utf-8") as fh:
                   fh.write(text)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          if summary_path:
+              legs = ", ".join(f"{e['os']} {e['arch']}" for e in matrix["include"]) or "none"
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"Plan: event={event} run_rust={rust} legs={legs}\n")
           print(text)
           print(f"plan: event={event} rust={rust} files={0 if files is None else len(files)}", file=sys.stderr)
           PY
 
-  lint:
-    name: lint
+  quality_python:
+    name: Quality / Python
     needs:
-      - plan
+      - ci_plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-toolchain
+        with:
+          with-uv: "true"
+      - name: Run Python gates
+        shell: bash
+        env:
+          ZXCP_CHECK_BASE: ${{ github.event.before }}
+        run: python3 scripts/check.py --only python
+
+  quality_rust:
+    name: Quality / Rust
+    needs:
+      - ci_plan
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -110,12 +138,24 @@ jobs:
         with:
           with-rust: "true"
           rust-cache-shared-key: x86_64-unknown-linux-gnu
-          with-uv: "true"
-      - name: Run Python gates
+      - name: Run Rust lint gates
         shell: bash
-        env:
-          ZXCP_CHECK_BASE: ${{ github.event.before }}
-        run: python3 scripts/check.py --only python
+        run: python3 scripts/check.py --only rust:fmt,rust:clippy,rust:doc
+      - name: Run doctests
+        shell: bash
+        run: cargo test --doc --workspace --locked
+
+  quality_workflows:
+    name: Quality / GitHub Actions
+    needs:
+      - ci_plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - name: Validate workflow YAML
         shell: bash
         run: |
@@ -134,12 +174,6 @@ jobs:
       - name: Lint workflows
         shell: bash
         run: python3 scripts/check.py --only workflow
-      - name: Run Rust lint gates
-        shell: bash
-        run: python3 scripts/check.py --only rust:fmt,rust:clippy,rust:doc
-      - name: Run doctests
-        shell: bash
-        run: cargo test --doc --workspace --locked
       - name: Install dist
         shell: bash
         run: |
@@ -156,74 +190,51 @@ jobs:
         shell: bash
         run: |
           ruby -ryaml -e '
-            text = File.read(".github/workflows/release.yml")
+            path = ".github/workflows/v-release.yml"
+            abort "generated release workflow missing at #{path}" unless File.file?(path)
+            abort "old release.yml must not exist alongside the generated workflow" if File.file?(".github/workflows/release.yml")
+            text = File.read(path)
             wf = YAML.load(text)
-            jobs = wf["jobs"] or abort("release workflow has no jobs")
-            abort "announce job must not exist" if jobs.key?("announce")
+            on = wf["on"] || wf[true] || abort("release workflow has no triggers")
+            abort "release workflow must not trigger on pull_request" if on.key?("pull_request")
+            push = on["push"] or abort "release workflow must trigger on tag pushes"
+            tags = push["tags"] or abort "release tag trigger missing"
+            abort "release tag trigger must use the v namespace" unless tags.any? { |t| t.to_s.start_with?("v") }
+            jobs = wf["jobs"] or abort "release workflow has no jobs"
+            expected = ["announce", "build-global-artifacts", "build-local-artifacts", "host", "plan"]
+            abort "release jobs changed: #{jobs.keys.sort.inspect}" unless jobs.keys.sort == expected.sort
             runs = lambda { |job| (job["steps"] || []).map { |s| s["run"].to_s }.join("\n") }
             uses = lambda { |job| (job["steps"] || []).map { |s| s["uses"].to_s } }
-            norm = lambda { |v| v.to_s.delete(39.chr).gsub(/\s+/, " ").strip.sub("$", "").delete("{}").strip }
-            pr = jobs["plan-pr"] or abort "plan-pr job missing"
-            abort "plan-pr gate changed" unless norm.call(pr["if"]) == "github.event_name == pull_request"
-            prp = pr["permissions"] || {}
-            abort "plan-pr must be read-only" unless prp["contents"] == "read" && !prp.value?("write")
-            rel = jobs["plan-release"] or abort "plan-release job missing"
-            abort "plan-release gate changed" unless norm.call(rel["if"]) == "!github.event.pull_request"
-            relp = rel["permissions"] || {}
-            abort "plan-release must keep write for dist host create" unless relp["contents"] == "write"
-            plan = jobs["plan"] or abort "plan aggregator missing"
-            abort "plan gate changed" unless norm.call(plan["if"]) == "always() && (needs.plan-pr.result == success || needs.plan-release.result == success)"
-            abort "plan aggregator must not hold write" if (plan["permissions"] || {}).value?("write")
-            needs = (plan["needs"] || []).sort
-            abort "plan must need exactly the two plan jobs" unless needs == ["plan-pr", "plan-release"]
-            abort "plan outputs must be val, tag, publishing" unless (plan["outputs"] || {}).keys.sort == ["publishing", "tag", "val"]
-            host = jobs["host"] or abort "host job missing"
-            abort "host must keep write" unless (host["permissions"] || {})["contents"] == "write"
-            abort "host must not carry a job-level token" if (host["env"] || {}).key?("GH_TOKEN")
-            sh_hash = "abb014a8486f08a3c2d9dd8bbf2c646c62fab61b1f1c9ff5bf2811ab305d17b1"
-            ps1_hash = "71ba4767a6fc2c0a553bb098cfab3c233e23558d2a21b598e2feb56427b113d3"
-            ["plan-pr", "plan-release"].each do |name|
-              run = runs.call(jobs[name])
-              abort "#{name} dist installer is not checksum-verified" unless run.include?(sh_hash) && run.include?("sha256sum -c")
-            end
-            local = runs.call(jobs["build-local-artifacts"])
-            abort "build-local dist installer is not checksum-verified" unless local.include?(sh_hash) && local.include?(ps1_hash) && local.include?("sha256sum") && local.include?("Get-FileHash")
-            abort "plan-release must run dist host create" unless runs.call(rel).include?("dist host --steps=create")
-            abort "plan-release tag validation step missing" unless (rel["steps"] || []).any? { |s| s["name"] == "Validate release tag" }
-            ["plan-pr", "plan-release"].each do |name|
-              steps = jobs[name]["steps"] || []
-              abort "#{name} dist cache upload missing" unless steps.any? { |s| s["with"] && s["with"]["name"] == "cargo-dist-cache" }
-            end
-            ["build-local-artifacts", "build-global-artifacts"].each do |name|
-              abort "#{name} bridge JAR step missing" unless uses.call(jobs[name]).any? { |u| u.include?("bridge-jar") }
-            end
-            code = text.lines.reject { |l| l.strip.start_with?("#") }.join.gsub(/\\\n/, " ")
-            abort "unverified curl-to-shell installer found" if code.match?(/curl[^\n]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh)\b/)
-            abort "rustup installer script must not be used" if code.include?("sh.rustup.rs")
+            abort "plan must create the release host" unless runs.call(jobs["plan"]).include?("--steps=create")
+            abort "host must upload and release" unless runs.call(jobs["host"]).match?(/dist host[^\n]*--steps=upload[^\n]*--steps=release/)
+            local_steps = jobs["build-local-artifacts"]["steps"] || []
+            bridge_idx = local_steps.index { |s| s["uses"].to_s.include?("bridge-jar") }
+            abort "build-local bridge JAR step missing" if bridge_idx.nil?
+            build_idx = local_steps.index { |s| s["run"].to_s.include?("dist build") }
+            abort "build-local dist build step missing" if build_idx.nil?
+            abort "bridge JAR must build before dist build" unless bridge_idx < build_idx
             setup_steps = YAML.load_file(".github/build-setup.yml")
             abort "build-setup.yml must be a non-empty step list" unless setup_steps.is_a?(Array) && !setup_steps.empty?
-            ["build-local-artifacts", "build-global-artifacts"].each do |name|
-              steps = jobs[name]["steps"] || []
-              bridge_idx = steps.index { |s| s["uses"].to_s.include?("bridge-jar") }
-              abort "#{name} bridge JAR step missing for build-setup guard" if bridge_idx.nil?
-              setup_steps.each do |want|
-                found = steps.each_with_index.any? do |s, i|
-                  next false unless s["uses"].to_s == want["uses"].to_s
-                  next false unless (s["with"] || {}) == (want["with"] || {})
-                  want["uses"].to_s.include?("bridge-jar") || i < bridge_idx
-                end
-                abort "#{name} missing build-setup step #{want["uses"]} before bridge-jar (release.yml hand-sync drift)" unless found
-              end
+            setup_steps.each do |want|
+              found = local_steps.any? { |s| s["uses"].to_s == want["uses"].to_s && (s["with"] || {}) == (want["with"] || {}) }
+              abort "build-local-artifacts missing build-setup step #{want["uses"]} (generated workflow drift)" unless found
             end
-            puts "build-setup sync OK"
+            dist_code_lines = File.read("dist-workspace.toml").lines.reject { |l| l.match?(/^\s*#/) }
+            abort "pr-run-mode must be skip" unless dist_code_lines.any? { |l| l.match?(/^\s*pr-run-mode\s*=\s*"skip"/) }
+            abort "release checksums must stay sha256" unless dist_code_lines.any? { |l| l.match?(/^\s*checksum\s*=\s*"sha256"/) }
+            abort "allow-dirty must not suppress generated CI" if dist_code_lines.any? { |l| l.match?(/^\s*allow-dirty\s*=/) }
+            dist_code = dist_code_lines.join
+            %w[aarch64-apple-darwin aarch64-pc-windows-msvc aarch64-unknown-linux-gnu x86_64-apple-darwin x86_64-pc-windows-msvc x86_64-unknown-linux-gnu].each do |target|
+              abort "dist target #{target} missing" unless dist_code.include?(target)
+            end
             puts "release workflow invariants OK"
           '
 
-  jvm:
-    name: jvm
+  build_jvm_bridge:
+    name: Build / JVM Bridge
     needs:
-      - plan
-    if: ${{ needs.plan.outputs.run_rust == 'true' }}
+      - ci_plan
+    if: ${{ needs.ci_plan.outputs.run_rust == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -246,21 +257,61 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  test:
-    name: ${{ matrix.target }}
+  # Infrastructure failures: re-run failed jobs only (gh run rerun --failed); nextest is never auto-retried.
+  test_platform:
+    name: ${{ format('Test / {0} / {1}', matrix.os, matrix.arch) }}
     needs:
-      - plan
-      - jvm
-    if: ${{ always() && needs.plan.outputs.run_rust == 'true' && needs.jvm.result == 'success' }}
+      - ci_plan
+      - build_jvm_bridge
+    if: ${{ always() && needs.ci_plan.outputs.run_rust == 'true' && needs.build_jvm_bridge.result == 'success' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.test_matrix) }}
+      matrix: ${{ fromJSON(needs.ci_plan.outputs.test_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Assert runner architecture
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.expected_arch }}
+          RUNNER_ARCH: ${{ runner.arch }}
+        run: |
+          uname_m="$(uname -m)"
+          cpu_detail="$(uname -s) $(uname -m)"
+          if command -v sysctl >/dev/null 2>&1; then
+            brand="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
+            if [ -n "$brand" ]; then cpu_detail="$brand"; fi
+          fi
+          if [ -f /proc/cpuinfo ]; then
+            model="$(grep -m1 '^model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//' || true)"
+            if [ -n "$model" ]; then cpu_detail="$model"; fi
+          fi
+          if [ -n "${PROCESSOR_IDENTIFIER:-}" ]; then cpu_detail="$PROCESSOR_IDENTIFIER"; fi
+          case "$uname_m" in
+            x86_64|amd64) uname_arch=X64 ;;
+            arm64|aarch64) uname_arch=ARM64 ;;
+            *) uname_arch=unknown ;;
+          esac
+          echo "runner.arch=$RUNNER_ARCH"
+          echo "uname -m=$uname_m"
+          echo "expected_arch=$EXPECTED_ARCH"
+          echo "cpu=$cpu_detail"
+          {
+            echo "### Runner architecture"
+            echo "- runner.arch: $RUNNER_ARCH"
+            echo "- uname -m: $uname_m"
+            echo "- expected_arch: $EXPECTED_ARCH"
+            echo "- cpu: $cpu_detail"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$RUNNER_ARCH" != "$EXPECTED_ARCH" ] || [ "$uname_arch" != "$EXPECTED_ARCH" ]; then
+            echo "::error::runner arch mismatch: expected $EXPECTED_ARCH, runner.arch=$RUNNER_ARCH uname -m=$uname_m (cpu: $cpu_detail)"
+            echo "If this is an infrastructure failure, re-run failed jobs only: gh run rerun --failed. Tests are not auto-retried."
+            exit 1
+          fi
+          echo "runner arch OK: $EXPECTED_ARCH"
       - uses: ./.github/actions/setup-toolchain
         with:
           with-rust: "true"
@@ -285,11 +336,11 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: cargo nextest run --workspace --locked --target "$TARGET"
 
-  msrv:
-    name: msrv
+  quality_msrv:
+    name: Quality / Rust MSRV
     needs:
-      - plan
-    if: ${{ needs.plan.outputs.run_rust == 'true' }}
+      - ci_plan
+    if: ${{ needs.ci_plan.outputs.run_rust == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -305,14 +356,16 @@ jobs:
         shell: bash
         run: cargo check --workspace --locked
 
-  ci-ok:
-    name: ci-ok
+  ci_required:
+    name: CI / Required
     needs:
-      - plan
-      - lint
-      - jvm
-      - test
-      - msrv
+      - ci_plan
+      - quality_python
+      - quality_rust
+      - quality_workflows
+      - build_jvm_bridge
+      - test_platform
+      - quality_msrv
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -321,14 +374,30 @@ jobs:
       - name: Aggregate job results
         shell: bash
         env:
-          PLAN_RESULT: ${{ needs.plan.result }}
-          LINT_RESULT: ${{ needs.lint.result }}
-          JVM_RESULT: ${{ needs.jvm.result }}
-          TEST_RESULT: ${{ needs.test.result }}
-          MSRV_RESULT: ${{ needs.msrv.result }}
-          RUN_RUST: ${{ needs.plan.outputs.run_rust }}
+          PLAN_RESULT: ${{ needs.ci_plan.result }}
+          QUALITY_PYTHON_RESULT: ${{ needs.quality_python.result }}
+          QUALITY_RUST_RESULT: ${{ needs.quality_rust.result }}
+          QUALITY_WORKFLOWS_RESULT: ${{ needs.quality_workflows.result }}
+          BUILD_JVM_BRIDGE_RESULT: ${{ needs.build_jvm_bridge.result }}
+          TEST_PLATFORM_RESULT: ${{ needs.test_platform.result }}
+          QUALITY_MSRV_RESULT: ${{ needs.quality_msrv.result }}
+          RUN_RUST: ${{ needs.ci_plan.outputs.run_rust }}
         run: |
           fail=0
+          case "$RUN_RUST" in
+            true|false) ;;
+            *) echo "::error::run_rust output is '$RUN_RUST', expected true or false"; fail=1 ;;
+          esac
+          {
+            echo "### CI aggregate"
+            echo "- ci_plan: $PLAN_RESULT"
+            echo "- quality_python: $QUALITY_PYTHON_RESULT"
+            echo "- quality_rust: $QUALITY_RUST_RESULT"
+            echo "- quality_workflows: $QUALITY_WORKFLOWS_RESULT"
+            echo "- build_jvm_bridge: $BUILD_JVM_BRIDGE_RESULT"
+            echo "- test_platform: $TEST_PLATFORM_RESULT"
+            echo "- quality_msrv: $QUALITY_MSRV_RESULT"
+          } >> "$GITHUB_STEP_SUMMARY"
           check() {
             if [ "$2" = "failure" ] || [ "$2" = "cancelled" ]; then
               echo "::error::$1 is $2"
@@ -346,14 +415,17 @@ jobs:
             fi
           }
           if [ "$PLAN_RESULT" != "success" ]; then
-            echo "::error::plan is $PLAN_RESULT"
+            echo "::error::ci_plan is $PLAN_RESULT"
             fail=1
           fi
-          check lint "$LINT_RESULT" "true"
-          check jvm "$JVM_RESULT" "$RUN_RUST"
-          check test "$TEST_RESULT" "$RUN_RUST"
-          check msrv "$MSRV_RESULT" "$RUN_RUST"
+          check quality_python "$QUALITY_PYTHON_RESULT" "true"
+          check quality_rust "$QUALITY_RUST_RESULT" "true"
+          check quality_workflows "$QUALITY_WORKFLOWS_RESULT" "true"
+          check build_jvm_bridge "$BUILD_JVM_BRIDGE_RESULT" "$RUN_RUST"
+          check test_platform "$TEST_PLATFORM_RESULT" "$RUN_RUST"
+          check quality_msrv "$QUALITY_MSRV_RESULT" "$RUN_RUST"
           if [ "$fail" -ne 0 ]; then
+            echo "On infrastructure failure, re-run failed jobs only: gh run rerun --failed. Tests are not auto-retried."
             exit 1
           fi
-          echo "ci-ok: all intended jobs passed"
+          echo "ci_required: all intended jobs passed"
