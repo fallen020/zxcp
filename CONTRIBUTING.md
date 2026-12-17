@@ -4,6 +4,12 @@ By contributing, you agree that your contribution is licensed under the project'
 
 Please read and follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
+## Reporting issues and pull requests
+
+To report a bug or suggest a feature, [open an issue](https://github.com/fallen020/zxcp/issues/new/choose).
+
+To propose a change, [open a pull request](https://github.com/fallen020/zxcp/compare).
+
 ## Development setup
 
 Install these tools first:
@@ -99,6 +105,8 @@ python3 scripts/check.py --help
 ```
 
 ## Development workflow
+
+Run `python3 scripts/check.py` before opening a pull request. It runs each lint and test step in order. See [Testing your changes](#testing-your-changes) and [Running checks](#running-checks).
 
 - Open a pull request for your change and link any related GitHub issue.
 - Keep each change focused on one problem.
