@@ -278,6 +278,7 @@ jobs:
         env:
           EXPECTED_ARCH: ${{ matrix.expected_arch }}
           RUNNER_ARCH: ${{ runner.arch }}
+          RUNNER_OS: ${{ runner.os }}
         run: |
           uname_m="$(uname -m)"
           cpu_detail="$(uname -s) $(uname -m)"
@@ -306,7 +307,7 @@ jobs:
             echo "- expected_arch: $EXPECTED_ARCH"
             echo "- cpu: $cpu_detail"
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$RUNNER_ARCH" != "$EXPECTED_ARCH" ] || [ "$uname_arch" != "$EXPECTED_ARCH" ]; then
+          if [ "$RUNNER_ARCH" != "$EXPECTED_ARCH" ] || { [ "$RUNNER_OS" != "Windows" ] && [ "$uname_arch" != "$EXPECTED_ARCH" ]; }; then
             echo "::error::runner arch mismatch: expected $EXPECTED_ARCH, runner.arch=$RUNNER_ARCH uname -m=$uname_m (cpu: $cpu_detail)"
             echo "If this is an infrastructure failure, re-run failed jobs only: gh run rerun --failed. Tests are not auto-retried."
             exit 1
