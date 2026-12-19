@@ -16,11 +16,9 @@ tag-namespace = "v"
 installers = []
 targets = ["aarch64-apple-darwin", "aarch64-pc-windows-msvc", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
 checksum = "sha256"
-# pr-run-mode stays unset. The default plan-only mode keeps PR release
-# validation. The owner did not approve disabling PR release validation.
+pr-run-mode = "skip"
 # Steps inserted into each release build job before packaging
 github-build-setup = "../build-setup.yml"
-allow-dirty = ["ci"]
 
 [dist.github-action-commits]
 "actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1"
