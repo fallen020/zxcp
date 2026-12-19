@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -28,6 +29,15 @@ MIN_JAVA_MAJOR = 21
 BRIDGE_JAR_TASK = "bridgeJar"
 
 _VERSION_PATTERN = re.compile(r'version\s+"([^"]+)"')
+_VERSIONED_JAVA_HOME_PATTERN = re.compile(r"^JAVA_HOME_(\d+)_.+$")
+_JAVA_OS_ARCH_PATTERN = re.compile(r"^\s*os\.arch\s*=\s*(\S+)\s*$", re.MULTILINE)
+_JAVA_PROBE_TIMEOUT_SECONDS = 10
+_RUNNER_ARCH_JDK_ARCHES = {
+    "X64": frozenset({"amd64", "x86_64"}),
+    "ARM64": frozenset({"aarch64", "arm64"}),
+    "X86": frozenset({"x86", "i386", "i486", "i586", "i686"}),
+    "ARM": frozenset({"arm"}),
+}
 
 
 class BuildBridgeError(Exception):
@@ -118,6 +128,19 @@ def parse_java_major(output: str) -> int | None:
         return None
 
 
+def _java_executable_for_home(java_home: str) -> str:
+    """Return the Java executable inside a JDK home.
+
+    Args:
+        java_home: JDK home directory.
+
+    Returns:
+        Path to the ``java`` executable in that home.
+    """
+    name = "java.exe" if zxcp_ci.is_windows() else "java"
+    return str(Path(java_home) / "bin" / name)
+
+
 def java_executable() -> str:
     """Return the Java executable to check.
 
@@ -129,9 +152,133 @@ def java_executable() -> str:
     """
     java_home = os.environ.get("JAVA_HOME", "").strip()
     if java_home:
-        name = "java.exe" if zxcp_ci.is_windows() else "java"
-        return str(Path(java_home) / "bin" / name)
+        return _java_executable_for_home(java_home)
     return "java"
+
+
+def _probe_java(executable: str) -> tuple[int, str | None] | None:
+    """Probe a Java executable for its major version and architecture.
+
+    The properties switch makes the JVM report ``os.arch`` alongside
+    the version output.
+
+    Args:
+        executable: Java executable to probe.
+
+    Returns:
+        ``(major, os_arch)``, or ``None`` when the probe times out,
+        cannot start, exits non-zero, or has no parseable version.
+        ``os_arch`` is ``None`` when the property is absent.
+    """
+    try:
+        completed = subprocess.run(
+            [executable, "-XshowSettings:properties", "-version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            timeout=_JAVA_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    output = completed.stdout or ""
+    major = parse_java_major(output)
+    if major is None:
+        return None
+    arch_match = _JAVA_OS_ARCH_PATTERN.search(output)
+    java_arch = arch_match.group(1).lower() if arch_match else None
+    return major, java_arch
+
+
+def _probe_java_major(executable: str) -> int | None:
+    """Probe a Java executable for its Java major version.
+
+    Args:
+        executable: Java executable to probe.
+
+    Returns:
+        The major version, or ``None`` when the probe fails or its
+        output has no parseable version.
+    """
+    probed = _probe_java(executable)
+    return probed[0] if probed is not None else None
+
+
+def _runner_arch() -> str | None:
+    """Return the recognized GitHub runner architecture.
+
+    Returns:
+        Normalized ``RUNNER_ARCH`` such as ``X64`` or ``ARM64``, or
+        ``None`` when the variable is unset or unrecognized.
+    """
+    value = os.environ.get("RUNNER_ARCH", "").strip().upper()
+    if value in _RUNNER_ARCH_JDK_ARCHES:
+        return value
+    return None
+
+
+def _java_arch_matches(runner_arch: str, java_arch: str | None) -> bool:
+    """Return whether a probed JVM architecture matches the runner.
+
+    Args:
+        runner_arch: Normalized runner architecture.
+        java_arch: Lowercased ``os.arch`` reported by the JVM, when known.
+
+    Returns:
+        True when the JVM architecture is compatible with the runner.
+    """
+    return java_arch is not None and java_arch in _RUNNER_ARCH_JDK_ARCHES[runner_arch]
+
+
+def _select_java_home() -> str | None:
+    """Pick a fallback JDK home when the current Java is too old.
+
+    Only versioned variables such as ``JAVA_HOME_21_X64`` are
+    considered. Candidates must report a compatible ``os.arch`` when
+    ``RUNNER_ARCH`` is recognized. The current Java is probed only
+    when such a fallback exists, so the check is unchanged otherwise.
+
+    Returns:
+        The home of the suitable versioned JDK with the highest
+        verified major version, or ``None`` to keep the current
+        ``JAVA_HOME`` or ``PATH`` Java.
+    """
+    java_home = os.environ.get("JAVA_HOME", "").strip()
+    candidates: list[tuple[int, str, str]] = []
+    for name, value in os.environ.items():
+        match = _VERSIONED_JAVA_HOME_PATTERN.match(name)
+        if match is None:
+            continue
+        declared = int(match.group(1))
+        home = value.strip()
+        if declared < MIN_JAVA_MAJOR or not home or home == java_home:
+            continue
+        candidates.append((declared, name, home))
+    if not candidates:
+        return None
+    current = _java_executable_for_home(java_home) if java_home else "java"
+    current_major = _probe_java_major(current)
+    if current_major is not None and current_major >= MIN_JAVA_MAJOR:
+        return None
+    runner_arch = _runner_arch()
+    suitable: list[tuple[int, int, str, str]] = []
+    for declared, name, home in candidates:
+        probed = _probe_java(_java_executable_for_home(home))
+        if probed is None:
+            continue
+        major, java_arch = probed
+        if major < MIN_JAVA_MAJOR:
+            continue
+        if runner_arch is not None and not _java_arch_matches(runner_arch, java_arch):
+            continue
+        suitable.append((major, declared, name, home))
+    if not suitable:
+        return None
+    return max(suitable, key=lambda candidate: candidate[:3])[3]
 
 
 def _classify_java_output(output: str, returncode: int, executable: str) -> int:
@@ -247,6 +394,8 @@ def run_build(
     Both steps run through the shared runner and reporter, so JSON
     mode carries start/end/summary events and per-step logs, and the
     success line goes through the reporter instead of raw stdout.
+    When a versioned fallback JDK is selected, ``JAVA_HOME`` is set
+    to it for both steps and restored afterwards.
 
     Args:
         project_dir: Directory that holds the Gradle wrapper.
@@ -269,15 +418,35 @@ def run_build(
             was not produced.
     """
     started = time.monotonic()
-    steps = bridge_steps(project_dir, windows=windows)
-    java_step, gradle_step = steps[0], steps[1]
     active_runner = runner or zxcp_ci.SubprocessRunner()
     active_reporter = reporter or zxcp_ci.PlainReporter()
-    executable = java_step.cmd[0]
-
     cancelled = threading.Event()
     previous_handler = zxcp_ci.install_sigint_handler(active_runner, cancelled)
+    original_java_home = os.environ.get("JAVA_HOME")
+    selected_java_home: str | None = None
     try:
+        try:
+            selected_java_home = _select_java_home()
+        except KeyboardInterrupt:
+            zxcp_ci.kill_active_children(active_runner)
+            steps = bridge_steps(project_dir, windows=windows)
+            cancelled_result = zxcp_ci.StepResult(
+                step=steps[0],
+                status="cancelled",
+                exit_code=None,
+                seconds=time.monotonic() - started,
+                output="interrupted",
+            )
+            active_reporter.step_start(steps[0], 1, 2)
+            active_reporter.step_end(cancelled_result)
+            active_reporter.summary([cancelled_result], time.monotonic() - started)
+            return zxcp_ci.EXIT_INTERRUPTED
+        if selected_java_home is not None:
+            # The Gradle wrapper inherits JAVA_HOME from this process.
+            os.environ["JAVA_HOME"] = selected_java_home
+        steps = bridge_steps(project_dir, windows=windows)
+        java_step, gradle_step = steps[0], steps[1]
+        executable = java_step.cmd[0]
         active_reporter.step_start(java_step, 1, 2)
         try:
             java_result = active_runner.run(java_step, timeout=timeout)
@@ -403,6 +572,11 @@ def run_build(
         active_reporter.summary(all_results, time.monotonic() - started)
         return 0
     finally:
+        if selected_java_home is not None:
+            if original_java_home is None:
+                os.environ.pop("JAVA_HOME", None)
+            else:
+                os.environ["JAVA_HOME"] = original_java_home
         zxcp_ci.restore_sigint_handler(previous_handler)
 
 
