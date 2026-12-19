@@ -85,18 +85,18 @@ A failing step stops the run. The default run includes every scope, workflow lin
 
 ## Running checks
 
-`scripts/check.py` accepts scopes (`python`, `rust`, `jvm`, `workflow`) or individual step ids (`python:ruff-check`, `rust:clippy`, `jvm:gradle`, and so on) in `--only`. A unique prefix or substring also works, so `--only clippy` runs the Clippy step. Useful options:
+`scripts/check.py` accepts scopes (`python`, `rust`, `jvm`, `workflow`) or individual step ids (`python:ruff-check`, `rust:clippy`, `jvm:gradle`, and so on) in `--only`. A unique prefix or substring of at least three characters also works, so `--only clippy` runs the Clippy step. Useful options:
 
 - `--quick` runs only Ruff format and lint, `cargo fmt`, Clippy, and actionlint.
 - `--fix` applies formatting (Ruff format and `cargo fmt`) instead of only checking, and lists the files it changed.
-- `--changed` runs only the scopes whose inputs changed since the base ref (`--base`/`--since <ref>` sets that ref; without `--changed` or `--plan` it only affects Python change detection). A change under `bridge-jvm/` also runs the JVM step before the Rust steps, because the Rust build embeds the bridge JAR. Selecting zero steps is a usage error.
+- `--changed` runs only the scopes whose inputs changed since the base ref (`--base`/`--since <ref>` sets that ref; without `--changed` or `--plan` it only affects Python change detection). A change under `bridge-jvm/` or to `scripts/build-bridge.py` also runs the JVM step before the Rust steps, because the Rust build embeds the bridge JAR. A run that selects zero steps is a usage error; `--list` and `--plan` still print the empty selection and exit 0.
 - `--keep-going` runs the remaining steps after a failure. `-v` streams full command output live. `--format` takes `pretty`, `plain`, `json`, or `github` (JSON Lines go to stdout, human text to stderr).
 - `--list` prints the steps that would run without running them; add `--format json` for machine-readable output. Per-step logs land in `target/zxcp-check/`.
 - `--doctor` prints installed tool versions against what the gates expect. `--jobs N` runs scope lanes in parallel (steps stay serial within a lane); `--timeout <secs>` bounds each step.
 
 Exit codes are `0` (pass), `1` (a gate step failed), `2` (usage error), and `3` (environment failure, such as a missing tool). Step summaries always show the real child exit code.
 
-Optional local hook (not installed by the scripts): point `.git/hooks/pre-commit` at `python3 scripts/check.py --quick --changed` to run the quick changed-scopes gate before committing. `ZXCP_SKIP_HOOKS` is honored only if your hook checks it: set `ZXCP_SKIP_HOOKS=1` in the hook to bypass it (the scripts do not install or read it).
+Optional local hook (not installed by the scripts): point `.git/hooks/pre-commit` at `python3 scripts/check.py --quick --changed` to run the quick changed-scopes gate before committing. That command exits 2 when the changed files select no quick steps, for example a docs-only change. `ZXCP_SKIP_HOOKS` is honored only if your hook checks it: set `ZXCP_SKIP_HOOKS=1` in the hook to bypass it (the scripts do not install or read it).
 
 For more gate options, run:
 
@@ -106,7 +106,7 @@ python3 scripts/check.py --help
 
 ## Development workflow
 
-Run `python3 scripts/check.py` before opening a pull request; it runs the applicable lint and test steps in scope order, skipping scope-specific steps when that scope's inputs are unchanged (for example Ruff when no Python check files changed) and workflow lint when `actionlint` is not on PATH. See [Testing your changes](#testing-your-changes) and [Running checks](#running-checks).
+Run `python3 scripts/check.py` before opening a pull request; it runs the steps in scope order, skipping the Python Ruff steps when no Python check files changed and skipping workflow lint when `actionlint` is not on `PATH`. See [Testing your changes](#testing-your-changes) and [Running checks](#running-checks).
 
 - Open a pull request for your change and link any related GitHub issue.
 - Keep each change focused on one problem.
