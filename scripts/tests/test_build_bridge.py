@@ -275,7 +275,23 @@ def java_environ(overrides: dict[str, str | None]) -> Iterator[None]:
         yield
 
 
-class JavaVersionTests(unittest.TestCase):
+class IsolatedEnvironmentTestCase(unittest.TestCase):
+    """Test case isolated from host Java and runner architecture variables."""
+
+    def setUp(self) -> None:
+        """Remove versioned Java homes and runner architecture for the test."""
+        super().setUp()
+        environ = {
+            name: value
+            for name, value in os.environ.items()
+            if not name.startswith("JAVA_HOME_") and name != "RUNNER_ARCH"
+        }
+        patch = mock.patch.dict(os.environ, environ, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+
+class JavaVersionTests(IsolatedEnvironmentTestCase):
     """Check Java version parsing and rejection of old versions."""
 
     def test_parses_current_version_output(self) -> None:
@@ -305,7 +321,7 @@ class JavaVersionTests(unittest.TestCase):
         self.assertEqual(build_bridge.parse_java_major("no version here"), None)
 
 
-class BuildBridgeTests(unittest.TestCase):
+class BuildBridgeTests(IsolatedEnvironmentTestCase):
     """Check build preflight errors and a successful fake build."""
 
     def test_missing_java_reports_install_guidance(self) -> None:
@@ -593,7 +609,7 @@ class BuildBridgeTests(unittest.TestCase):
                 self.assertNotIn("Gradle exited with code", stderr.getvalue())
 
 
-class JavaProbeTests(unittest.TestCase):
+class JavaProbeTests(IsolatedEnvironmentTestCase):
     """Check Java probe failure handling."""
 
     def test_probe_timeout_returns_none(self) -> None:
@@ -626,7 +642,7 @@ class JavaProbeTests(unittest.TestCase):
         self.assertEqual(build_bridge._probe_java("java", runner), (21, "amd64"))
 
 
-class JavaHomeFallbackTests(unittest.TestCase):
+class JavaHomeFallbackTests(IsolatedEnvironmentTestCase):
     """Check fallback to a versioned JDK when the current Java is too old."""
 
     @unittest.skipIf(os.name == "nt", "POSIX shell script fixtures")
@@ -1141,7 +1157,7 @@ class JavaHomeFallbackTests(unittest.TestCase):
         self.assertNotIn(jdk_java(hidden), [call.args[0] for call in probe.call_args_list])
 
 
-class SigintWrapperTests(unittest.TestCase):
+class SigintWrapperTests(IsolatedEnvironmentTestCase):
     """Check build-bridge SIGINT kills the Java probe and exits 130."""
 
     def test_gradle_cancelled_returns_130(self) -> None:
@@ -1374,7 +1390,7 @@ class SigintWrapperTests(unittest.TestCase):
             self.assertFalse(marker.exists())
 
 
-class TimeoutValidationTests(unittest.TestCase):
+class TimeoutValidationTests(IsolatedEnvironmentTestCase):
     """Check --timeout rejects non-finite and non-positive values."""
 
     def test_build_bridge_timeout_validation(self) -> None:
