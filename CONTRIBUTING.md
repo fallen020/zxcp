@@ -106,7 +106,7 @@ python3 scripts/check.py --help
 
 ## Development workflow
 
-Run `python3 scripts/check.py` before opening a pull request. It runs each lint and test step in order. See [Testing your changes](#testing-your-changes) and [Running checks](#running-checks).
+Run `python3 scripts/check.py` before opening a pull request; it runs the applicable lint and test steps in scope order, skipping scope-specific steps when that scope's inputs are unchanged (for example Ruff when no Python check files changed) and workflow lint when `actionlint` is not on PATH. See [Testing your changes](#testing-your-changes) and [Running checks](#running-checks).
 
 - Open a pull request for your change and link any related GitHub issue.
 - Keep each change focused on one problem.
