@@ -110,6 +110,60 @@ class FakeRunner:
         )
 
 
+class ProbeRunner:
+    """Runner returning one canned result for each Java probe."""
+
+    def __init__(
+        self,
+        *,
+        status: str = "pass",
+        exit_code: int | None = 0,
+        output: str = "",
+    ) -> None:
+        """Create a probe runner.
+
+        Args:
+            status: Status every probe result reports.
+            exit_code: Exit code every probe result reports.
+            output: Output every probe result carries.
+        """
+        self.status = status
+        self.exit_code = exit_code
+        self.output = output
+        self.steps: list[zxcp_ci.Step] = []
+        self.timeouts: list[float | None] = []
+
+    def run(
+        self,
+        step: zxcp_ci.Step,
+        *,
+        fix: bool = False,
+        timeout: float | None = None,
+        on_tick: object = None,
+    ) -> zxcp_ci.StepResult:
+        """Record one probe and return the canned result.
+
+        Args:
+            step: Probe step being run.
+            fix: Ignored.
+            timeout: Recorded probe timeout.
+            on_tick: Ignored.
+
+        Returns:
+            A StepResult with the canned status, exit code, and output.
+        """
+        del fix, on_tick
+        self.steps.append(step)
+        self.timeouts.append(timeout)
+        return zxcp_ci.StepResult(
+            step=step,
+            status=self.status,
+            exit_code=self.exit_code,
+            seconds=0.01,
+            output=self.output,
+        )
+
+
 def make_project(directory: str, *, windows: bool = False) -> Path:
     """Build a fake bridge project with wrapper files.
 
@@ -161,6 +215,18 @@ def make_jdk(
     java_bin.write_text(script, encoding="utf-8")
     java_bin.chmod(0o755)
     return java_home
+
+
+def jdk_java(home: Path) -> str:
+    """Return the Java executable path inside a fake JDK home.
+
+    Args:
+        home: JDK home directory.
+
+    Returns:
+        Path text of its ``bin/java`` executable.
+    """
+    return str(home / "bin" / "java")
 
 
 def make_recording_project(directory: str) -> Path:
@@ -311,6 +377,17 @@ class BuildBridgeTests(unittest.TestCase):
         expected_name = "java.exe" if os.name == "nt" else "java"
         expected = str(Path("/opt/example-jdk") / "bin" / expected_name)
         self.assertEqual(runner.steps[0].cmd, (expected, "-version"))
+
+    def test_windows_java_home_resolves_java_exe(self) -> None:
+        """A simulated Windows JDK home resolves ``bin/java.exe``."""
+        with (
+            mock.patch.dict(os.environ, {"JAVA_HOME": "/opt/example-jdk"}),
+            mock.patch.object(build_bridge.zxcp_ci, "is_windows", return_value=True),
+        ):
+            self.assertEqual(
+                build_bridge.java_executable(),
+                str(Path("/opt/example-jdk") / "bin" / "java.exe"),
+            )
 
     def test_nonzero_java_exit_is_reported_even_with_version_output(self) -> None:
         """A failing Java reports its exit code even with version-like output."""
@@ -521,27 +598,32 @@ class JavaProbeTests(unittest.TestCase):
 
     def test_probe_timeout_returns_none(self) -> None:
         """A timed-out Java probe is treated as unavailable."""
-        with mock.patch.object(
-            build_bridge.subprocess,
-            "run",
-            side_effect=subprocess.TimeoutExpired(["java"], 10),
-        ):
-            self.assertIsNone(build_bridge._probe_java_major("java"))
+        runner = ProbeRunner(status="timeout", exit_code=None)
+        self.assertIsNone(build_bridge._probe_java("java", runner))
+        self.assertEqual(runner.timeouts, [10])
+        self.assertEqual(runner.steps[0].cmd, ("java", "-XshowSettings:properties", "-version"))
 
     def test_probe_nonzero_exit_returns_none(self) -> None:
         """A Java executable exiting non-zero is treated as unavailable."""
-        completed = subprocess.CompletedProcess(
-            ["java"], 1, stdout='openjdk version "21.0.5" 2025-10-21'
+        runner = ProbeRunner(
+            status="fail", exit_code=1, output='openjdk version "21.0.5" 2025-10-21'
         )
-        with mock.patch.object(build_bridge.subprocess, "run", return_value=completed):
-            self.assertIsNone(build_bridge._probe_java_major("java"))
+        self.assertIsNone(build_bridge._probe_java("java", runner))
 
     def test_probe_missing_executable_returns_none(self) -> None:
         """A missing Java executable is treated as unavailable."""
-        with mock.patch.object(
-            build_bridge.subprocess, "run", side_effect=FileNotFoundError("java")
-        ):
-            self.assertIsNone(build_bridge._probe_java_major("java"))
+        runner = ProbeRunner(status="env", exit_code=None, output="java: not found")
+        self.assertIsNone(build_bridge._probe_java("java", runner))
+
+    def test_probe_unparseable_output_returns_none(self) -> None:
+        """Output without a version number is treated as unavailable."""
+        runner = ProbeRunner(output="no version here")
+        self.assertIsNone(build_bridge._probe_java("java", runner))
+
+    def test_probe_parses_major_and_architecture(self) -> None:
+        """A passing probe returns the parsed major and lowercased arch."""
+        runner = ProbeRunner(output='os.arch = AMD64\nopenjdk version "21.0.5" 2025-10-21')
+        self.assertEqual(build_bridge._probe_java("java", runner), (21, "amd64"))
 
 
 class JavaHomeFallbackTests(unittest.TestCase):
@@ -851,6 +933,212 @@ class JavaHomeFallbackTests(unittest.TestCase):
             self.assertFalse((project / "java_home_seen.txt").exists())
         self.assertIn("Java 11 was found", str(raised.exception))
         self.assertIn("Install a JDK 21 or newer", str(raised.exception))
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell script fixtures")
+    def test_incompatible_current_java_falls_back_to_compatible_jdk(self) -> None:
+        """A new enough current Java with the wrong architecture yields to a compatible JDK."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            project = make_recording_project(directory)
+            current = make_jdk(parent, "jdk25-arm", "25.0.1", java_arch="aarch64")
+            fallback = make_jdk(parent, "jdk21", "21.0.5")
+            with java_environ(
+                {
+                    "JAVA_HOME": str(current),
+                    "JAVA_HOME_21_X64": str(fallback),
+                    "RUNNER_ARCH": "X64",
+                }
+            ):
+                result = build_bridge.run_build(
+                    project,
+                    windows=False,
+                    runner=zxcp_ci.SubprocessRunner(),
+                    reporter=zxcp_ci.PlainReporter(out=io.StringIO(), err=io.StringIO()),
+                )
+            seen = (project / "java_home_seen.txt").read_text(encoding="utf-8")
+        self.assertEqual(result, 0)
+        self.assertEqual(seen.strip(), str(fallback))
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell script fixtures")
+    def test_failed_current_probe_falls_back_to_valid_jdk(self) -> None:
+        """A current Java that cannot be probed still yields to a valid fallback."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            project = make_recording_project(directory)
+            current = make_jdk(parent, "jdk-broken", "21.0.5", exit_code=1)
+            fallback = make_jdk(parent, "jdk21", "21.0.5")
+            with java_environ(
+                {
+                    "JAVA_HOME": str(current),
+                    "JAVA_HOME_21_X64": str(fallback),
+                    "RUNNER_ARCH": "X64",
+                }
+            ):
+                result = build_bridge.run_build(
+                    project,
+                    windows=False,
+                    runner=zxcp_ci.SubprocessRunner(),
+                    reporter=zxcp_ci.PlainReporter(out=io.StringIO(), err=io.StringIO()),
+                )
+            seen = (project / "java_home_seen.txt").read_text(encoding="utf-8")
+        self.assertEqual(result, 0)
+        self.assertEqual(seen.strip(), str(fallback))
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell script fixtures")
+    def test_malformed_versioned_names_are_ignored(self) -> None:
+        """Only known runner suffixes count as fallback variables."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            project = make_recording_project(directory)
+            old_home = make_jdk(parent, "jdk11", "11.0.11")
+            valid = make_jdk(parent, "jdk21", "21.0.5")
+            with (
+                java_environ(
+                    {
+                        "JAVA_HOME": str(old_home),
+                        "JAVA_HOME_21_FOO": str(valid),
+                        "JAVA_HOME_21_": str(valid),
+                        "JAVA_HOME_X64": str(valid),
+                    }
+                ),
+                mock.patch.object(
+                    build_bridge, "_probe_java", wraps=build_bridge._probe_java
+                ) as probe,
+                self.assertRaises(BuildBridgeError) as raised,
+            ):
+                build_bridge.run_build(
+                    project,
+                    windows=False,
+                    runner=zxcp_ci.SubprocessRunner(),
+                    reporter=zxcp_ci.PlainReporter(out=io.StringIO(), err=io.StringIO()),
+                )
+            self.assertFalse((project / "java_home_seen.txt").exists())
+        probe.assert_not_called()
+        self.assertIn("Java 11 was found", str(raised.exception))
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell script fixtures")
+    def test_lowercase_macos_suffix_is_accepted(self) -> None:
+        """The lowercase macOS ``arm64`` suffix is a valid versioned variable."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            project = make_recording_project(directory)
+            old_home = make_jdk(parent, "jdk11", "11.0.11")
+            arm_home = make_jdk(parent, "jdk21", "21.0.5", java_arch="aarch64")
+            with java_environ(
+                {
+                    "JAVA_HOME": str(old_home),
+                    "JAVA_HOME_21_arm64": str(arm_home),
+                    "RUNNER_ARCH": "ARM64",
+                }
+            ):
+                result = build_bridge.run_build(
+                    project,
+                    windows=False,
+                    runner=zxcp_ci.SubprocessRunner(),
+                    reporter=zxcp_ci.PlainReporter(out=io.StringIO(), err=io.StringIO()),
+                )
+            seen = (project / "java_home_seen.txt").read_text(encoding="utf-8")
+        self.assertEqual(result, 0)
+        self.assertEqual(seen.strip(), str(arm_home))
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell script fixtures")
+    def test_duplicate_homes_are_probed_once(self) -> None:
+        """Two variables pointing at one JDK probe it only once, and never the current home."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            project = make_recording_project(directory)
+            old_home = make_jdk(parent, "jdk11", "11.0.11")
+            shared = make_jdk(parent, "jdk21", "21.0.5")
+            with (
+                java_environ(
+                    {
+                        "JAVA_HOME": str(old_home),
+                        "JAVA_HOME_25_X86": str(old_home),
+                        "JAVA_HOME_21_X64": str(shared),
+                        "JAVA_HOME_25_ARM64": str(shared) + os.sep,
+                        "RUNNER_ARCH": "X64",
+                    }
+                ),
+                mock.patch.object(
+                    build_bridge, "_probe_java", wraps=build_bridge._probe_java
+                ) as probe,
+            ):
+                result = build_bridge.run_build(
+                    project,
+                    windows=False,
+                    runner=zxcp_ci.SubprocessRunner(),
+                    reporter=zxcp_ci.PlainReporter(out=io.StringIO(), err=io.StringIO()),
+                )
+            seen = (project / "java_home_seen.txt").read_text(encoding="utf-8")
+        self.assertEqual(result, 0)
+        self.assertEqual(os.path.normpath(seen.strip()), str(shared))
+        self.assertEqual(
+            [call.args[0] for call in probe.call_args_list],
+            [
+                jdk_java(old_home),
+                jdk_java(shared),
+            ],
+        )
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell script fixtures")
+    def test_lying_declared_versions_use_verified_major(self) -> None:
+        """The verified major wins: a JDK declared 21 reporting 25 beats declared 25 reporting 21."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            project = make_recording_project(directory)
+            old_home = make_jdk(parent, "jdk11", "11.0.11")
+            actual21 = make_jdk(parent, "actual21", "21.0.5")
+            actual25 = make_jdk(parent, "actual25", "25.0.1")
+            with java_environ(
+                {
+                    "JAVA_HOME": str(old_home),
+                    "JAVA_HOME_25_X64": str(actual21),
+                    "JAVA_HOME_21_X64": str(actual25),
+                    "RUNNER_ARCH": "X64",
+                }
+            ):
+                result = build_bridge.run_build(
+                    project,
+                    windows=False,
+                    runner=zxcp_ci.SubprocessRunner(),
+                    reporter=zxcp_ci.PlainReporter(out=io.StringIO(), err=io.StringIO()),
+                )
+            seen = (project / "java_home_seen.txt").read_text(encoding="utf-8")
+        self.assertEqual(result, 0)
+        self.assertEqual(seen.strip(), str(actual25))
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell script fixtures")
+    def test_below_min_declared_candidate_is_not_probed(self) -> None:
+        """A candidate declared below the minimum is filtered before probing."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            project = make_recording_project(directory)
+            old_home = make_jdk(parent, "jdk11", "11.0.11")
+            jdk21 = make_jdk(parent, "jdk21", "21.0.5")
+            hidden = make_jdk(parent, "jdk25", "25.0.1")
+            with (
+                java_environ(
+                    {
+                        "JAVA_HOME": str(old_home),
+                        "JAVA_HOME_17_X64": str(hidden),
+                        "JAVA_HOME_21_X64": str(jdk21),
+                        "RUNNER_ARCH": "X64",
+                    }
+                ),
+                mock.patch.object(
+                    build_bridge, "_probe_java", wraps=build_bridge._probe_java
+                ) as probe,
+            ):
+                result = build_bridge.run_build(
+                    project,
+                    windows=False,
+                    runner=zxcp_ci.SubprocessRunner(),
+                    reporter=zxcp_ci.PlainReporter(out=io.StringIO(), err=io.StringIO()),
+                )
+            seen = (project / "java_home_seen.txt").read_text(encoding="utf-8")
+        self.assertEqual(result, 0)
+        self.assertEqual(seen.strip(), str(jdk21))
+        self.assertNotIn(jdk_java(hidden), [call.args[0] for call in probe.call_args_list])
 
 
 class SigintWrapperTests(unittest.TestCase):
