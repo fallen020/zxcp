@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Other
+description: Questions, documentation, maintenance, or other repository topics.
+title: "[Other]: "
+body:
+  - type: input
+    id: subject
+    attributes:
+      label: Subject
+      description: Summarize the topic in one line.
+    validations:
+      required: true
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Question
+        - Documentation
+        - Maintenance
+        - Discussion
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Describe the question or topic.
+    validations:
+      required: true
+  - type: textarea
+    id: additional_context
+    attributes:
+      label: Additional context
+      description: Add any other context that helps explain the topic.
