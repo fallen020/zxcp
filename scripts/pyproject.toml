@@ -14,5 +14,5 @@ line-length = 99
 
 [dependency-groups]
 dev = [
-    "ruff==0.17.7",
+    "ruff==0.17.8",
 ]
