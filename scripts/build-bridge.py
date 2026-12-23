@@ -257,7 +257,8 @@ def _select_java_home(runner: zxcp_ci.Runner) -> str | None:
         if match is None:
             continue
         declared = int(match.group(1))
-        home = value.strip()
+        raw = value.strip()
+        home = os.path.abspath(raw) if raw else ""
         if declared < MIN_JAVA_MAJOR or not home:
             continue
         key = _normalized_home(home)

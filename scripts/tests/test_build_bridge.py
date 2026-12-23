@@ -665,6 +665,18 @@ class JavaHomeFallbackTests(IsolatedEnvironmentTestCase):
         self.assertEqual(result, 0)
         self.assertEqual(seen.strip(), str(new_home))
 
+    def test_relative_versioned_java_home_is_resolved(self) -> None:
+        """A relative versioned JDK home is resolved to an absolute path."""
+        runner = ProbeRunner()
+        with (
+            java_environ({"JAVA_HOME": "/opt/old-jdk", "JAVA_HOME_21_X64": "relative/jdk21"}),
+            mock.patch.object(
+                build_bridge, "_probe_java", side_effect=[(11, "amd64"), (21, "amd64")]
+            ),
+        ):
+            selected = build_bridge._select_java_home(runner)
+        self.assertEqual(selected, os.path.abspath("relative/jdk21"))
+
     @unittest.skipIf(os.name == "nt", "POSIX shell script fixtures")
     def test_old_java_home_prefers_highest_versioned_jdk(self) -> None:
         """The highest suitable versioned JDK wins over a lower one."""
@@ -1273,14 +1285,21 @@ class SigintWrapperTests(IsolatedEnvironmentTestCase):
             home = Path(directory)
             started = home / "fallback started.txt"
             marker = home / "fallback finished.txt"
+            release = home / "fallback release.txt"
+            pid_file = home / "fallback pid.txt"
             old_home = make_jdk(home, "old-jdk", "11.0.11")
             slow_home = home / "slow-jdk"
             slow_java = slow_home / "bin" / "java"
             slow_java.parent.mkdir(parents=True)
             slow_java.write_text(
                 "#!/bin/sh\n"
+                f"echo $$ > {shlex.quote(str(pid_file))}\n"
                 f": > {shlex.quote(str(started))}\n"
-                "sleep 1.5\n"
+                "i=0\n"
+                f"while [ ! -e {shlex.quote(str(release))} ] && [ $i -lt 200 ]; do\n"
+                "  sleep 0.1\n"
+                "  i=$((i+1))\n"
+                "done\n"
                 f": > {shlex.quote(str(marker))}\n"
                 "printf '%s\\n' 'os.arch = amd64' >&2\n"
                 "printf '%s\\n' 'openjdk version \"21.0.5\" 2025-10-21' >&2\n",
@@ -1319,7 +1338,14 @@ class SigintWrapperTests(IsolatedEnvironmentTestCase):
             self.assertEqual(driver.returncode, 130)
             self.assertIn("SUMMARY", output)
             self.assertNotIn("Traceback", output)
-            time.sleep(2.0)
+            release.touch()
+            pid = int(pid_file.read_text(encoding="utf-8"))
+            for _ in range(200):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
             self.assertFalse(marker.exists())
 
     @unittest.skipIf(os.name == "nt", "POSIX shell script fixture")
