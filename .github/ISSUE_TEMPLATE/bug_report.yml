@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Bug report
+description: Report a reproducible problem or unexpected behavior in ZXCP.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: steps_to_reproduce
+    attributes:
+      label: Steps to reproduce
+      description: List the steps that reproduce the problem.
+      placeholder: |
+        1. Run ZXCP.
+        2. Run the following command: `zxcp ...`
+        3. Perform the following action...
+        4. Observe the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: expected_behavior
+    attributes:
+      label: Expected behavior
+      description: Describe what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: actual_behavior
+    attributes:
+      label: Actual behavior
+      description: Describe what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: zxcp_version
+    attributes:
+      label: ZXCP version
+      description: The version of ZXCP where you saw the problem.
+    validations:
+      required: true
+  - type: dropdown
+    id: operating_system
+    attributes:
+      label: Operating system
+      description: Select the operating system where the issue occurred. For Linux, specify your distribution (e.g., Arch Linux, Fedora, Debian, Ubuntu).
+      options:
+        - Linux
+        - Windows
+        - macOS
+        - others
+    validations:
+      required: true
+  - type: input
+    id: java_version
+    attributes:
+      label: Java version
+      description: The Java version ZXCP used, if known.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / error output
+      description: Paste relevant log or error output. Remove secrets or personal information before submitting.
+      render: shell
+  - type: checkboxes
+    id: acknowledgements
+    attributes:
+      label: Acknowledgements
+      options:
+        - label: I have searched existing issues and have not found a duplicate.
+          required: true
+        - label: I included enough information to reproduce the problem.
+          required: true

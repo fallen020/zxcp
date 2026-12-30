@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+paths:
+  .github/workflows/v-release.yml:
+    ignore:
+      - 'shellcheck reported issue in this script: SC2086:.+'
+      - 'shellcheck reported issue in this script: SC2129:.+'
